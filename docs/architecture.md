@@ -1,0 +1,100 @@
+# 系统架构
+
+本文只记录源码局部难以直接看清的跨模块视图：分层边界、启动时序、虚拟地址空间、核心设计取舍、全局不变量与当前边界。各子系统的接口契约、结构体布局与实现细节直接以对应头文件与源文件注释为准；构建、测试与调试实操见 [build.md](build.md)。
+
+## 设计原则
+
+- **自主完成 M-mode 引导**：QEMU 以 `-bios none` 启动，内核自行配置 PMP、trap 委托、计数器访问与 Sstc，经 `mret` 进入 S-mode。
+- **freestanding 运行时**：不链接宿主 libc、libstdc++、libgcc 或 CRT，仅使用工具链提供的 freestanding 头文件与仓库自带运行时符号。
+- **启动期建立静态拓扑**：内存区域、设备、平台表、系统进程与初始线程均在启动期建立；运行期支持内核堆按需增长以及用户进程/线程的创建与退出即时回收。
+- **固定容量与显式失败**：平台表采用构建期固定容量（见 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake)）；发现阶段超限时告警并截断，注册接口返回失败，页表或线程栈等关键资源耗尽时 panic。
+
+## 模块分层与依赖边界
+
+```text
+boot/start.S → boot/start.cc          M-mode：选栈、cpuid、机器状态
+                │ mret
+                ▼
+kmain.cc                              S-mode 启动编排
+  ├─ fdt                              只读设备树解析
+  ├─ platform                         早期 console、内存/hart/设备发现、MMIO
+  ├─ mm                               物理页 → Sv39 页表 → 堆与线程栈
+  ├─ drivers                          控制器与外设 probe、正式 console 与关机设备
+  └─ proc + sched + trap + concurrency 进程/线程、ELF64、系统调用、调度与同步原语
+
+console + panic + stacktrace          同步日志、紧急输出与帧指针回溯
+util + libc + cxx + user/crt          共享 freestanding 工具与运行时
+```
+
+| 边界               | 约定                                                                                                             | 权威入口                                                                                                                                                               |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FDT → 平台 → 驱动  | `fdt/` 与 `platform/` 严格位于 `drivers/` 之下（禁止反向包含）；`Device` 仅保存 FDT 偏移，驱动不直接包含 `fdt.h` | [fdt.h](../src/kernel/fdt/fdt.h)、[device.h](../src/kernel/platform/device.h)、[registry.h](../src/kernel/drivers/registry.h)                                          |
+| 平台 → VM / MMIO   | `vm::k::init()` 映射启动期发现的 RAM 与设备 MMIO；`mmio::map()` 仅借用已建好的 direct-map 别名，不新建页表项     | [vm.h](../src/kernel/mm/vm.h)、[mmio.h](../src/kernel/platform/mmio.h)                                                                                                 |
+| 控制器/设备 → trap | 控制器实现 `ExternalController`，外设实现 `ExternalHandler`；`trap` 不依赖具体硬件类型                           | [trap.h](../src/kernel/trap.h)、[plic.cc](../src/kernel/drivers/irq/plic.cc)                                                                                           |
+| 驱动 → 控制台/电源 | 通过无 RTTI 的 `Implements` / `interface_cast` 非互斥暴露 `ConsoleSink`、`CharDevice` 与 `PowerDevice`           | [interface.h](../src/util/interface.h)、[console_sink.h](../src/kernel/console_sink.h)、[char_device.h](../src/kernel/char_device.h)、[power.h](../src/kernel/power.h) |
+| 内核 ↔ 用户态      | 静态 ELF64 经 `#embed` 嵌入内核；通过 RISC-V `ecall` ABI、共享 UAPI 与每进程句柄表交互                           | [syscall.h](../src/uapi/syscall.h)、[handle_table.h](../src/kernel/proc/handle_table.h)、[process.h](../src/kernel/proc/process.h)                                     |
+
+## 启动与交接顺序
+
+启动编排入口为 [kmain.cc](../src/kernel/kmain.cc)。分页与堆的前置顺序固定，启动上下文到线程上下文的交接为单向过程。
+
+### boot hart（硬件 hart 0，`cpuid = 0`）
+
+| 阶段           | 关键动作                                                                                                                                                 | 完成后满足的前置条件                                     |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| M-mode 入口    | [boot/start.S](../src/kernel/boot/start.S) 分配 boot 栈、置 `tp = 0`；[boot/start.cc](../src/kernel/boot/start.cc) 配置机器状态并以 `satp = 0` 进 S-mode | 具备可用栈，物理 RAM 与 MMIO 可直访，全局 C++ 对象未构造 |
+| 早期发现       | 清 `.bss`、`cxx::init()` 执行 `.init_array`；`platform::init()` 绑定 DTB、尽力挂接 early console 并枚举拓扑与设备                                        | DTB、内存表与设备资源表只读就绪；early console 可输出    |
+| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                                                      | 物理页可分配，共享内核根项冻结，高位堆与内核栈窗口可用   |
+| 内核对象与驱动 | `proc::init()` 建立 `PID 0` 系统进程并创建 `idle`；`driver::probe_all()` 按 `Core → Device → Late` 探测并挂接正式外设                                    | 外部中断、正式串口与关机设备就绪                         |
+| 初始线程与发布 | 默认构建在存在活跃 `CharDevice` 时加载 `#embed` 的 `shell`（测试构建入队 `ktest`）；release 发布 `g_started` 并切入 `idle()`                             | secondary 可继续启动；boot 上下文不再恢复                |
+
+### secondary hart（原子分配稠密 `cpuid = 1, 2, ...`）
+
+secondary 完成 M-mode 交接后 acquire 等待 `g_started`，随后直接启用共享内核根表 `vm::k::pagetable()`，在系统进程 `proc::kernel_proc()` 内创建各自的 `idle`（测试构建额外入队 `ktest` 工作线程）并切入 `idle()`；不重复平台发现、驱动 probe 或创建 shell。
+
+各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，安装 `stvec`、配置定时器并开启中断，随后循环 `wfi()`。
+
+## 虚拟地址空间布局（Sv39）
+
+内核采用 4 KiB 页 Sv39（不支持 superpage），恒等 direct map（`PAGE_OFFSET = 0`）；`vm::k::p2v()` / `v2p()` 仅限 direct-map 区间，不得用于用户地址、高位堆或内核栈。细节见 [vm.h](../src/kernel/mm/vm.h)、[kalloc.h](../src/kernel/mm/kalloc.h) 与 [heap.h](../src/kernel/mm/heap.h)。
+
+| Sv39 根项        | 范围与用途                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------- |
+| 0–127            | direct-map 窗口 `[0, 128 GiB)`：内核镜像（按段分权）、RAM、保留区与设备 MMIO                            |
+| 128–255          | 进程私有用户虚拟空间 `[0x0000_0020_0000_0000, 0x0000_0040_0000_0000)`（128 GiB，`PTE_U=1`，每进程独立） |
+| 256–262          | 共享内核堆（`HEAP_BASE`）：7 个 1 GiB 小对象 arena，每大小类别一个，按页增长                            |
+| 263–507、509–511 | 保留未用                                                                                                |
+| 508              | 共享线程内核栈窗口（`STACK_WINDOW_BASE`，1 GiB）：每线程独占全局唯一带 guard 页的栈槽                   |
+
+**根页表冻结规则**：`vm::k::init()` 为根项 256–262 与 508 预建共享 level-1 表后冻结所有共享内核根项（0–127、256–262、508）。用户进程通过 `vm::create_process_pagetable()` 原样复制共享根项并独享 128–255；运行期堆与内核栈扩展仅写入共享子树下级页表，避免跨进程同步根项。
+
+## 核心设计取舍
+
+- **稠密 `cpuid` 与每 hart 队列**：硬件 `hartid` 仅用于固件交互；内核统一以存入 `tp` 的稠密 `cpuid` 索引 `cpus[]`、锁所有者与启动栈池。调度队列（`ready` / `sleeping`）与 `idle` 按 hart 独立维护，不跨 hart 迁移。
+- **全局共享内核栈窗口且回收不撤映射**：所有线程栈位于根项 508 共享子树，使跨 hart、跨进程与中断上下文都能直接安全访问阻塞线程栈上的 `WaitQueue::waiter` 节点；栈槽回收仅挂回侵入式空闲链而不撤销页表映射，从而避免在尚无跨 hart TLB shootdown 时出现陈旧翻译。
+- **跨特权级拷贝保持 `sstatus.SUM = 0`**：内核全程禁止直接解引用用户虚拟地址，`vm::copy_from_user()` / `copy_to_user()` 通过软件遍历目标进程页表并校验 `PTE_V | PTE_U` 及权限后经 direct-map 完成拷贝，防止非法用户指针触发内核态缺页。
+- **串口 I/O 按调度语义正交拆分**：[ConsoleSink](../src/kernel/console_sink.h) 负责不可调度的同步日志与无锁 panic 通道，[CharDevice](../src/kernel/char_device.h) 负责可睡眠的交互式读写（syscall）；驱动按需组合二者，避免日志或中断路径依赖调度器或引入锁环。
+- **两阶段阻塞握手与切出后即时回收**：`sched::prepare_sleep()` + `sched::sleep()`（见 [schedule.h](../src/kernel/sched/schedule.h)）让调用方在释放资源锁后才进入调度器，无需把外部自旋锁交给调度器；线程/进程退出时挂入 `cpu::dying_thread`，在切到目标线程栈后立即由 `proc::reap_dying()` 回收内核栈槽、线程对象及最后一个线程对应的用户地址空间。
+
+## 跨模块不变量与锁序
+
+| 不变量 / 规则                                                | 约束说明                                                                                                                                                                                        |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 高位堆与线程栈仅在 `vm::enable()` 后访问                     | 分页启用前（含 `.init_array` 构造期）不得触发 `new` 或解引用堆对象                                                                                                                              |
+| boot 上下文切入 `idle()` 为单向交接                          | `idle()` 会归还本 hart 启动栈页，旧 boot 上下文永不恢复                                                                                                                                         |
+| DTB、静态 `fdt::Tree` 与已探测驱动对象存活至内核结束         | 设备名、属性 `string_view` 与子系统设备指针均借用其存储；DTB 自身已记入保留区以防物理池误分配                                                                                                   |
+| 外部中断控制器与 handler 注册早于 `g_started` 发布与中断开启 | 运行期分发表只读，无并发注销或热插拔                                                                                                                                                            |
+| 正常输出锁序：`console → UART`；交互写锁序：`Mutex → UART`   | 睡眠前必须释放 UART 自旋锁；UART 中断仅取设备锁，且须在释放锁后再调用 `sched::wake()`                                                                                                           |
+| panic 路径完全绕过常规锁                                     | 先关本地 `SIE` 并置 panic 闩锁屏蔽设备中断（常规日志丢弃），再经 `ConsoleSink::write_emergency()` 轮询输出                                                                                      |
+| 进程与调度锁序：`ProcessManager → Process → cpu`             | `ProcessManager` 经弱链表与 `try_retain()` 防止并发遍历 UAF；`HandleTable` 锁为严格叶锁（不嵌套且不在锁内释放引用）；`HandleTable::clear()`、`Latch` 及页表/栈回收一律在释放 `Process` 锁后执行 |
+| 调度切换前提：关本地中断（`SIE = 0`）且不持任何自旋锁        | 严禁持自旋锁调用 `sleep()`、`schedule()`、`yield()` 或 `exit_current()`；跨进程切页表由 C++ 调度层在 `switch_context()` 前完成                                                                  |
+| 汇编偏移锁定                                                 | 修改 `kernel_context`、`trap_frame`、`trap_scratch` 或 boot 栈布局须同步核对对应汇编与 `static_assert`                                                                                          |
+
+## 当前边界与非目标
+
+以下为当前演进阶段的明确边界（非疏漏）：
+
+- **硬件与中断**：仅面向 QEMU `virt`，boot hart 固定为硬件 hart 0；PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁；virtio 等外设仅完成发现，尚无块设备驱动。
+- **内存管理**：无跨 hart TLB shootdown、无按需分页、无栈溢出恢复；内核堆仅支持 ≤ 1024 字节且不归还数据页，物理页分配器无引用计数或重复释放检测。
+- **进程与调度**：支持多用户线程、基于 trap 边界的协同退出，以及基于每进程句柄表的最小进程/线程系统调用（`spawn`/`open_process`/`wait`/`kill`/`close`/`proc_list`/`thread_create`/`exit`/`sched_yield`/`getpid`/`gettid`）；尚无不可中断 `WaitQueue` 之外的可中断睡眠、文件系统、统一流/文件句柄表、命令行 `argv` 传参、信号、`fork`/`exec`、优先级、跨 hart 调度迁移或唤醒 IPI；上下文切换不保存/恢复浮点寄存器。
+- **设备与诊断**：平台表与驱动 arena 为固定容量，不支持设备卸载或热插拔；日志无级别过滤，默认构建 panic 后仅停住当前 hart（无内核转储或跨特权级用户栈回溯）。

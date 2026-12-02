@@ -1,0 +1,294 @@
+#pragma once
+
+// Process abstraction (`Process`), RAII address-space owner (`AddressSpace`),
+// and reference-counted handle (`ProcessHandle = RefPtr<Process>`).
+//
+// `PID 0` is the single kernel-lifetime system process (`kernel_proc()`),
+// borrowing the shared kernel root page table (`vm::k::pagetable()`). User
+// processes (`PID >= 1`) own a private Sv39 user address space, track all of
+// their threads in `m_threads`, support multi-threaded U-mode execution with
+// cooperative exit, and are lifetime-managed via `RefPtr<Process>`.
+//
+// Ownership invariant:
+// - Every `Thread` holds a strong `ProcessHandle` (`RefPtr<Process>`) to its
+//   `Process`, keeping detached user processes (such as the embedded shell)
+//   alive until their last thread is reaped in `Process::reap_thread()`.
+// - User threads are created and enqueued atomically via `spawn_user_thread()`
+//   (no unstarted `Created` user threads sit in `m_threads`), preventing any
+//   reference cycle between `Process` and `Thread`.
+//
+// Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> `cpu::lock`.
+// `HandleTable::m_lock` is a strict leaf lock (never nests with other locks or
+// drops references while held). `Latch::m_lock` and memory/page-table/handle
+// reclamation always run outside `Process::m_lock`.
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+#include <type_traits>
+
+#include "concurrency/latch.h"
+#include "concurrency/lock_guard.h"
+#include "concurrency/spinlock.h"
+#include "mm/addr.h"
+#include "proc/handle_table.h"
+#include "proc/thread.h"
+#include "uapi/syscall.h"
+#include "util/list.h"
+#include "util/ref_ptr.h"
+
+namespace proc {
+
+class Process;
+class ProcessManager;
+
+// Monotonic process identifier (`0` is reserved for the kernel system process).
+using Pid = uint64_t;
+constexpr Pid KERNEL_PID = 0;
+
+// Lifecycle state of a process. `PID 0` remains `Alive` forever.
+enum class ProcessState : uint32_t {
+    Alive,    // running (or newly created)
+    Exiting,  // termination reason recorded; waiting for active thread(s) to exit
+    Exited,   // all threads detached/reaped, user address space freed, exit status final
+};
+
+// Final termination status of a user process.
+struct exit_status {
+    int64_t code = 0;          // status passed to EXIT_GROUP / terminate(), or -1 on user fault
+    uint64_t fault_cause = 0;  // 0 on normal exit; scause on unhandled user fault
+};
+
+// Consistent snapshot of a process's lifecycle state and attached thread count.
+struct process_state_snapshot {
+    ProcessState state = ProcessState::Alive;
+    size_t thread_count = 0;
+};
+
+// RAII wrapper for a process's Sv39 root page table.
+//
+// User processes own their private root page table (`own_user()`) and reclaim
+// all user mappings + root page table on `reset()` or destruction. The kernel
+// system process borrows `vm::k::pagetable()` (`borrow_kernel()`) and never
+// frees it.
+class AddressSpace {
+public:
+    constexpr AddressSpace() noexcept = default;
+
+    ~AddressSpace() noexcept {
+        reset();
+    }
+
+    AddressSpace(const AddressSpace&) = delete;
+    AddressSpace& operator= (const AddressSpace&) = delete;
+
+    AddressSpace(AddressSpace&& other) noexcept :
+        m_pagetable(other.m_pagetable), m_owned(other.m_owned) {
+        other.m_pagetable = null_paddr();
+        other.m_owned = false;
+    }
+
+    AddressSpace& operator= (AddressSpace&& other) noexcept {
+        if(this != &other) {
+            reset();
+            m_pagetable = other.m_pagetable;
+            m_owned = other.m_owned;
+            other.m_pagetable = null_paddr();
+            other.m_owned = false;
+        }
+        return *this;
+    }
+
+    [[nodiscard]] static AddressSpace borrow_kernel(Paddr kernel_pt) noexcept;
+    [[nodiscard]] static AddressSpace own_user(Paddr user_pt) noexcept;
+
+    // Idempotently reclaim an owned user address space. Caller must ensure no
+    // hart is actively executing with `satp == satp()`.
+    void reset() noexcept;
+
+    [[nodiscard]] Paddr pagetable() const noexcept {
+        return m_pagetable;
+    }
+
+    [[nodiscard]] uint64_t satp() const noexcept;
+
+private:
+    AddressSpace(Paddr pagetable, bool owned) noexcept : m_pagetable(pagetable), m_owned(owned) {}
+
+    Paddr m_pagetable = null_paddr();
+    bool m_owned = false;
+};
+
+// One process: PID, Sv39 address space, owned thread list, synchronized exit
+// state, and one-shot exit completion latch.
+class Process : public RefCounted<Process> {
+public:
+    ~Process() noexcept;
+
+    Process(const Process&) = delete;
+    Process& operator= (const Process&) = delete;
+    Process(Process&&) = delete;
+    Process& operator= (Process&&) = delete;
+
+    [[nodiscard]] Pid pid() const noexcept {
+        return m_pid;
+    }
+
+    [[nodiscard]] std::string_view name() const noexcept {
+        return std::string_view{m_name, m_name_len};
+    }
+
+    [[nodiscard]] bool is_kernel() const noexcept {
+        return m_pid == KERNEL_PID;
+    }
+
+    [[nodiscard]] HandleTable& handles() noexcept {
+        return m_handles;
+    }
+
+    [[nodiscard]] const HandleTable& handles() const noexcept {
+        return m_handles;
+    }
+
+    [[nodiscard]] Paddr pagetable() const noexcept;
+
+    // Encoded Sv39 `satp` value (0 once reclaimed on exit).
+    [[nodiscard]] uint64_t satp() const noexcept;
+
+    [[nodiscard]] ProcessState state() const noexcept;
+
+    [[nodiscard]] process_state_snapshot snapshot_state() const noexcept;
+
+    [[nodiscard]] bool is_exiting() const noexcept {
+        return state() != ProcessState::Alive;
+    }
+
+    // Create a kernel thread in `PID 0` (`ThreadState::Created`, not enqueued).
+    // Intended for per-hart `idle` threads that are never placed on `ready`.
+    // Requires `is_kernel()` and `vm::enable()`. Panics on resource exhaustion.
+    [[nodiscard]] Thread* create_kernel_thread(void (*entry)()) noexcept;
+
+    // Create and immediately enqueue a kernel thread in `PID 0` on the current
+    // hart, returning its `Tid`. Requires `is_kernel()` and `vm::enable()`.
+    [[nodiscard]] Tid spawn_kernel_thread(void (*entry)()) noexcept;
+
+    // Atomically create and enqueue a user-mode thread on the current hart with
+    // `user_sp` 16-byte aligned and initial `a0 == arg`. Returns its `Tid`, or
+    // `std::nullopt` if the process is already `Exiting`/`Exited`. Requires
+    // `!is_kernel()` and `vm::enable()`.
+    [[nodiscard]] std::optional<Tid> spawn_user_thread(Vaddr entry_pc,
+                                                       Vaddr user_sp,
+                                                       uint64_t arg = 0) noexcept;
+
+    // Number of threads currently attached to this process.
+    [[nodiscard]] size_t thread_count() const noexcept;
+
+    // Visit every thread currently attached to this process while holding
+    // `m_lock`. If `fn(const Thread&)` returns `bool`, returning `false` stops
+    // iteration early. Callback must not sleep or re-enter `Process` or
+    // `ProcessManager`.
+    template <typename Fn>
+    void for_each_thread(Fn&& fn) const noexcept {
+        LockGuard guard{m_lock};
+        for(const Thread& t: m_threads) {
+            if constexpr(std::is_same_v<decltype(fn(t)), bool>) {
+                if(!fn(t)) {
+                    return;
+                }
+            } else {
+                fn(t);
+            }
+        }
+    }
+
+    // Find thread `tid` under `m_lock` and invoke `fn(const Thread&)` while
+    // holding `m_lock`. Returns true if found, false otherwise.
+    template <typename Fn>
+    [[nodiscard]] bool with_thread(Tid tid, Fn&& fn) const noexcept {
+        bool found = false;
+        for_each_thread([&](const Thread& t) noexcept {
+            if(t.tid() == tid) {
+                fn(t);
+                found = true;
+                return false;
+            }
+            return true;
+        });
+        return found;
+    }
+
+    // Request termination of this user process with `(code, fault_cause)`.
+    // First termination reason wins (`Alive -> Exiting`); active threads
+    // observe `is_exiting()` and retire at their next U-mode entry/return
+    // boundary. If no threads remain, transitions immediately to `Exited`,
+    // frees the user address space, and wakes `wait()` callers. Must not be
+    // called on `PID 0`.
+    void terminate(int64_t code, uint64_t fault_cause = 0) noexcept;
+
+    // Block the calling non-idle thread until this process reaches
+    // `ProcessState::Exited` and return its final `exit_status`. Requires local
+    // interrupts enabled, no spinlock held, and a caller outside this process.
+    // Note: on SMP, if the last thread is reaped on another hart, `wait()` may
+    // return just before that hart destroys the thread and releases its
+    // `ProcessHandle`.
+    [[nodiscard]] exit_status wait() noexcept;
+
+    // Non-blocking check: returns the final `exit_status` once `Exited`, or
+    // `std::nullopt` while still `Alive`/`Exiting`.
+    [[nodiscard]] std::optional<exit_status> try_status() noexcept;
+
+private:
+    friend class RefCounted<Process>;
+    friend class ProcessManager;
+    friend void reap_dying() noexcept;
+
+    Process(Pid pid, AddressSpace address_space, std::string_view name) noexcept;
+
+    void on_zero_refs() noexcept;
+    [[nodiscard]] bool try_complete_exit_locked(AddressSpace& reclaimed_as) noexcept;
+    void reap_thread(Thread* dead) noexcept;
+
+    // Immutable after construction.
+    const Pid m_pid;
+    char m_name[uapi::PROC_NAME_MAX]{};
+    size_t m_name_len = 0;
+
+    // Guarded by `m_lock` (`mutable` so `const` observers called from
+    // `proc::for_each` / `proc::find_if` can synchronize reads).
+    mutable Spinlock m_lock{};
+    AddressSpace m_address_space;
+    Thread::ProcList m_threads{};
+    ProcessState m_state = ProcessState::Alive;
+    exit_status m_exit_status{};
+
+    // Self-synchronized per-process handle table (cleared upon reaching Exited).
+    HandleTable m_handles{};
+
+    // Self-synchronized completion latch (signaled outside `m_lock`).
+    Latch m_exited{};
+
+    // Guarded by `ProcessManager`'s lock.
+    IntrusiveLink<Process> m_manager_link{};
+
+public:
+    using ManagerList = MemberIntrusiveList<Process, &Process::m_manager_link>;
+};
+
+// Terminate only the calling user thread. If this is the last attached thread
+// of an `Alive` process, the process transitions to `Exited` with default
+// `exit_status{0, 0}`; otherwise the process remains `Alive`. Never returns;
+// must not be called from `PID 0`.
+[[noreturn]] void exit_current_thread() noexcept;
+
+// Terminate the current user process with `(code, fault_cause)` and retire the
+// current thread. First termination reason wins (`Alive -> Exiting`). Never
+// returns; must not be called from `PID 0`.
+[[noreturn]] void exit_current_process(int64_t code, uint64_t fault_cause = 0) noexcept;
+
+// Reclaim any exited thread parked in `mycpu()->dying_thread` after switching
+// off its kernel stack and address space. No-op when `dying_thread == nullptr`.
+// Must be called with local interrupts disabled and no spinlock held.
+void reap_dying() noexcept;
+
+}  // namespace proc

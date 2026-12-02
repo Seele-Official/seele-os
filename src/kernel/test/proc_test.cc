@@ -1,0 +1,429 @@
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string.h>
+
+#include "hart.h"
+#include "riscv.h"
+#include "concurrency/intr_guard.h"
+#include "mm/addr.h"
+#include "mm/kalloc.h"
+#include "mm/vm.h"
+#include "platform/platform.h"
+#include "proc/process.h"
+#include "proc/process_manager.h"
+#include "sched/schedule.h"
+#include "test/ktest.h"
+#include "uapi/syscall.h"
+
+namespace {
+
+constexpr uint32_t rv_addi(uint32_t rd, uint32_t rs1, int32_t imm) noexcept {
+    return ((static_cast<uint32_t>(imm) & 0xfffu) << 20) | (rs1 << 15) | (0u << 12) | (rd << 7) |
+           0x13u;
+}
+
+constexpr uint32_t rv_beq(uint32_t rs1, uint32_t rs2, int32_t offset) noexcept {
+    const uint32_t u = static_cast<uint32_t>(offset);
+    const uint32_t imm12 = (u >> 12) & 0x1u;
+    const uint32_t imm10_5 = (u >> 5) & 0x3fu;
+    const uint32_t imm4_1 = (u >> 1) & 0xfu;
+    const uint32_t imm11 = (u >> 11) & 0x1u;
+    return (imm12 << 31) | (imm10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (0u << 12) |
+           (imm4_1 << 8) | (imm11 << 7) | 0x63u;
+}
+
+constexpr uint32_t RV_ECALL = 0x00000073u;
+constexpr uint32_t X0 = 0;
+constexpr uint32_t A0 = 10;
+constexpr uint32_t A7 = 17;
+
+constexpr Vaddr SPIN_CODE_VA = vm::u::BASE + 0x10000;
+constexpr Vaddr EXIT_CODE_VA = vm::u::BASE + 0x11000;
+
+[[nodiscard]] constexpr Vaddr thread_stack_top(size_t index) noexcept {
+    // Space each test thread's 1-page stack 2 pages apart (leaving an unmapped
+    // guard page between stacks).
+    return vm::u::STACK_TOP - index * 2 * riscv::PGSIZE;
+}
+
+[[nodiscard]] uint64_t two_second_deadline() noexcept {
+    const uint64_t hz = platform::info().timebase_frequency() != 0
+                            ? platform::info().timebase_frequency()
+                            : 10'000'000ull;
+    return riscv::csrr(riscv::registers::time) + hz * 2;
+}
+
+template <typename Pred>
+[[nodiscard]] bool wait_with_yield(Pred&& predicate) noexcept {
+    const uint64_t deadline = two_second_deadline();
+    while(!predicate()) {
+        if(riscv::csrr(riscv::registers::time) >= deadline) {
+            return false;
+        }
+        {
+            IntrGuard intr_guard{};
+            sched::yield();
+        }
+    }
+    return true;
+}
+
+// Map two U-mode code pages (`SPIN_CODE_VA` = infinite loop, `EXIT_CODE_VA` =
+// `EXIT_GROUP(exit_code)`) and `stack_count` distinct 1-page user stacks.
+[[nodiscard]] Paddr make_multithread_pagetable(int32_t exit_code, size_t stack_count) noexcept {
+    const Paddr pt = vm::create_process_pagetable();
+    const Paddr spin_pa = phymem::alloc();
+    const Paddr exit_pa = phymem::alloc();
+    if(is_null(pt) || is_null(spin_pa) || is_null(exit_pa)) {
+        return null_paddr();
+    }
+
+    const uint32_t spin_prog[] = {
+        rv_beq(X0, X0, 0),
+    };
+    const uint32_t exit_prog[] = {
+        rv_addi(A0, X0, exit_code),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+        RV_ECALL,
+    };
+
+    auto* const spin_dst = to_pointer<uint32_t>(vm::k::p2v(spin_pa));
+    auto* const exit_dst = to_pointer<uint32_t>(vm::k::p2v(exit_pa));
+    memset(spin_dst, 0, riscv::PGSIZE);
+    memset(exit_dst, 0, riscv::PGSIZE);
+    memcpy(spin_dst, spin_prog, sizeof(spin_prog));
+    memcpy(exit_dst, exit_prog, sizeof(exit_prog));
+
+    if(!vm::u::map_pages(pt, SPIN_CODE_VA, riscv::PGSIZE, spin_pa, riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map_pages(pt, EXIT_CODE_VA, riscv::PGSIZE, exit_pa, riscv::PTE_R | riscv::PTE_X)) {
+        vm::u::destroy_mappings(pt);
+        phymem::free(pt);
+        return null_paddr();
+    }
+
+    for(size_t i = 0; i < stack_count; ++i) {
+        const Paddr stack_pa = phymem::alloc();
+        if(is_null(stack_pa)) {
+            vm::u::destroy_mappings(pt);
+            phymem::free(pt);
+            return null_paddr();
+        }
+        memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+        const Vaddr page_va = thread_stack_top(i) - riscv::PGSIZE;
+        if(!vm::u::map_pages(pt, page_va, riscv::PGSIZE, stack_pa, riscv::PTE_R | riscv::PTE_W)) {
+            phymem::free(stack_pa);
+            vm::u::destroy_mappings(pt);
+            phymem::free(pt);
+            return null_paddr();
+        }
+    }
+
+    riscv::fence_i();
+    return pt;
+}
+
+KTEST_CASE(proc, manager_pid_and_traversal) {
+    const size_t baseline_total = proc::process_count();
+    const size_t baseline_user = proc::user_process_count();
+
+    // PID 0 is the kernel-lifetime system process.
+    proc::Process* const kproc = proc::kernel_proc();
+    KTEST_ASSERT(kproc != nullptr);
+    KTEST_EXPECT_EQ(kproc->pid(), proc::KERNEL_PID);
+    KTEST_EXPECT(kproc->is_kernel());
+    KTEST_EXPECT(kproc->thread_count() >= size_t{1});
+
+    proc::ProcessHandle found_kernel = proc::find(proc::KERNEL_PID);
+    KTEST_ASSERT(static_cast<bool>(found_kernel));
+    KTEST_EXPECT_EQ(found_kernel.get(), kproc);
+    found_kernel.reset();
+
+    KTEST_EXPECT(!proc::find(999'999));
+
+    proc::ProcessHandle p1 = proc::create_process(vm::create_process_pagetable());
+    proc::ProcessHandle p2 = proc::create_process(vm::create_process_pagetable());
+    const proc::Pid pid1 = p1->pid();
+    const proc::Pid pid2 = p2->pid();
+
+    KTEST_EXPECT(!p1->is_kernel());
+    KTEST_EXPECT(!p2->is_kernel());
+    KTEST_EXPECT(pid1 >= proc::Pid{1});
+    KTEST_EXPECT_EQ(pid2, pid1 + 1);
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user + 2);
+    KTEST_EXPECT_EQ(proc::process_count(), baseline_total + 2);
+
+    KTEST_EXPECT_EQ(proc::find(pid1).get(), p1.get());
+    KTEST_EXPECT_EQ(proc::find(pid2).get(), p2.get());
+
+    proc::ProcessHandle by_pred =
+        proc::find_if([pid2](const proc::Process& p) noexcept { return p.pid() == pid2; });
+    KTEST_EXPECT_EQ(by_pred.get(), p2.get());
+    by_pred.reset();
+
+    bool saw_kernel = false;
+    bool saw_p1 = false;
+    bool saw_p2 = false;
+    size_t visited = 0;
+    proc::for_each([&](const proc::Process& p) noexcept {
+        ++visited;
+        if(p.pid() == proc::KERNEL_PID) {
+            saw_kernel = true;
+        } else if(p.pid() == pid1) {
+            saw_p1 = true;
+        } else if(p.pid() == pid2) {
+            saw_p2 = true;
+        }
+    });
+    KTEST_EXPECT(saw_kernel);
+    KTEST_EXPECT(saw_p1);
+    KTEST_EXPECT(saw_p2);
+    KTEST_EXPECT(visited >= baseline_total + 2);
+
+    // Early stop via bool callback.
+    size_t stopped_after = 0;
+    proc::for_each([&](const proc::Process&) noexcept {
+        ++stopped_after;
+        return false;
+    });
+    KTEST_EXPECT_EQ(stopped_after, size_t{1});
+
+    p1.reset();
+    KTEST_EXPECT(!proc::find(pid1));
+    KTEST_EXPECT_EQ(proc::find(pid2).get(), p2.get());
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user + 1);
+    KTEST_EXPECT_EQ(proc::process_count(), baseline_total + 1);
+
+    p2.reset();
+    KTEST_EXPECT(!proc::find(pid2));
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+    KTEST_EXPECT_EQ(proc::process_count(), baseline_total);
+}
+
+KTEST_CASE(proc, thread_query_and_terminate) {
+    const size_t baseline_user = proc::user_process_count();
+
+    // Part A: Process::terminate() on a zero-thread user process frees its
+    // user address space immediately and transitions directly to Exited.
+    {
+        const Paddr pt = make_multithread_pagetable(0, 1);
+        KTEST_ASSERT(!is_null(pt));
+        proc::ProcessHandle uproc = proc::create_process(pt);
+
+        uproc->terminate(17);
+        KTEST_EXPECT_EQ(uproc->state(), proc::ProcessState::Exited);
+        KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+        KTEST_EXPECT(is_null(uproc->pagetable()));
+        KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
+
+        const std::optional<proc::exit_status> polled = uproc->try_status();
+        KTEST_ASSERT(polled.has_value());
+        KTEST_EXPECT_EQ(polled->code, int64_t{17});
+        KTEST_EXPECT_EQ(polled->fault_cause, uint64_t{0});
+
+        const proc::exit_status waited = uproc->wait();
+        KTEST_EXPECT_EQ(waited.code, int64_t{17});
+
+        // Cannot spawn threads once terminated.
+        KTEST_EXPECT(!uproc->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(0)).has_value());
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+
+    // Part B: Inspect active threads via with_thread() / for_each_thread() and
+    // terminate them externally via Process::terminate().
+    {
+        const Paddr pt = make_multithread_pagetable(0, 2);
+        KTEST_ASSERT(!is_null(pt));
+        proc::ProcessHandle uproc = proc::create_process(pt);
+        const proc::Pid pid = uproc->pid();
+
+        Vaddr kstack1{};
+        Vaddr kstack2{};
+        {
+            IntrGuard intr_guard{};
+            const std::optional<proc::Tid> t1 =
+                uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+            const std::optional<proc::Tid> t2 =
+                uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(1));
+            KTEST_ASSERT(t1.has_value() && t2.has_value());
+            KTEST_EXPECT_NE(*t1, *t2);
+            KTEST_EXPECT_EQ(uproc->thread_count(), size_t{2});
+
+            KTEST_ASSERT(uproc->with_thread(*t1, [&](const proc::Thread& t) noexcept {
+                kstack1 = t.kstack().base();
+                KTEST_EXPECT_EQ(t.state(), proc::ThreadState::Ready);
+                KTEST_EXPECT(t.is_user());
+            }));
+            KTEST_ASSERT(uproc->with_thread(*t2, [&](const proc::Thread& t) noexcept {
+                kstack2 = t.kstack().base();
+                KTEST_EXPECT_EQ(t.state(), proc::ThreadState::Ready);
+            }));
+            KTEST_EXPECT(!uproc->with_thread(999'999, [](const proc::Thread&) noexcept {}));
+
+            size_t seen = 0;
+            bool saw_t1 = false;
+            bool saw_t2 = false;
+            uproc->for_each_thread([&](const proc::Thread& t) noexcept {
+                ++seen;
+                if(t.tid() == *t1) {
+                    saw_t1 = true;
+                } else if(t.tid() == *t2) {
+                    saw_t2 = true;
+                }
+            });
+            KTEST_EXPECT_EQ(seen, size_t{2});
+            KTEST_EXPECT(saw_t1);
+            KTEST_EXPECT(saw_t2);
+
+            size_t stopped_after = 0;
+            uproc->for_each_thread([&](const proc::Thread&) noexcept {
+                ++stopped_after;
+                return false;
+            });
+            KTEST_EXPECT_EQ(stopped_after, size_t{1});
+        }
+
+        uproc->terminate(23);
+        const proc::exit_status waited = uproc->wait();
+        KTEST_EXPECT_EQ(waited.code, int64_t{23});
+        KTEST_EXPECT_EQ(waited.fault_cause, uint64_t{0});
+        KTEST_EXPECT_EQ(uproc->state(), proc::ProcessState::Exited);
+        KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+        KTEST_EXPECT(is_null(uproc->pagetable()));
+        KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
+
+        const std::optional<Vaddr> slot_a = vm::k::alloc_stack();
+        const std::optional<Vaddr> slot_b = vm::k::alloc_stack();
+        KTEST_ASSERT(slot_a.has_value() && slot_b.has_value());
+        const bool same_pair = (*slot_a == kstack1 && *slot_b == kstack2) ||
+                               (*slot_a == kstack2 && *slot_b == kstack1);
+        KTEST_EXPECT(same_pair);
+        vm::k::free_stack(*slot_b);
+        vm::k::free_stack(*slot_a);
+
+        uproc.reset();
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+        KTEST_EXPECT(!proc::find(pid));
+    }
+}
+
+KTEST_CASE(proc, multithread_cooperative_exit) {
+    const size_t baseline_user = proc::user_process_count();
+
+    const Paddr pt = make_multithread_pagetable(42, 2);
+    KTEST_ASSERT(!is_null(pt));
+    proc::ProcessHandle uproc = proc::create_process(pt);
+
+    Vaddr kstack_spin{};
+    Vaddr kstack_exit{};
+    {
+        IntrGuard intr_guard{};
+        const std::optional<proc::Tid> t_spin =
+            uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+        const std::optional<proc::Tid> t_exit =
+            uproc->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(1));
+        KTEST_ASSERT(t_spin.has_value() && t_exit.has_value());
+
+        KTEST_ASSERT(uproc->with_thread(*t_spin, [&](const proc::Thread& t) noexcept {
+            kstack_spin = t.kstack().base();
+        }));
+        KTEST_ASSERT(uproc->with_thread(*t_exit, [&](const proc::Thread& t) noexcept {
+            kstack_exit = t.kstack().base();
+        }));
+    }
+
+    // t_exit calls EXIT_GROUP(42), setting ProcessState::Exiting; t_spin
+    // observes process().is_exiting() on its next trap boundary and exits.
+    const proc::exit_status status = uproc->wait();
+    KTEST_EXPECT_EQ(status.code, int64_t{42});
+    KTEST_EXPECT_EQ(status.fault_cause, uint64_t{0});
+    KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+    KTEST_EXPECT(is_null(uproc->pagetable()));
+    KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
+
+    const std::optional<Vaddr> slot_a = vm::k::alloc_stack();
+    const std::optional<Vaddr> slot_b = vm::k::alloc_stack();
+    KTEST_ASSERT(slot_a.has_value() && slot_b.has_value());
+    const bool same_pair = (*slot_a == kstack_spin && *slot_b == kstack_exit) ||
+                           (*slot_a == kstack_exit && *slot_b == kstack_spin);
+    KTEST_EXPECT(same_pair);
+    vm::k::free_stack(*slot_b);
+    vm::k::free_stack(*slot_a);
+
+    uproc.reset();
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+}
+
+proc::Pid g_smp_pid = 0;
+size_t g_smp_baseline_user = 0;
+
+KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
+    const size_t harts = ktest::hart_count();
+    const uint64_t self = cpuid();
+
+    proc::ProcessHandle local_owner{};
+
+    if(self == 0) {
+        g_smp_baseline_user = proc::user_process_count();
+        const Paddr pt = make_multithread_pagetable(55, harts + 1);
+        KTEST_ASSERT(!is_null(pt));
+        local_owner = proc::create_process(pt);
+        g_smp_pid = local_owner->pid();
+    }
+    ktest::barrier();
+
+    // Every secondary hart looks up the shared user process via proc::find(),
+    // traverses the table concurrently, and spawns a spinning U-mode thread on
+    // its own hart.
+    if(self > 0) {
+        proc::ProcessHandle found = proc::find(g_smp_pid);
+        KTEST_ASSERT(static_cast<bool>(found));
+
+        bool saw_target = false;
+        proc::for_each([&](const proc::Process& p) noexcept {
+            if(p.pid() == g_smp_pid) {
+                saw_target = true;
+            }
+        });
+        KTEST_EXPECT(saw_target);
+
+        const std::optional<proc::Tid> tid =
+            found->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(self));
+        KTEST_ASSERT(tid.has_value());
+    }
+    ktest::barrier();
+
+    if(self == 0) {
+        KTEST_EXPECT(local_owner->thread_count() >= harts - 1);
+        // Spawn one spinning thread on hart 0 too (covers 1-hart runs), plus
+        // the exiting thread that calls EXIT_GROUP(55).
+        const std::optional<proc::Tid> spin0 =
+            local_owner->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+        const std::optional<proc::Tid> exiter =
+            local_owner->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(harts));
+        KTEST_ASSERT(spin0.has_value());
+        KTEST_ASSERT(exiter.has_value());
+
+        const proc::exit_status status = local_owner->wait();
+        KTEST_EXPECT_EQ(status.code, int64_t{55});
+        KTEST_EXPECT_EQ(status.fault_cause, uint64_t{0});
+        KTEST_EXPECT_EQ(local_owner->thread_count(), size_t{0});
+        KTEST_EXPECT(is_null(local_owner->pagetable()));
+        KTEST_EXPECT_EQ(local_owner->satp(), uint64_t{0});
+    }
+    ktest::barrier();
+
+    if(self == 0) {
+        local_owner.reset();
+
+        // On SMP, the last thread may finish destroying itself and releasing
+        // its ProcessHandle on another hart right after wait() unblocked.
+        KTEST_ASSERT(wait_with_yield(
+            [&]() noexcept { return proc::user_process_count() == g_smp_baseline_user; }));
+        KTEST_EXPECT(!proc::find(g_smp_pid));
+    }
+    ktest::barrier();
+}
+
+}  // namespace

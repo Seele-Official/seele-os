@@ -1,0 +1,60 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 25,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "qemu-virt",
+            "displayName": "QEMU virt / GCC 16 / RV64GC",
+            "description": "Bare-metal RISC-V 64-bit kernel for QEMU virt, no OpenSBI",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build",
+            "toolchainFile": "${sourceDir}/cmake/riscv64-unknown-elf.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "SEELE_RISCV_ARCH": "rv64gc",
+                "SEELE_RISCV_ABI": "lp64d",
+                "SEELE_RISCV_CMODEL": "medany"
+            }
+        },
+        {
+            "name": "qemu-virt-test",
+            "inherits": "qemu-virt",
+            "displayName": "QEMU virt / GCC 16 / RV64GC (In-Kernel Tests)",
+            "description": "Debug kernel build with KTest runner and test suites enabled",
+            "binaryDir": "${sourceDir}/build-test",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SEELE_TESTS": "ON"
+            }
+        },
+        {
+            "name": "host-test",
+            "displayName": "Host x86-64 Unit Tests (ASan + UBSan)",
+            "description": "Native host unit tests for hardware-independent kernel modules",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build-host",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "SEELE_HOST_TESTS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "qemu-virt",
+            "configurePreset": "qemu-virt"
+        },
+        {
+            "name": "qemu-virt-test",
+            "configurePreset": "qemu-virt-test"
+        },
+        {
+            "name": "host-test",
+            "configurePreset": "host-test"
+        }
+    ]
+}

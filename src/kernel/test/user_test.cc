@@ -1,0 +1,919 @@
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+#include <string.h>
+
+#include "riscv.h"
+#include "concurrency/intr_guard.h"
+#include "concurrency/semaphore.h"
+#include "mm/addr.h"
+#include "mm/kalloc.h"
+#include "mm/vm.h"
+#include "platform/platform.h"
+#include "proc/elf_format.h"
+#include "proc/elf_loader.h"
+#include "proc/handle_table.h"
+#include "proc/process.h"
+#include "proc/process_manager.h"
+#include "proc/user_programs.h"
+#include "sched/schedule.h"
+#include "test/ktest.h"
+#include "uapi/syscall.h"
+
+namespace {
+
+// Minimal RV64I encoders for self-contained U-mode test payloads.
+constexpr uint32_t rv_addi(uint32_t rd, uint32_t rs1, int32_t imm) noexcept {
+    return ((static_cast<uint32_t>(imm) & 0xfffu) << 20) | (rs1 << 15) | (0u << 12) | (rd << 7) |
+           0x13u;
+}
+
+constexpr uint32_t rv_lui(uint32_t rd, uint32_t imm20) noexcept {
+    return (imm20 << 12) | (rd << 7) | 0x37u;
+}
+
+constexpr uint32_t rv_auipc(uint32_t rd, uint32_t imm20) noexcept {
+    return (imm20 << 12) | (rd << 7) | 0x17u;
+}
+
+constexpr uint32_t rv_ld(uint32_t rd, uint32_t rs1, int32_t imm) noexcept {
+    return ((static_cast<uint32_t>(imm) & 0xfffu) << 20) | (rs1 << 15) | (3u << 12) | (rd << 7) |
+           0x03u;
+}
+
+constexpr uint32_t rv_sd(uint32_t rs2, uint32_t rs1, int32_t imm) noexcept {
+    const uint32_t u = static_cast<uint32_t>(imm);
+    const uint32_t imm11_5 = (u >> 5) & 0x7fu;
+    const uint32_t imm4_0 = u & 0x1fu;
+    return (imm11_5 << 25) | (rs2 << 20) | (rs1 << 15) | (3u << 12) | (imm4_0 << 7) | 0x23u;
+}
+
+constexpr uint32_t rv_branch(uint32_t funct3, uint32_t rs1, uint32_t rs2, int32_t offset) noexcept {
+    const uint32_t u = static_cast<uint32_t>(offset);
+    const uint32_t imm12 = (u >> 12) & 0x1u;
+    const uint32_t imm10_5 = (u >> 5) & 0x3fu;
+    const uint32_t imm4_1 = (u >> 1) & 0xfu;
+    const uint32_t imm11 = (u >> 11) & 0x1u;
+    return (imm12 << 31) | (imm10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (funct3 << 12) |
+           (imm4_1 << 8) | (imm11 << 7) | 0x63u;
+}
+
+constexpr uint32_t rv_beq(uint32_t rs1, uint32_t rs2, int32_t offset) noexcept {
+    return rv_branch(0u, rs1, rs2, offset);
+}
+
+constexpr uint32_t rv_bne(uint32_t rs1, uint32_t rs2, int32_t offset) noexcept {
+    return rv_branch(1u, rs1, rs2, offset);
+}
+
+constexpr uint32_t rv_bge(uint32_t rs1, uint32_t rs2, int32_t offset) noexcept {
+    return rv_branch(5u, rs1, rs2, offset);
+}
+
+constexpr uint32_t RV_ECALL = 0x00000073u;
+
+// RISC-V register numbers used in the test snippets.
+constexpr uint32_t X0 = 0;
+constexpr uint32_t T0 = 5;
+constexpr uint32_t T1 = 6;
+constexpr uint32_t S1 = 9;
+constexpr uint32_t A0 = 10;
+constexpr uint32_t A1 = 11;
+constexpr uint32_t A2 = 12;
+constexpr uint32_t A7 = 17;
+constexpr uint32_t S2 = 18;
+constexpr uint32_t S3 = 19;
+constexpr uint32_t S4 = 20;
+constexpr uint32_t S5 = 21;
+constexpr uint32_t S6 = 22;
+
+struct ProgBuilder {
+    uint32_t* buf;
+    size_t count = 0;
+
+    void emit(uint32_t insn) noexcept {
+        this->buf[this->count++] = insn;
+    }
+
+    void li_small(uint32_t rd, int32_t imm12) noexcept {
+        emit(rv_addi(rd, X0, imm12));
+    }
+
+    void mv(uint32_t rd, uint32_t rs) noexcept {
+        emit(rv_addi(rd, rs, 0));
+    }
+
+    void syscall(uint64_t nr) noexcept {
+        li_small(A7, static_cast<int32_t>(nr));
+        emit(RV_ECALL);
+    }
+
+    void fail_unless_eq(uint32_t reg, int32_t expected, int32_t fail_code) noexcept {
+        li_small(T1, expected);
+        emit(rv_beq(reg, T1, 16));
+        li_small(A0, fail_code);
+        syscall(uapi::sys::EXIT_GROUP);
+    }
+
+    void fail_unless_ge(uint32_t reg, int32_t min_val, int32_t fail_code) noexcept {
+        li_small(T1, min_val);
+        emit(rv_bge(reg, T1, 16));
+        li_small(A0, fail_code);
+        syscall(uapi::sys::EXIT_GROUP);
+    }
+
+    void fail_unless_ne(uint32_t r1, uint32_t r2, int32_t fail_code) noexcept {
+        emit(rv_bne(r1, r2, 16));
+        li_small(A0, fail_code);
+        syscall(uapi::sys::EXIT_GROUP);
+    }
+};
+
+constexpr Vaddr TEST_CODE_VA = vm::u::BASE + 0x10000;
+constexpr Vaddr TEST_DATA_VA = vm::u::BASE + 0x20000;
+constexpr Vaddr TEST_STACK_PAGE_VA = vm::u::STACK_TOP - riscv::PGSIZE;
+
+[[nodiscard]] uint64_t two_second_deadline() noexcept {
+    const uint64_t hz = platform::info().timebase_frequency() != 0
+                            ? platform::info().timebase_frequency()
+                            : 10'000'000ull;
+    return riscv::csrr(riscv::registers::time) + hz * 2;
+}
+
+template <typename Pred>
+[[nodiscard]] bool wait_with_yield(Pred&& predicate) noexcept {
+    const uint64_t deadline = two_second_deadline();
+    while(!predicate()) {
+        if(riscv::csrr(riscv::registers::time) >= deadline) {
+            return false;
+        }
+        {
+            IntrGuard intr_guard{};
+            sched::yield();
+        }
+    }
+    return true;
+}
+
+// Build a minimal U-mode process page table containing a code page at
+// `TEST_CODE_VA` and a 1-page stack at `TEST_STACK_PAGE_VA`.
+[[nodiscard]] Paddr make_simple_user_pagetable(std::span<const uint32_t> code) noexcept {
+    const Paddr pt = vm::create_process_pagetable();
+    const Paddr code_pa = phymem::alloc();
+    const Paddr stack_pa = phymem::alloc();
+    if(is_null(pt) || is_null(code_pa) || is_null(stack_pa)) {
+        return null_paddr();
+    }
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memcpy(code_dst, code.data(), code.size_bytes());
+
+    if(!vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map_pages(pt,
+                         TEST_STACK_PAGE_VA,
+                         riscv::PGSIZE,
+                         stack_pa,
+                         riscv::PTE_R | riscv::PTE_W)) {
+        vm::u::destroy_mappings(pt);
+        phymem::free(pt);
+        return null_paddr();
+    }
+
+    riscv::fence_i();
+    return pt;
+}
+
+Semaphore g_kthread_ran{0};
+
+void kthread_self_exit_fn() noexcept {
+    g_kthread_ran.release();
+}
+
+KTEST_CASE(user, embedded_user_programs_load) {
+    const std::span<const proc::user_program_entry> programs = proc::user_programs();
+    KTEST_ASSERT(programs.size() >= 4);
+
+    for(const proc::user_program_entry& entry: programs) {
+        KTEST_ASSERT(entry.image.size() > sizeof(elf::elf64_ehdr));
+
+        const Paddr pt = vm::create_process_pagetable();
+        KTEST_ASSERT(!is_null(pt));
+
+        const std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(pt, entry.image);
+        KTEST_ASSERT(loaded.has_value());
+        KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, loaded->entry));
+        KTEST_EXPECT_EQ(loaded->user_sp, vm::u::STACK_TOP);
+
+        // Entry page must be executable and readable from U-mode, never writable (W^X).
+        KTEST_EXPECT(vm::u::translate(pt, loaded->entry, riscv::PTE_R | riscv::PTE_X).has_value());
+        KTEST_EXPECT(!vm::u::translate(pt, loaded->entry, riscv::PTE_W).has_value());
+
+        // User stack must be RW/NX with unmapped guard pages both below and above.
+        const Vaddr top_stack_byte = vm::u::STACK_TOP - 8;
+        KTEST_EXPECT(vm::u::translate(pt, top_stack_byte, riscv::PTE_R | riscv::PTE_W).has_value());
+        KTEST_EXPECT(!vm::u::translate(pt, top_stack_byte, riscv::PTE_X).has_value());
+        KTEST_EXPECT(
+            !vm::u::translate(pt, vm::u::STACK_BASE - riscv::PGSIZE, riscv::PTE_R).has_value());
+        KTEST_EXPECT(!vm::u::translate(pt, vm::u::STACK_TOP, riscv::PTE_R).has_value());
+
+        vm::u::destroy_mappings(pt);
+        phymem::free(pt);
+    }
+}
+
+KTEST_CASE(user, embedded_programs_run_and_kill) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    // 1. Run `ps` and verify clean exit.
+    {
+        auto ps = proc::spawn_user_program("ps");
+        KTEST_ASSERT(ps.has_value());
+        const proc::exit_status st = (*ps)->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{0});
+        KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 2. Run multi-threaded `mtdemo` exercising `thread_create`, `getpid`,
+    //    `gettid`, `yield`, and per-thread `thread_exit`.
+    {
+        auto mt = proc::spawn_user_program("mtdemo");
+        KTEST_ASSERT(mt.has_value());
+        const proc::exit_status st = (*mt)->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{0});
+        KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 3. Run `spin`, verify it appears in `snapshot_processes()`, then kill it.
+    {
+        auto spin = proc::spawn_user_program("spin");
+        KTEST_ASSERT(spin.has_value());
+        const proc::Pid spin_pid = (*spin)->pid();
+
+        uapi::proc_info snap[32]{};
+        const size_t count = proc::snapshot_processes(snap);
+        bool found_kernel = false;
+        bool found_spin = false;
+        for(size_t i = 0; i < count; ++i) {
+            if(snap[i].pid == proc::KERNEL_PID) {
+                found_kernel = (strcmp(snap[i].name, "kernel") == 0);
+            } else if(snap[i].pid == spin_pid) {
+                found_spin = (strcmp(snap[i].name, "spin") == 0) &&
+                             (snap[i].state == static_cast<uint32_t>(uapi::ProcState::Alive)) &&
+                             (snap[i].thread_count == 1);
+            }
+        }
+        KTEST_EXPECT(found_kernel);
+        KTEST_EXPECT(found_spin);
+
+        (*spin)->terminate(-9);
+        const proc::exit_status st = (*spin)->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{-9});
+        KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+}
+
+KTEST_CASE(user, handle_table_limits_and_cleanup) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    const uint32_t dummy_prog[] = {
+        rv_addi(A0, X0, 0),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+        RV_ECALL,
+    };
+    const Paddr pt = make_simple_user_pagetable(dummy_prog);
+    KTEST_ASSERT(!is_null(pt));
+
+    proc::ProcessHandle target = proc::create_process(pt, "target");
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+
+    {
+        proc::HandleTable table{};
+        for(size_t i = 0; i < proc::MAX_HANDLES; ++i) {
+            const std::optional<proc::Handle> h = table.insert(proc::ProcessHandle{target});
+            KTEST_ASSERT(h.has_value());
+            KTEST_EXPECT_EQ(*h, proc::HANDLE_BASE + i);
+        }
+        KTEST_EXPECT_EQ(table.count(), proc::MAX_HANDLES);
+
+        // Table full: next insert must fail without taking ownership.
+        KTEST_EXPECT(!table.insert(proc::ProcessHandle{target}).has_value());
+
+        // Closing slot 5 lets the next insert reuse `HANDLE_BASE + 5`.
+        const proc::Handle mid = proc::HANDLE_BASE + 5;
+        KTEST_EXPECT(table.close(mid));
+        KTEST_EXPECT(!table.close(mid));
+        KTEST_EXPECT(!table.close(0));
+        KTEST_EXPECT(!table.get<proc::ProcessHandle>(mid));
+
+        const std::optional<proc::Handle> reused = table.insert(proc::ProcessHandle{target});
+        KTEST_ASSERT(reused.has_value());
+        KTEST_EXPECT_EQ(*reused, mid);
+        KTEST_EXPECT(table.get<proc::ProcessHandle>(mid) == target);
+
+        table.clear();
+        KTEST_EXPECT_EQ(table.count(), size_t{0});
+    }
+
+    target.reset();
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+}
+
+KTEST_CASE(user, handle_process_and_thread_syscalls) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    const Paddr pt = vm::create_process_pagetable();
+    KTEST_ASSERT(!is_null(pt));
+
+    const Paddr code_pa = phymem::alloc();
+    const Paddr data_pa = phymem::alloc();
+    const Paddr stack_pa = phymem::alloc();
+    const Paddr worker_stack_pa = phymem::alloc();
+    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa) &&
+                 !is_null(worker_stack_pa));
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(data_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(worker_stack_pa)), 0, riscv::PGSIZE);
+
+    // Data page layout (relative to S1 = TEST_DATA_VA):
+    //   0..15   : "ps"
+    //   16..31  : "spin"
+    //   32..47  : "nope"
+    //   64..71  : uint64_t child_pid
+    //   80..95  : uapi::wait_status status
+    //   128..135: uint64_t worker_arg_seen (written by sibling thread)
+    //   256..895: uapi::proc_info proc_buf[16]
+    constexpr int32_t OFF_PS = 0;
+    constexpr int32_t OFF_SPIN = 16;
+    constexpr int32_t OFF_NOPE = 32;
+    constexpr int32_t OFF_PID = 64;
+    constexpr int32_t OFF_STATUS = 80;
+    constexpr int32_t OFF_WORKER_ARG = 128;
+    constexpr int32_t OFF_PROC_BUF = 256;
+    constexpr int32_t WORKER_CODE_OFF = 0x800;  // 2048 bytes into TEST_CODE_VA
+    constexpr Vaddr WORKER_STACK_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
+    constexpr Vaddr WORKER_STACK_TOP_VA = WORKER_STACK_PAGE_VA + riscv::PGSIZE;
+
+    memcpy(data_dst + OFF_PS, "ps", 2);
+    memcpy(data_dst + OFF_SPIN, "spin", 4);
+    memcpy(data_dst + OFF_NOPE, "nope", 4);
+
+    // Worker thread at TEST_CODE_VA + WORKER_CODE_OFF:
+    //   Receives `arg` in a0, stores it to TEST_DATA_VA + OFF_WORKER_ARG,
+    //   then exits ONLY itself via `EXIT()`.
+    {
+        ProgBuilder w{code_dst + (WORKER_CODE_OFF / 4)};
+        // `auipc t0, 0x10` at TEST_CODE_VA + 0x800 yields TEST_DATA_VA + 0x800;
+        // subtract 0x800 (-2048) to recover TEST_DATA_VA.
+        w.emit(rv_auipc(T0, 0x10));
+        w.emit(rv_addi(T0, T0, -WORKER_CODE_OFF));
+        w.emit(rv_sd(A0, T0, OFF_WORKER_ARG));
+        w.syscall(uapi::sys::EXIT);
+    }
+
+    // Main thread at TEST_CODE_VA:
+    //   S1 = TEST_DATA_VA, S2 = self_pid, S3 = self_tid, S4 = h_ps, S5 = h_spin/self
+    ProgBuilder p{code_dst};
+    p.emit(rv_auipc(S1, 0x10));
+
+    // 1. GETPID, GETTID, SCHED_YIELD
+    p.syscall(uapi::sys::GETPID);
+    p.fail_unless_ge(A0, 1, 101);
+    p.mv(S2, A0);
+
+    p.syscall(uapi::sys::GETTID);
+    p.fail_unless_ge(A0, 1, 102);
+    p.mv(S3, A0);
+
+    p.syscall(uapi::sys::SCHED_YIELD);
+    p.fail_unless_eq(A0, 0, 103);
+
+    // 2. SPAWN error paths: unknown program, empty name, bad name ptr, bad pid_out ptr
+    p.emit(rv_addi(A0, S1, OFF_NOPE));
+    p.li_small(A1, 4);
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::NOENT), 104);
+
+    p.emit(rv_addi(A0, S1, OFF_PS));
+    p.li_small(A1, 0);
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 105);
+
+    p.emit(rv_lui(A0, 0x10000));
+    p.li_small(A1, 2);
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 106);
+
+    p.emit(rv_addi(A0, S1, OFF_PS));
+    p.li_small(A1, 2);
+    p.emit(rv_lui(A2, 0x10000));
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 107);
+
+    // 3. SPAWN "ps", bad status ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
+    p.emit(rv_addi(A0, S1, OFF_PS));
+    p.li_small(A1, 2);
+    p.emit(rv_addi(A2, S1, OFF_PID));
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 108);
+    p.mv(S4, A0);
+
+    p.mv(A0, S4);
+    p.emit(rv_lui(A1, 0x10000));
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 109);
+
+    p.mv(A0, S4);
+    p.emit(rv_addi(A1, S1, OFF_STATUS));
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, 0, 110);
+    p.emit(rv_ld(T0, S1, OFF_STATUS));
+    p.fail_unless_eq(T0, 0, 111);
+    p.emit(rv_ld(T0, S1, OFF_STATUS + 8));
+    p.fail_unless_eq(T0, 0, 112);
+
+    // Repeat WAIT on same open handle must still succeed with status 0.
+    p.mv(A0, S4);
+    p.emit(rv_addi(A1, S1, OFF_STATUS));
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, 0, 113);
+
+    p.mv(A0, S4);
+    p.syscall(uapi::sys::CLOSE);
+    p.fail_unless_eq(A0, 0, 114);
+
+    p.mv(A0, S4);
+    p.syscall(uapi::sys::CLOSE);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 115);
+
+    p.mv(A0, S4);
+    p.li_small(A1, 0);
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 116);
+
+    p.li_small(A0, 0);
+    p.syscall(uapi::sys::CLOSE);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 117);
+
+    // 4. SPAWN "spin", close original handle, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
+    p.emit(rv_addi(A0, S1, OFF_SPIN));
+    p.li_small(A1, 4);
+    p.emit(rv_addi(A2, S1, OFF_PID));
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 118);
+    p.syscall(uapi::sys::CLOSE);
+    p.fail_unless_eq(A0, 0, 119);
+
+    p.li_small(A0, 0);
+    p.syscall(uapi::sys::OPEN_PROCESS);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::PERM), 120);
+
+    p.li_small(A0, 999);
+    p.syscall(uapi::sys::OPEN_PROCESS);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::SRCH), 121);
+
+    p.emit(rv_ld(A0, S1, OFF_PID));
+    p.syscall(uapi::sys::OPEN_PROCESS);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 122);
+    p.mv(S5, A0);
+
+    p.mv(A0, S5);
+    p.li_small(A1, -9);
+    p.syscall(uapi::sys::KILL);
+    p.fail_unless_eq(A0, 0, 123);
+
+    p.mv(A0, S5);
+    p.emit(rv_addi(A1, S1, OFF_STATUS));
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, 0, 124);
+    p.emit(rv_ld(T0, S1, OFF_STATUS));
+    p.fail_unless_eq(T0, -9, 125);
+
+    p.mv(A0, S5);
+    p.syscall(uapi::sys::CLOSE);
+    p.fail_unless_eq(A0, 0, 126);
+
+    // 5. OPEN_PROCESS(self) + self-WAIT -> INVAL (intentionally leave self handle open!)
+    p.mv(A0, S2);
+    p.syscall(uapi::sys::OPEN_PROCESS);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 127);
+    p.mv(S5, A0);
+
+    p.mv(A0, S5);
+    p.li_small(A1, 0);
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 128);
+
+    // 6. PROC_LIST: query count, bad ptr -> FAULT, valid snapshot
+    p.li_small(A0, 0);
+    p.li_small(A1, 0);
+    p.syscall(uapi::sys::PROC_LIST);
+    p.fail_unless_ge(A0, 2, 129);
+
+    p.emit(rv_lui(A0, 0x10000));
+    p.li_small(A1, 4);
+    p.syscall(uapi::sys::PROC_LIST);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 130);
+
+    p.emit(rv_addi(A0, S1, OFF_PROC_BUF));
+    p.li_small(A1, 16);
+    p.syscall(uapi::sys::PROC_LIST);
+    p.fail_unless_ge(A0, 2, 131);
+
+    // 7. THREAD_CREATE error checks + sibling thread with arg 0x5a + per-thread EXIT
+    // Compute worker_pc into S6 = TEST_CODE_VA + WORKER_CODE_OFF.
+    // Note: S1 is TEST_DATA_VA = TEST_CODE_VA + 0x10000.
+    // Build TEST_CODE_VA + WORKER_CODE_OFF via auipc + addi offset relative to current PC.
+    {
+        const int32_t pc_off = static_cast<int32_t>(p.count * 4);
+        p.emit(rv_auipc(S6, 0));
+        p.emit(rv_addi(S6, S6, WORKER_CODE_OFF - pc_off));
+    }
+
+    // Misaligned entry -> INVAL
+    p.emit(rv_addi(A0, S6, 1));
+    p.mv(A1, 2);  // current sp (16-byte aligned)
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::THREAD_CREATE);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 132);
+
+    // Misaligned stack -> INVAL
+    p.mv(A0, S6);
+    p.emit(rv_addi(A1, 2, -8));
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::THREAD_CREATE);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 133);
+
+    // Non-executable entry -> FAULT
+    p.mv(A0, S1);
+    p.mv(A1, 2);
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::THREAD_CREATE);
+    p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 134);
+
+    // Spawn valid sibling thread on WORKER_STACK_TOP_VA (= current sp - 2 * PGSIZE).
+    // Current sp is USER_STACK_TOP (0x40_0000_0000 - 0x1000), WORKER_STACK_TOP_VA is sp - 0x2000.
+    p.mv(A0, S6);
+    p.emit(rv_lui(T0, 2));  // T0 = 0x2000
+    // sub a1, sp, t0: funct7=0x20, rs2=T0, rs1=2(sp), funct3=0, rd=A1, opcode=0x33
+    p.emit((0x20u << 25) | (T0 << 20) | (2u << 15) | (0u << 12) | (A1 << 7) | 0x33u);
+    p.li_small(A2, 0x5a);
+    p.syscall(uapi::sys::THREAD_CREATE);
+    p.fail_unless_ge(A0, 1, 135);
+    p.fail_unless_ne(A0, S3, 136);
+
+    // Poll via SCHED_YIELD until sibling writes 0x5a to OFF_WORKER_ARG.
+    {
+        const size_t loop_idx = p.count;
+        p.syscall(uapi::sys::SCHED_YIELD);
+        p.emit(rv_ld(T0, S1, OFF_WORKER_ARG));
+        p.li_small(T1, 0x5a);
+        const int32_t back_off = -static_cast<int32_t>((p.count - loop_idx) * 4);
+        p.emit(rv_bne(T0, T1, back_off));
+    }
+
+    // 8. Leave an extra waited "ps" handle AND self-handle `S5` unclosed, then
+    //    exit via per-thread EXIT() as the last thread (tests automatic handle
+    //    table cleanup and default exit status 0).
+    p.emit(rv_addi(A0, S1, OFF_PS));
+    p.li_small(A1, 2);
+    p.li_small(A2, 0);
+    p.syscall(uapi::sys::SPAWN);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 137);
+    p.li_small(A1, 0);
+    p.syscall(uapi::sys::WAIT);
+    p.fail_unless_eq(A0, 0, 138);
+
+    p.syscall(uapi::sys::EXIT);
+
+    KTEST_ASSERT(p.count * 4 <= static_cast<size_t>(WORKER_CODE_OFF));
+
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  TEST_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  WORKER_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  worker_stack_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    riscv::fence_i();
+
+    proc::ProcessHandle uproc = proc::create_process(pt, "syscall_test");
+    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(tid.has_value());
+
+    const proc::exit_status status = uproc->wait();
+    KTEST_EXPECT_EQ(status.code, int64_t{0});
+    KTEST_EXPECT_EQ(status.fault_cause, uint64_t{0});
+    KTEST_EXPECT_EQ(uproc->handles().count(), size_t{0});
+
+    uproc.reset();
+    KTEST_ASSERT(
+        wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
+}
+
+KTEST_CASE(user, umode_syscalls_and_exit) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    const Paddr pt = vm::create_process_pagetable();
+    KTEST_ASSERT(!is_null(pt));
+
+    const Paddr code_pa = phymem::alloc();
+    const Paddr data_pa = phymem::alloc();
+    const Paddr stack_pa = phymem::alloc();
+    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(data_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+
+    static constexpr char MSG[] = "[ktest-user] ok\n";
+    constexpr int32_t MSG_LEN = static_cast<int32_t>(sizeof(MSG) - 1);
+    memcpy(data_dst, MSG, sizeof(MSG) - 1);
+
+    // Payload exceeding Ns16550's 128-byte TX ring and syscall's 128-byte
+    // staging chunk to exercise schedulable blocking write from U-mode.
+    constexpr int32_t BULK_OFFSET = 128;
+    constexpr int32_t BULK_LEN = 260;
+    memset(data_dst + BULK_OFFSET, '=', BULK_LEN - 1);
+    memcpy(data_dst + BULK_OFFSET, "[ktest-user-bulk] ", 18);
+    data_dst[BULK_OFFSET + BULK_LEN - 1] = '\n';
+
+    // Straight-line U-mode program starting at TEST_CODE_VA:
+    //   s1 = TEST_DATA_VA (= TEST_CODE_VA + 0x10000)
+    //   1. write(STDOUT_FD, s1, MSG_LEN)        == MSG_LEN  (else exit 101)
+    //   2. write(9, s1, 4)                      == BADF     (else exit 102)
+    //   3. write(STDOUT_FD, 0x10000000, 4)      == FAULT    (else exit 103)
+    //   4. syscall(777)                         == NOSYS    (else exit 104)
+    //   5. write(STDOUT_FD, s1 + 128, BULK_LEN) == BULK_LEN (else exit 105)
+    //   exit_group(42)
+    // Each check uses `beq a0, t1, +16` to skip the 3-instruction fail exit.
+    constexpr int32_t EXIT_NR = static_cast<int32_t>(uapi::sys::EXIT_GROUP);
+    const uint32_t prog[] = {
+        rv_auipc(S1, 0x10),
+
+        rv_addi(A0, X0, static_cast<int32_t>(uapi::STDOUT_FD)),
+        rv_addi(A1, S1, 0),
+        rv_addi(A2, X0, MSG_LEN),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::WRITE)),
+        RV_ECALL,
+        rv_addi(T1, X0, MSG_LEN),
+        rv_beq(A0, T1, 16),
+        rv_addi(A0, X0, 101),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+
+        rv_addi(A0, X0, 9),
+        rv_addi(A1, S1, 0),
+        rv_addi(A2, X0, 4),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::WRITE)),
+        RV_ECALL,
+        rv_addi(T1, X0, static_cast<int32_t>(uapi::err::BADF)),
+        rv_beq(A0, T1, 16),
+        rv_addi(A0, X0, 102),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+
+        rv_addi(A0, X0, static_cast<int32_t>(uapi::STDOUT_FD)),
+        rv_lui(A1, 0x10000),
+        rv_addi(A2, X0, 4),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::WRITE)),
+        RV_ECALL,
+        rv_addi(T1, X0, static_cast<int32_t>(uapi::err::FAULT)),
+        rv_beq(A0, T1, 16),
+        rv_addi(A0, X0, 103),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+
+        rv_addi(A0, X0, 0),
+        rv_addi(A7, X0, 777),
+        RV_ECALL,
+        rv_addi(T1, X0, static_cast<int32_t>(uapi::err::NOSYS)),
+        rv_beq(A0, T1, 16),
+        rv_addi(A0, X0, 104),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+
+        rv_addi(A0, X0, static_cast<int32_t>(uapi::STDOUT_FD)),
+        rv_addi(A1, S1, BULK_OFFSET),
+        rv_addi(A2, X0, BULK_LEN),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::WRITE)),
+        RV_ECALL,
+        rv_addi(T1, X0, BULK_LEN),
+        rv_beq(A0, T1, 16),
+        rv_addi(A0, X0, 105),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+
+        rv_addi(A0, X0, 42),
+        rv_addi(A7, X0, EXIT_NR),
+        RV_ECALL,
+    };
+    memcpy(code_dst, prog, sizeof(prog));
+
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  TEST_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    riscv::fence_i();
+
+    proc::ProcessHandle uproc = proc::create_process(pt);
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(tid.has_value());
+
+    const proc::exit_status status = uproc->wait();
+    KTEST_EXPECT_EQ(status.code, int64_t{42});
+    KTEST_EXPECT_EQ(status.fault_cause, uint64_t{0});
+
+    const std::optional<proc::exit_status> polled = uproc->try_status();
+    KTEST_ASSERT(polled.has_value());
+    KTEST_EXPECT_EQ(polled->code, int64_t{42});
+    KTEST_EXPECT_EQ(polled->fault_cause, uint64_t{0});
+    KTEST_EXPECT(is_null(uproc->pagetable()));
+    KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
+    KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+
+    uproc.reset();
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+}
+
+KTEST_CASE(user, umode_kernel_access_faults) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    // Attempt to read supervisor-only direct-map MMIO/RAM (0x1000_0000) from
+    // U-mode. Hardware must raise LOAD_PAGE_FAULT and usertrap must terminate
+    // the user process cleanly without panicking the kernel.
+    const uint32_t prog[] = {
+        rv_lui(T0, 0x10000),
+        rv_ld(T1, T0, 0),
+        rv_addi(A0, X0, 99),
+        rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+        RV_ECALL,
+    };
+    const Paddr pt = make_simple_user_pagetable(prog);
+    KTEST_ASSERT(!is_null(pt));
+
+    proc::ProcessHandle uproc = proc::create_process(pt);
+    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(tid.has_value());
+
+    const proc::exit_status status = uproc->wait();
+    KTEST_EXPECT_EQ(status.fault_cause, riscv::csr::scause::LOAD_PAGE_FAULT);
+    KTEST_EXPECT_EQ(status.code, int64_t{-1});
+    KTEST_EXPECT(is_null(uproc->pagetable()));
+    KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+
+    uproc.reset();
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+}
+
+KTEST_CASE(user, process_reclamation_and_detached_exit) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    // 1. A user process whose handle is dropped before any thread is created
+    //    must still reclaim its pagetable and user mappings on destruction.
+    {
+        const uint32_t dummy_prog[] = {
+            rv_addi(A0, X0, 0),
+            rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+            RV_ECALL,
+        };
+        const Paddr pt = make_simple_user_pagetable(dummy_prog);
+        KTEST_ASSERT(!is_null(pt));
+
+        proc::ProcessHandle empty_proc = proc::create_process(pt);
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+        KTEST_EXPECT(!empty_proc->try_status().has_value());
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 2. Shared ProcessHandle copies keep the lightweight process stub alive
+    //    until the final handle drops, while the thread's kstack slot and user
+    //    pagetable are reclaimed immediately on exit.
+    {
+        const uint32_t prog[] = {
+            rv_addi(A0, X0, 7),
+            rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+            RV_ECALL,
+        };
+        const Paddr pt = make_simple_user_pagetable(prog);
+        KTEST_ASSERT(!is_null(pt));
+
+        proc::ProcessHandle h1 = proc::create_process(pt);
+        proc::ProcessHandle h2 = h1;
+        Vaddr saved_kstack{};
+        {
+            IntrGuard intr_guard{};
+            const std::optional<proc::Tid> tid =
+                h1->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+            KTEST_ASSERT(tid.has_value());
+            KTEST_ASSERT(h1->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+                saved_kstack = t.kstack().base();
+            }));
+        }
+
+        const proc::exit_status st1 = h1->wait();
+        KTEST_EXPECT_EQ(st1.code, int64_t{7});
+        KTEST_EXPECT_EQ(st1.fault_cause, uint64_t{0});
+        KTEST_EXPECT(is_null(h1->pagetable()));
+
+        // The exited thread's kstack slot must already be at the top of the
+        // LIFO free list right after wait() returns.
+        const std::optional<Vaddr> reused = vm::k::alloc_stack();
+        KTEST_ASSERT(reused.has_value());
+        KTEST_EXPECT_EQ(*reused, saved_kstack);
+        vm::k::free_stack(*reused);
+
+        h1.reset();
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+
+        const proc::exit_status st2 = h2->wait();
+        KTEST_EXPECT_EQ(st2.code, int64_t{7});
+        KTEST_EXPECT_EQ(st2.fault_cause, uint64_t{0});
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 3. A detached user process (handle released before running, matching
+    //    spawn_shell()) auto-reclaims both its thread and process object on
+    //    exit without leaving a zombie behind.
+    {
+        const uint32_t prog[] = {
+            rv_addi(A0, X0, 0),
+            rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
+            RV_ECALL,
+        };
+        const Paddr pt = make_simple_user_pagetable(prog);
+        KTEST_ASSERT(!is_null(pt));
+
+        proc::ProcessHandle detached = proc::create_process(pt);
+        Vaddr saved_kstack{};
+        {
+            IntrGuard intr_guard{};
+            const std::optional<proc::Tid> tid =
+                detached->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+            KTEST_ASSERT(tid.has_value());
+            KTEST_ASSERT(detached->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+                saved_kstack = t.kstack().base();
+            }));
+            detached.reset();
+            KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+        }
+
+        KTEST_ASSERT(wait_with_yield(
+            [&]() noexcept { return proc::user_process_count() == baseline_procs; }));
+
+        const std::optional<Vaddr> reused = vm::k::alloc_stack();
+        KTEST_ASSERT(reused.has_value());
+        KTEST_EXPECT_EQ(*reused, saved_kstack);
+        vm::k::free_stack(*reused);
+    }
+
+    // 4. A kernel thread that returns from its entry function retires through
+    //    kernel_thread_trampoline and immediately recycles its kstack slot.
+    {
+        const size_t kthreads_before = proc::kernel_proc()->thread_count();
+        proc::Thread* const kt = proc::kernel_proc()->create_kernel_thread(&kthread_self_exit_fn);
+        const Vaddr saved_kstack = kt->kstack().base();
+        KTEST_EXPECT_EQ(proc::kernel_proc()->thread_count(), kthreads_before + 1);
+
+        sched::enqueue(kt);
+        g_kthread_ran.acquire();
+
+        KTEST_ASSERT(wait_with_yield(
+            [&]() noexcept { return proc::kernel_proc()->thread_count() == kthreads_before; }));
+
+        const std::optional<Vaddr> reused = vm::k::alloc_stack();
+        KTEST_ASSERT(reused.has_value());
+        KTEST_EXPECT_EQ(*reused, saved_kstack);
+        vm::k::free_stack(*reused);
+    }
+}
+
+}  // namespace
