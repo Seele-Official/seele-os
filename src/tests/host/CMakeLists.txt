@@ -15,6 +15,7 @@ add_executable(seele_host_tests
     interface_test.cc
     list_test.cc
     ref_ptr_test.cc
+    syscall_table_test.cc
 )
 set_target_properties(seele_host_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"

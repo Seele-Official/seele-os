@@ -11,6 +11,7 @@ add_library(seele_user_crt STATIC
     crt/start.S
     crt/io.cc
     crt/runtime.cc
+    crt/syscall.cc
 )
 target_include_directories(seele_user_crt PUBLIC
     "${PROJECT_SOURCE_DIR}/src"

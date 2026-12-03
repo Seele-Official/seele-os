@@ -82,6 +82,7 @@ target_include_directories(kernel PRIVATE
 # abort(), which the kernel routes to panic(). The kernel's own SEELE_ASSERT
 # macros do not use this switch: they are always on.
 target_compile_definitions(kernel PRIVATE
+    SEELE_KERNEL=1
     ${SEELE_KERNEL_DEFINITIONS}
     $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
 )

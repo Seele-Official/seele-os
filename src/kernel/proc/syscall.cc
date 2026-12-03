@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "char_device.h"
@@ -23,8 +24,9 @@
 #include "proc/user_programs.h"
 #include "sched/schedule.h"
 #include "uapi/syscall.h"
+#include "uapi/syscall_decl.h"
+#include "uapi/syscall_table.h"
 
-namespace syscall {
 namespace {
 
 constexpr size_t MAX_WRITE_BYTES = 4096;
@@ -42,7 +44,57 @@ constexpr size_t PROC_LIST_MAX = 64;
     return current_thread()->process().pagetable();
 }
 
-[[nodiscard]] int64_t sys_read(uint64_t fd, uint64_t buf_addr, uint64_t count) noexcept {
+template <typename T>
+[[nodiscard]] constexpr Vaddr user_vaddr(uapi::UserPtr<T> ptr) noexcept {
+    return vaddr(ptr.raw());
+}
+
+template <typename T>
+[[nodiscard]] constexpr T decode_reg(uint64_t raw) noexcept {
+    if constexpr(uapi::detail::is_user_ptr_v<T>) {
+        return T{static_cast<uintptr_t>(raw)};
+    } else {
+        return static_cast<T>(raw);
+    }
+}
+
+template <typename Ret, typename... Args, size_t... Is>
+[[nodiscard]] uint64_t invoke_impl(Ret (*fn)(Args...) noexcept,
+                                   const uint64_t (&regs)[6],
+                                   std::index_sequence<Is...>) noexcept {
+    if constexpr(std::is_void_v<Ret>) {
+        fn(decode_reg<Args>(regs[Is])...);
+        return 0;
+    } else {
+        return static_cast<uint64_t>(fn(decode_reg<Args>(regs[Is])...));
+    }
+}
+
+template <typename Ret, typename... Args>
+[[nodiscard]] uint64_t invoke_syscall(Ret (*fn)(Args...) noexcept,
+                                      const trap::trap_frame* frame) noexcept {
+    const uint64_t regs[6]{frame->a0, frame->a1, frame->a2, frame->a3, frame->a4, frame->a5};
+    return invoke_impl(fn, regs, std::index_sequence_for<Args...>{});
+}
+
+template <typename... Args, size_t... Is>
+[[noreturn]] void invoke_noreturn_impl(void (*fn)(Args...) noexcept,
+                                       const uint64_t (&regs)[6],
+                                       std::index_sequence<Is...>) noexcept {
+    fn(decode_reg<Args>(regs[Is])...);
+    panic("syscall: noreturn syscall returned");
+}
+
+template <typename... Args>
+[[noreturn]] void invoke_noreturn_syscall(void (*fn)(Args...) noexcept,
+                                          const trap::trap_frame* frame) noexcept {
+    const uint64_t regs[6]{frame->a0, frame->a1, frame->a2, frame->a3, frame->a4, frame->a5};
+    invoke_noreturn_impl(fn, regs, std::index_sequence_for<Args...>{});
+}
+
+}  // namespace
+
+extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) noexcept {
     if(fd != uapi::STDIN_FD) {
         return uapi::err::BADF;
     }
@@ -55,7 +107,7 @@ constexpr size_t PROC_LIST_MAX = 64;
     }
 
     const Paddr pt = current_pagetable();
-    const Vaddr buf_va = vaddr(buf_addr);
+    const Vaddr buf_va = user_vaddr(buf);
     if(!vm::u::contains(buf_va, count)) {
         return uapi::err::FAULT;
     }
@@ -65,7 +117,7 @@ constexpr size_t PROC_LIST_MAX = 64;
     // and an invalid trailing page never swallows input.
     const size_t page_rem =
         riscv::PGSIZE - static_cast<size_t>(to_uint64(buf_va) & (riscv::PGSIZE - 1));
-    size_t chunk = (count < READ_STAGE_SIZE) ? static_cast<size_t>(count) : READ_STAGE_SIZE;
+    size_t chunk = (count < READ_STAGE_SIZE) ? count : READ_STAGE_SIZE;
     if(page_rem < chunk) {
         chunk = page_rem;
     }
@@ -85,7 +137,7 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(received);
 }
 
-[[nodiscard]] int64_t sys_write(uint64_t fd, uint64_t buf_addr, uint64_t count) noexcept {
+extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t count) noexcept {
     if(fd != uapi::STDOUT_FD && fd != uapi::STDERR_FD) {
         return uapi::err::BADF;
     }
@@ -98,12 +150,12 @@ constexpr size_t PROC_LIST_MAX = 64;
     }
 
     const Paddr pt = current_pagetable();
-    const Vaddr buf_va = vaddr(buf_addr);
+    const Vaddr buf_va = user_vaddr(buf);
     if(!vm::u::contains(buf_va, count)) {
         return uapi::err::FAULT;
     }
 
-    const size_t total = (count > MAX_WRITE_BYTES) ? MAX_WRITE_BYTES : static_cast<size_t>(count);
+    const size_t total = (count > MAX_WRITE_BYTES) ? MAX_WRITE_BYTES : count;
     char stage[WRITE_STAGE_SIZE]{};
     size_t done = 0;
 
@@ -123,7 +175,7 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(done);
 }
 
-[[noreturn]] void sys_exit() noexcept {
+extern "C" [[noreturn]] void sys_exit() noexcept {
     proc::Thread* const current = current_thread();
     LOG_DEBUG("syscall: user thread tid {} (pid {}) exited",
               current->tid(),
@@ -132,44 +184,42 @@ constexpr size_t PROC_LIST_MAX = 64;
     proc::exit_current_thread();
 }
 
-[[noreturn]] void sys_exit_group(uint64_t status) noexcept {
+extern "C" [[noreturn]] void sys_exit_group(int64_t status) noexcept {
     proc::Thread* const current = current_thread();
-    const auto code = static_cast<int64_t>(status);
-    LOG_DEBUG("syscall: user process pid {} exited with status {}", current->process().pid(), code);
+    LOG_DEBUG("syscall: user process pid {} exited with status {}",
+              current->process().pid(),
+              status);
 
-    proc::exit_current_process(code);
+    proc::exit_current_process(status);
 }
 
-[[nodiscard]] int64_t sys_sched_yield() noexcept {
-    {
-        IntrGuard guard{};
-        sched::yield();
-    }
-    return 0;
+extern "C" void sys_sched_yield() noexcept {
+    IntrGuard guard{};
+    sched::yield();
 }
 
-[[nodiscard]] int64_t sys_getpid() noexcept {
-    return static_cast<int64_t>(current_thread()->process().pid());
+extern "C" uint64_t sys_getpid() noexcept {
+    return current_thread()->process().pid();
 }
 
-[[nodiscard]] int64_t sys_gettid() noexcept {
-    return static_cast<int64_t>(current_thread()->tid());
+extern "C" uint64_t sys_gettid() noexcept {
+    return current_thread()->tid();
 }
 
-[[nodiscard]] int64_t sys_shutdown(uint64_t code) noexcept {
+extern "C" int64_t sys_shutdown(uint16_t code) noexcept {
     if(!power::can_poweroff()) {
         return uapi::err::NODEV;
     }
-    power::poweroff(static_cast<uint16_t>(code));
+    power::poweroff(code);
 }
 
-[[nodiscard]] int64_t sys_close(uint64_t handle) noexcept {
+extern "C" int64_t sys_close(uint64_t handle) noexcept {
     return current_thread()->process().handles().close(handle) ? 0 : uapi::err::BADF;
 }
 
-[[nodiscard]] int64_t sys_spawn(uint64_t name_addr,
-                                uint64_t name_len,
-                                uint64_t pid_out_addr) noexcept {
+extern "C" int64_t sys_spawn(uapi::UserPtr<const char> name,
+                             size_t name_len,
+                             uapi::UserPtr<uint64_t> pid_out) noexcept {
     if(name_len == 0 || name_len >= uapi::PROC_NAME_MAX) {
         return uapi::err::INVAL;
     }
@@ -177,19 +227,18 @@ constexpr size_t PROC_LIST_MAX = 64;
     proc::Process& current_proc = current_thread()->process();
     const Paddr pt = current_proc.pagetable();
 
-    if(pid_out_addr != 0 &&
-       !vm::u::is_mapped(pt, vaddr(pid_out_addr), sizeof(uint64_t), riscv::PTE_R | riscv::PTE_W)) {
+    if(pid_out &&
+       !vm::u::is_mapped(pt, user_vaddr(pid_out), sizeof(uint64_t), riscv::PTE_R | riscv::PTE_W)) {
         return uapi::err::FAULT;
     }
 
     char name_buf[uapi::PROC_NAME_MAX]{};
-    const auto len = static_cast<size_t>(name_len);
-    if(!vm::copy_from_user(pt, name_buf, vaddr(name_addr), len)) {
+    if(!vm::copy_from_user(pt, name_buf, user_vaddr(name), name_len)) {
         return uapi::err::FAULT;
     }
 
     std::expected<proc::loaded_user_program, int64_t> loaded =
-        proc::load_user_program(std::string_view{name_buf, len});
+        proc::load_user_program(std::string_view{name_buf, name_len});
     if(!loaded.has_value()) {
         return loaded.error();
     }
@@ -203,8 +252,7 @@ constexpr size_t PROC_LIST_MAX = 64;
         return uapi::err::MFILE;
     }
 
-    if(pid_out_addr != 0 &&
-       !vm::copy_to_user(pt, vaddr(pid_out_addr), &child_pid, sizeof(child_pid))) {
+    if(pid_out && !vm::copy_to_user(pt, user_vaddr(pid_out), &child_pid, sizeof(child_pid))) {
         (void)current_proc.handles().close(*handle);
         return uapi::err::FAULT;
     }
@@ -223,7 +271,7 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(*handle);
 }
 
-[[nodiscard]] int64_t sys_open_process(uint64_t pid) noexcept {
+extern "C" int64_t sys_open_process(uint64_t pid) noexcept {
     if(pid == proc::KERNEL_PID) {
         return uapi::err::PERM;
     }
@@ -241,14 +289,14 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(*handle);
 }
 
-[[nodiscard]] int64_t sys_wait(uint64_t handle, uint64_t status_addr) noexcept {
+extern "C" int64_t sys_wait(uint64_t handle, uapi::UserPtr<uapi::wait_status> status) noexcept {
     proc::Process& current_proc = current_thread()->process();
     const Paddr pt = current_proc.pagetable();
 
-    if(status_addr != 0 && !vm::u::is_mapped(pt,
-                                             vaddr(status_addr),
-                                             sizeof(uapi::wait_status),
-                                             riscv::PTE_R | riscv::PTE_W)) {
+    if(status && !vm::u::is_mapped(pt,
+                                   user_vaddr(status),
+                                   sizeof(uapi::wait_status),
+                                   riscv::PTE_R | riscv::PTE_W)) {
         return uapi::err::FAULT;
     }
 
@@ -261,28 +309,28 @@ constexpr size_t PROC_LIST_MAX = 64;
     }
 
     const proc::exit_status st = target->wait();
-    if(status_addr != 0) {
+    if(status) {
         const uapi::wait_status out{st.code, st.fault_cause};
-        if(!vm::copy_to_user(pt, vaddr(status_addr), &out, sizeof(out))) {
+        if(!vm::copy_to_user(pt, user_vaddr(status), &out, sizeof(out))) {
             return uapi::err::FAULT;
         }
     }
     return 0;
 }
 
-[[nodiscard]] int64_t sys_kill(uint64_t handle, uint64_t exit_code) noexcept {
+extern "C" int64_t sys_kill(uint64_t handle, int64_t exit_code) noexcept {
     proc::ProcessHandle target =
         current_thread()->process().handles().get<proc::ProcessHandle>(handle);
     if(!target) {
         return uapi::err::BADF;
     }
-    target->terminate(static_cast<int64_t>(exit_code));
+    target->terminate(exit_code);
     return 0;
 }
 
-[[nodiscard]] int64_t sys_thread_create(uint64_t entry_addr,
-                                        uint64_t user_sp_addr,
-                                        uint64_t arg) noexcept {
+extern "C" int64_t sys_thread_create(uintptr_t entry_addr,
+                                     uintptr_t user_sp_addr,
+                                     uint64_t arg) noexcept {
     if((entry_addr & 1ull) != 0 || user_sp_addr < 16 || (user_sp_addr % 16) != 0) {
         return uapi::err::INVAL;
     }
@@ -306,15 +354,15 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(*tid);
 }
 
-[[nodiscard]] int64_t sys_proc_list(uint64_t buf_addr, uint64_t capacity) noexcept {
+extern "C" int64_t sys_proc_list(uapi::UserPtr<uapi::proc_info> buf, size_t capacity) noexcept {
     if(capacity == 0) {
         return static_cast<int64_t>(proc::process_count());
     }
 
-    const size_t cap = (capacity > PROC_LIST_MAX) ? PROC_LIST_MAX : static_cast<size_t>(capacity);
+    const size_t cap = (capacity > PROC_LIST_MAX) ? PROC_LIST_MAX : capacity;
     const size_t bytes = cap * sizeof(uapi::proc_info);
     const Paddr pt = current_pagetable();
-    const Vaddr buf_va = vaddr(buf_addr);
+    const Vaddr buf_va = user_vaddr(buf);
     if(!vm::u::is_mapped(pt, buf_va, bytes, riscv::PTE_R | riscv::PTE_W)) {
         return uapi::err::FAULT;
     }
@@ -327,37 +375,24 @@ constexpr size_t PROC_LIST_MAX = 64;
     return static_cast<int64_t>(count);
 }
 
-}  // namespace
+namespace syscall {
 
 void dispatch(trap::trap_frame* frame) noexcept {
     SEELE_ASSERT(frame != nullptr, "syscall::dispatch(nullptr)");
 
-    int64_t result = 0;
-    switch(frame->a7) {
-        case uapi::sys::READ: result = sys_read(frame->a0, frame->a1, frame->a2); break;
-        case uapi::sys::WRITE: result = sys_write(frame->a0, frame->a1, frame->a2); break;
-        case uapi::sys::EXIT: sys_exit();
-        case uapi::sys::EXIT_GROUP: sys_exit_group(frame->a0);
-        case uapi::sys::SCHED_YIELD: result = sys_sched_yield(); break;
-        case uapi::sys::GETPID: result = sys_getpid(); break;
-        case uapi::sys::GETTID: result = sys_gettid(); break;
-        case uapi::sys::SHUTDOWN: result = sys_shutdown(frame->a0); break;
-        case uapi::sys::CLOSE: result = sys_close(frame->a0); break;
-        case uapi::sys::SPAWN: result = sys_spawn(frame->a0, frame->a1, frame->a2); break;
-        case uapi::sys::OPEN_PROCESS: result = sys_open_process(frame->a0); break;
-        case uapi::sys::WAIT: result = sys_wait(frame->a0, frame->a1); break;
-        case uapi::sys::KILL: result = sys_kill(frame->a0, frame->a1); break;
-        case uapi::sys::THREAD_CREATE:
-            result = sys_thread_create(frame->a0, frame->a1, frame->a2);
-            break;
-        case uapi::sys::PROC_LIST: result = sys_proc_list(frame->a0, frame->a1); break;
-        default:
-            LOG_WARN("syscall: unknown number {} at sepc={:#018x}", frame->a7, frame->sepc - 4);
-            result = uapi::err::NOSYS;
-            break;
+    template for(constexpr auto entry: uapi::SYSCALL_TABLE) {
+        if(frame->a7 == entry.NUMBER) {
+            if constexpr(entry.IS_NORETURN) {
+                invoke_noreturn_syscall(entry.FN, frame);
+            } else {
+                frame->a0 = invoke_syscall(entry.FN, frame);
+                return;
+            }
+        }
     }
 
-    frame->a0 = static_cast<uint64_t>(result);
+    LOG_WARN("syscall: unknown number {} at sepc={:#018x}", frame->a7, frame->sepc - 4);
+    frame->a0 = static_cast<uint64_t>(uapi::err::NOSYS);
 }
 
 }  // namespace syscall
