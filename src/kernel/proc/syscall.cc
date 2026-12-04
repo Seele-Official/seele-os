@@ -50,7 +50,7 @@ template <typename T>
 }
 
 template <typename T>
-[[nodiscard]] constexpr T decode_reg(uint64_t raw) noexcept {
+[[nodiscard]] constexpr T de(uint64_t raw) noexcept {
     if constexpr(uapi::detail::is_user_ptr_v<T>) {
         return T{static_cast<uintptr_t>(raw)};
     } else {
@@ -58,38 +58,54 @@ template <typename T>
     }
 }
 
-template <typename Ret, typename... Args, size_t... Is>
-[[nodiscard]] uint64_t invoke_impl(Ret (*fn)(Args...) noexcept,
-                                   const uint64_t (&regs)[6],
-                                   std::index_sequence<Is...>) noexcept {
-    if constexpr(std::is_void_v<Ret>) {
-        fn(decode_reg<Args>(regs[Is])...);
-        return 0;
-    } else {
-        return static_cast<uint64_t>(fn(decode_reg<Args>(regs[Is])...));
-    }
+template <typename Ret>
+Ret invoke_syscall(Ret (*fn)() noexcept,
+                   const trap::trap_frame*) noexcept {
+    return fn();
 }
 
-template <typename Ret, typename... Args>
-[[nodiscard]] uint64_t invoke_syscall(Ret (*fn)(Args...) noexcept,
-                                      const trap::trap_frame* frame) noexcept {
-    const uint64_t regs[6]{frame->a0, frame->a1, frame->a2, frame->a3, frame->a4, frame->a5};
-    return invoke_impl(fn, regs, std::index_sequence_for<Args...>{});
+template <typename Ret, typename Arg0>
+Ret invoke_syscall(Ret (*fn)(Arg0) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0));
 }
 
-template <typename... Args, size_t... Is>
-[[noreturn]] void invoke_noreturn_impl(void (*fn)(Args...) noexcept,
-                                       const uint64_t (&regs)[6],
-                                       std::index_sequence<Is...>) noexcept {
-    fn(decode_reg<Args>(regs[Is])...);
-    panic("syscall: noreturn syscall returned");
+template <typename Ret, typename Arg0, typename Arg1>
+Ret invoke_syscall(Ret (*fn)(Arg0, Arg1) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1));
 }
 
-template <typename... Args>
-[[noreturn]] void invoke_noreturn_syscall(void (*fn)(Args...) noexcept,
-                                          const trap::trap_frame* frame) noexcept {
-    const uint64_t regs[6]{frame->a0, frame->a1, frame->a2, frame->a3, frame->a4, frame->a5};
-    invoke_noreturn_impl(fn, regs, std::index_sequence_for<Args...>{});
+template <typename Ret, typename Arg0, typename Arg1, typename Arg2>
+Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
+              de<Arg2>(frame->a2));
+}
+
+template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3>
+Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
+              de<Arg2>(frame->a2), de<Arg3>(frame->a3));
+}
+
+template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3,
+          typename Arg4>
+Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3, Arg4) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
+              de<Arg2>(frame->a2), de<Arg3>(frame->a3),
+              de<Arg4>(frame->a4));
+}
+
+template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3,
+          typename Arg4, typename Arg5>
+Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3, Arg4, Arg5) noexcept,
+                   const trap::trap_frame* frame) noexcept {
+    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
+              de<Arg2>(frame->a2), de<Arg3>(frame->a3),
+              de<Arg4>(frame->a4), de<Arg5>(frame->a5));
 }
 
 }  // namespace
@@ -382,12 +398,13 @@ void dispatch(trap::trap_frame* frame) noexcept {
 
     template for(constexpr auto entry: uapi::SYSCALL_TABLE) {
         if(frame->a7 == entry.NUMBER) {
-            if constexpr(entry.IS_NORETURN) {
-                invoke_noreturn_syscall(entry.FN, frame);
+            if constexpr(std::is_void_v<typename decltype(entry)::traits::return_type>) {
+                invoke_syscall(entry.FN, frame);
+                frame->a0 = 0;
             } else {
-                frame->a0 = invoke_syscall(entry.FN, frame);
-                return;
+                frame->a0 = static_cast<uint64_t>(invoke_syscall(entry.FN, frame));
             }
+            return;
         }
     }
 

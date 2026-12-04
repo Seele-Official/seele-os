@@ -82,7 +82,7 @@ constexpr bool has_unique_entries(const std::tuple<Entries...>&) noexcept {
 
 }  // namespace detail
 
-template <uint64_t Number, auto Fn, bool Noreturn = false>
+template <uint64_t Number, auto Fn>
 struct syscall_entry {
     using fn_type = decltype(Fn);
     using traits = detail::syscall_traits<fn_type>;
@@ -90,20 +90,17 @@ struct syscall_entry {
     static_assert(
         traits::valid,
         "syscall_entry: function must be noexcept, take <= 6 register-width " "scalar/pointer args, and return void or a register-width scalar/pointer");
-    static_assert(!Noreturn || std::same_as<typename traits::return_type, void>,
-                  "syscall_entry: noreturn syscall must return void");
 
     static constexpr uint64_t NUMBER = Number;
     static constexpr auto FN = Fn;
-    static constexpr bool IS_NORETURN = Noreturn;
     static constexpr size_t ARITY = traits::arity;
 };
 
 inline constexpr auto SYSCALL_TABLE = std::tuple{
     syscall_entry<sys::READ, &sys_read>{},
     syscall_entry<sys::WRITE, &sys_write>{},
-    syscall_entry<sys::EXIT, &sys_exit, true>{},
-    syscall_entry<sys::EXIT_GROUP, &sys_exit_group, true>{},
+    syscall_entry<sys::EXIT, &sys_exit>{},
+    syscall_entry<sys::EXIT_GROUP, &sys_exit_group>{},
     syscall_entry<sys::SCHED_YIELD, &sys_sched_yield>{},
     syscall_entry<sys::GETPID, &sys_getpid>{},
     syscall_entry<sys::GETTID, &sys_gettid>{},
