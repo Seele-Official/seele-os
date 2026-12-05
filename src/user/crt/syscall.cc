@@ -15,7 +15,7 @@ namespace user::sys::detail {
 // `--gc-sections` discards this wrapper from linked user executables.
 void emit_syscall_stubs() noexcept {
     template for(constexpr auto entry: uapi::SYSCALL_TABLE) {
-            asm volatile(
+        asm volatile(
                 ".pushsection .text.%0,\"ax\",@progbits\n"
                 ".align 1\n"
                 ".globl %0\n"

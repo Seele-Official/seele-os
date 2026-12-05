@@ -52,6 +52,8 @@ struct syscall_traits {
 
 template <typename Ret, typename... Args>
 struct syscall_traits<Ret (*)(Args...) noexcept> {
+    template <size_t I>
+    using arg_type = std::tuple_element_t<I, std::tuple<Args...>>;
     using return_type = Ret;
     static constexpr size_t arity = sizeof...(Args);
     static constexpr bool valid =

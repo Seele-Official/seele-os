@@ -58,54 +58,35 @@ template <typename T>
     }
 }
 
-template <typename Ret>
-Ret invoke_syscall(Ret (*fn)() noexcept,
-                   const trap::trap_frame*) noexcept {
-    return fn();
-}
+// RISC-V syscall ABI argument registers, in order. Member pointers keep the
+// lookup well-defined (no pointer arithmetic across trap_frame fields) and
+// fold to fixed offsets because every index is a constant expression.
+constexpr uint64_t trap::trap_frame::* SYSCALL_ARG_REGS[] = {
+    &trap::trap_frame::a0,
+    &trap::trap_frame::a1,
+    &trap::trap_frame::a2,
+    &trap::trap_frame::a3,
+    &trap::trap_frame::a4,
+    &trap::trap_frame::a5,
+};
 
-template <typename Ret, typename Arg0>
-Ret invoke_syscall(Ret (*fn)(Arg0) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0));
-}
+// Decode `Entry::ARITY` argument registers into the handler's parameter types
+// and call it.
+template <typename Entry>
+uint64_t invoke_syscall([[maybe_unused]] const trap::trap_frame* frame) noexcept {
+    using traits = typename Entry::traits;
+    static_assert(Entry::ARITY <= std::extent_v<decltype(SYSCALL_ARG_REGS)>,
+                  "syscall: more arguments than argument registers");
 
-template <typename Ret, typename Arg0, typename Arg1>
-Ret invoke_syscall(Ret (*fn)(Arg0, Arg1) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1));
-}
-
-template <typename Ret, typename Arg0, typename Arg1, typename Arg2>
-Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
-              de<Arg2>(frame->a2));
-}
-
-template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3>
-Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
-              de<Arg2>(frame->a2), de<Arg3>(frame->a3));
-}
-
-template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3,
-          typename Arg4>
-Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3, Arg4) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
-              de<Arg2>(frame->a2), de<Arg3>(frame->a3),
-              de<Arg4>(frame->a4));
-}
-
-template <typename Ret, typename Arg0, typename Arg1, typename Arg2, typename Arg3,
-          typename Arg4, typename Arg5>
-Ret invoke_syscall(Ret (*fn)(Arg0, Arg1, Arg2, Arg3, Arg4, Arg5) noexcept,
-                   const trap::trap_frame* frame) noexcept {
-    return fn(de<Arg0>(frame->a0), de<Arg1>(frame->a1),
-              de<Arg2>(frame->a2), de<Arg3>(frame->a3),
-              de<Arg4>(frame->a4), de<Arg5>(frame->a5));
+    // Zero-argument handlers bind an empty pack and never read `frame`.
+    [[maybe_unused]] constexpr auto [... I] = std::make_index_sequence<Entry::ARITY>{};
+    if constexpr(std::is_void_v<typename Entry::traits::return_type>) {
+        Entry::FN(de<typename traits::template arg_type<I>>(frame->*SYSCALL_ARG_REGS[I])...);
+        return 0;
+    } else {
+        return static_cast<uint64_t>(
+            Entry::FN(de<typename traits::template arg_type<I>>(frame->*SYSCALL_ARG_REGS[I])...));
+    }
 }
 
 }  // namespace
@@ -398,12 +379,8 @@ void dispatch(trap::trap_frame* frame) noexcept {
 
     template for(constexpr auto entry: uapi::SYSCALL_TABLE) {
         if(frame->a7 == entry.NUMBER) {
-            if constexpr(std::is_void_v<typename decltype(entry)::traits::return_type>) {
-                invoke_syscall(entry.FN, frame);
-                frame->a0 = 0;
-            } else {
-                frame->a0 = static_cast<uint64_t>(invoke_syscall(entry.FN, frame));
-            }
+            using entry_type = decltype(entry);
+            frame->a0 = invoke_syscall<entry_type>(frame);
             return;
         }
     }

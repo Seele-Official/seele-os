@@ -134,7 +134,8 @@ void print_help() noexcept {
     user::println("  echo <text>   print <text>");
     user::println("  kill <pid>    terminate user process <pid>");
     user::println("  poweroff      shut down the system");
-    user::println("  programs (append ' &' to run in background):");
+    user::println("");
+    user::println("programs (append ' &' to run in background):");
     user::println("  ps            list live processes");
     user::println("  mtdemo        multi-threaded user demo");
     user::println("  spin          background loop (try 'spin &' then 'kill <pid>')");
