@@ -28,6 +28,7 @@ target_include_directories(seele_host_tests SYSTEM PRIVATE
 )
 target_compile_definitions(seele_host_tests PRIVATE
     SEELE_FDT_MAX_DEPTH=32
+    SEELE_LOG_LEVEL=0
 )
 target_compile_options(seele_host_tests PRIVATE
     -O1

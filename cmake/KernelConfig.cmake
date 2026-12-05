@@ -46,6 +46,18 @@ set(SEELE_FDT_MAX_DEPTH 32 CACHE STRING "Maximum depth the FDT walkers descend")
 
 set(SEELE_UART_BAUD 115200 CACHE STRING "NS16550 line rate in bits per second")
 
+# Minimum kernel log level compiled into LOG_* / console::log() calls.
+# Debug builds keep DEBUG logs by default; Release builds default to INFO so
+# interactive runs stay clean while still retaining boot and error diagnostics.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_seele_default_log_level "DEBUG")
+else()
+    set(_seele_default_log_level "INFO")
+endif()
+set(SEELE_LOG_LEVEL "${_seele_default_log_level}" CACHE STRING
+    "Minimum kernel log level compiled in (DEBUG, INFO, WARN, ERROR, OFF)")
+set_property(CACHE SEELE_LOG_LEVEL PROPERTY STRINGS DEBUG INFO WARN ERROR OFF)
+
 option(SEELE_TESTS "Compile the in-kernel KTest runner and test suites" OFF)
 if(SEELE_TESTS)
     set(SEELE_TESTS_VALUE 1)
@@ -111,6 +123,30 @@ if(SEELE_UART_BAUD GREATER 4000000)
     message(FATAL_ERROR "seele: SEELE_UART_BAUD (${SEELE_UART_BAUD}) is not programmable")
 endif()
 
+# Normalize SEELE_LOG_LEVEL into the numeric threshold expected by console.h
+# (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF).
+string(TOUPPER "${SEELE_LOG_LEVEL}" _seele_log_level_upper)
+if(_seele_log_level_upper STREQUAL "DEBUG")
+    set(SEELE_LOG_LEVEL_VALUE 0)
+    set(_seele_log_level_name "DEBUG")
+elseif(_seele_log_level_upper STREQUAL "INFO")
+    set(SEELE_LOG_LEVEL_VALUE 1)
+    set(_seele_log_level_name "INFO")
+elseif(_seele_log_level_upper STREQUAL "WARN")
+    set(SEELE_LOG_LEVEL_VALUE 2)
+    set(_seele_log_level_name "WARN")
+elseif(_seele_log_level_upper STREQUAL "ERROR" OR _seele_log_level_upper STREQUAL "ERR")
+    set(SEELE_LOG_LEVEL_VALUE 3)
+    set(_seele_log_level_name "ERROR")
+elseif(_seele_log_level_upper STREQUAL "OFF")
+    set(SEELE_LOG_LEVEL_VALUE 4)
+    set(_seele_log_level_name "OFF")
+else()
+    message(FATAL_ERROR
+        "seele: SEELE_LOG_LEVEL must be one of DEBUG, INFO, WARN, ERROR (or ERR), OFF, "
+        "got '${SEELE_LOG_LEVEL}'")
+endif()
+
 # Every parameter as a -D. target_compile_definitions() reaches both C++ and
 # ASM sources (start.S includes boot/stack.h), which is what lets the assembly
 # and the headers agree on the same numbers.
@@ -126,6 +162,7 @@ set(SEELE_KERNEL_DEFINITIONS
     SEELE_MAX_IRQ_HANDLERS=${SEELE_MAX_IRQ_HANDLERS}
     SEELE_FDT_MAX_DEPTH=${SEELE_FDT_MAX_DEPTH}
     SEELE_UART_BAUD=${SEELE_UART_BAUD}
+    SEELE_LOG_LEVEL=${SEELE_LOG_LEVEL_VALUE}
     SEELE_TESTS=${SEELE_TESTS_VALUE}
 )
 
@@ -138,4 +175,4 @@ message(STATUS
     "seele-os capacity: regions=${SEELE_MAX_REGIONS} devices=${SEELE_MAX_DEVICES} "
     "resources=${SEELE_MAX_RESOURCES} drivers=${SEELE_MAX_DRIVERS} "
     "irq_handlers=${SEELE_MAX_IRQ_HANDLERS} fdt_depth=${SEELE_FDT_MAX_DEPTH} "
-    "uart_baud=${SEELE_UART_BAUD} tests=${SEELE_TESTS}")
+    "uart_baud=${SEELE_UART_BAUD} log_level=${_seele_log_level_name} tests=${SEELE_TESTS}")

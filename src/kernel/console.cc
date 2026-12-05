@@ -192,6 +192,9 @@ void vlog(Level level,
           std::source_location source,
           std::string_view fmt,
           format_args args) noexcept {
+    if(!level_enabled(level)) {
+        return;
+    }
     vprint_impl(fmt, args, true, log_line{level, source});
 }
 

@@ -10,7 +10,9 @@
 //   spinlock and transmitted synchronously in chunks via
 //   ConsoleSink::write_sync() without scheduling (safe in early boot, normal
 //   threads, traps, and non-reentrant interrupts). Dropped once panic mode is
-//   latched so surviving harts do not clutter crash output.
+//   latched so surviving harts do not clutter crash output. `LOG_*` and
+//   `console::log()`/`vlog()` are filtered against `-DSEELE_LOG_LEVEL`;
+//   `print()`/`println()` and emergency output are never filtered.
 // - Emergency output (Path 1): print_emergency()/println_emergency()/
 //   vprint_emergency() always bypass locks and write straight to
 //   ConsoleSink::write_emergency(), so panic() and stacktrace::print() cannot
@@ -44,12 +46,36 @@ void println(format_string<Args...> fmt, Args&&... args) noexcept {
 
 namespace console {
 
+// Minimum compiled-in log level (-DSEELE_LOG_LEVEL). Numeric order matches
+// `Level` (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF).
+#ifndef SEELE_LOG_LEVEL
+#error "SEELE_LOG_LEVEL is not defined: build the kernel through CMake (see CMakeLists.txt)"
+#endif
+#if SEELE_LOG_LEVEL < 0 || SEELE_LOG_LEVEL > 4
+#error "SEELE_LOG_LEVEL must be in [0 (DEBUG), 4 (OFF)]"
+#endif
+
 enum class Level : uint8_t {
-    Debug,
-    Info,
-    Warn,
-    Err,
+    Debug = 0,
+    Info = 1,
+    Warn = 2,
+    Err = 3,
 };
+
+constexpr uint8_t LOG_LEVEL_DEBUG = static_cast<uint8_t>(Level::Debug);
+constexpr uint8_t LOG_LEVEL_INFO = static_cast<uint8_t>(Level::Info);
+constexpr uint8_t LOG_LEVEL_WARN = static_cast<uint8_t>(Level::Warn);
+constexpr uint8_t LOG_LEVEL_ERR = static_cast<uint8_t>(Level::Err);
+constexpr uint8_t LOG_LEVEL_OFF = LOG_LEVEL_ERR + 1;
+
+static_assert(LOG_LEVEL_DEBUG == 0 && LOG_LEVEL_OFF == 4);
+
+constexpr uint8_t MIN_LOG_LEVEL = static_cast<uint8_t>(SEELE_LOG_LEVEL);
+
+[[nodiscard]] constexpr bool level_enabled(Level level,
+                                           uint8_t min_level = MIN_LOG_LEVEL) noexcept {
+    return static_cast<uint8_t>(level) >= min_level;
+}
 
 // Strip leading path components ("src/kernel/kmain.cc" -> "kmain.cc") without
 // using string_view::substr(), whose range check would pull in abort/terminate.
@@ -114,11 +140,30 @@ void log(Level level,
 
 }  // namespace console
 
+// Filtered-out levels are discarded by `if constexpr`, avoiding runtime
+// argument evaluation and `.rodata` format strings while keeping call sites
+// type- and name-checked across every `SEELE_LOG_LEVEL` configuration.
 #define LOG_DEBUG(...)                                                                             \
-    ::console::log(::console::Level::Debug, std::source_location::current(), __VA_ARGS__)
+    do {                                                                                           \
+        if constexpr(::console::level_enabled(::console::Level::Debug)) {                          \
+            ::console::log(::console::Level::Debug, std::source_location::current(), __VA_ARGS__); \
+        }                                                                                          \
+    } while(false)
 #define LOG_INFO(...)                                                                              \
-    ::console::log(::console::Level::Info, std::source_location::current(), __VA_ARGS__)
+    do {                                                                                           \
+        if constexpr(::console::level_enabled(::console::Level::Info)) {                           \
+            ::console::log(::console::Level::Info, std::source_location::current(), __VA_ARGS__);  \
+        }                                                                                          \
+    } while(false)
 #define LOG_WARN(...)                                                                              \
-    ::console::log(::console::Level::Warn, std::source_location::current(), __VA_ARGS__)
+    do {                                                                                           \
+        if constexpr(::console::level_enabled(::console::Level::Warn)) {                           \
+            ::console::log(::console::Level::Warn, std::source_location::current(), __VA_ARGS__);  \
+        }                                                                                          \
+    } while(false)
 #define LOG_ERR(...)                                                                               \
-    ::console::log(::console::Level::Err, std::source_location::current(), __VA_ARGS__)
+    do {                                                                                           \
+        if constexpr(::console::level_enabled(::console::Level::Err)) {                            \
+            ::console::log(::console::Level::Err, std::source_location::current(), __VA_ARGS__);   \
+        }                                                                                          \
+    } while(false)

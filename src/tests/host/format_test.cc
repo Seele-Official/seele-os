@@ -153,6 +153,48 @@ TEST(FormatTest, StaticStringAndBasename) {
     EXPECT_EQ(console::file_basename("dir/"), "");
 }
 
+TEST(FormatTest, ConsoleLogLevelFilter) {
+    using console::Level;
+
+    static_assert(console::MIN_LOG_LEVEL == console::LOG_LEVEL_DEBUG);
+    static_assert(console::level_enabled(Level::Debug));
+    static_assert(console::level_enabled(Level::Err));
+
+    // DEBUG threshold enables every severity.
+    static_assert(console::level_enabled(Level::Debug, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_DEBUG));
+
+    // INFO threshold drops Debug only.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_INFO));
+
+    // WARN threshold keeps Warn and Err.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_WARN));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_WARN));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_WARN));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_WARN));
+
+    // ERROR threshold keeps Err only.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_ERR));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_ERR));
+    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_ERR));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_ERR));
+
+    // OFF disables every log level.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
+
+    EXPECT_TRUE(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
+    EXPECT_FALSE(console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
+    EXPECT_FALSE(console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
+}
+
 TEST(FormatTest, FormatToSink) {
     StringSink sink;
     const size_t n1 = format_to(sink,

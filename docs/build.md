@@ -44,7 +44,7 @@ pixi run clean <buildDir>          # 递归删除指定构建目录（谨慎确�
 
 ### Debug 构建与参数覆写
 
-默认 preset 为 Release（`-O2 -DNDEBUG`），所有配置均带 `-g`。Debug 构建额外开启 `_GLIBCXX_ASSERTIONS`（`SEELE_ASSERT` 在所有构建中均启用，不受 `NDEBUG` 控制）：
+默认 preset 为 Release（`-O2 -DNDEBUG`，日志默认编译阈值 `INFO`），所有配置均带 `-g`。Debug 构建额外开启 `_GLIBCXX_ASSERTIONS` 并将日志默认编译阈值设为 `DEBUG`（`SEELE_ASSERT` 在所有构建中均启用，不受 `NDEBUG` 控制）：
 
 ```bash
 pixi run cmake --preset qemu-virt -B build-debug -DCMAKE_BUILD_TYPE=Debug
@@ -52,10 +52,10 @@ pixi run build build-debug
 pixi run qemu 1 build-debug
 ```
 
-内核容量与栈尺寸等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）：
+内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）：
 
 ```bash
-pixi run cmake --preset qemu-virt -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768
+pixi run cmake --preset qemu-virt -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
 pixi run build
 ```
 
