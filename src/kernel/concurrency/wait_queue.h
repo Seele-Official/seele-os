@@ -1,25 +1,30 @@
 #pragma once
 
 // Externally synchronized FIFO wait queue for blocking synchronization
-// primitives (Semaphore, Mutex, Condvar, drivers).
+// primitives (Semaphore, Mutex, Latch, drivers).
 //
-// Waiters are stack-allocated intrusive nodes owned by the blocking thread's
-// kernel stack frame across sched::sleep(): zero heap allocation, no OOM path,
-// and WaitQueue is trivially destructible (safe in static storage).
+// Waiters are stack-allocated intrusive nodes managed inside `WaitQueue::wait()`,
+// remaining on the blocking thread's kernel stack frame across `sched::sleep()`
+// until `finish_wait()` runs under the enclosing Spinlock: zero heap
+// allocation, no OOM path, and WaitQueue is trivially destructible (safe in
+// static storage).
 //
 // WaitQueue carries no internal lock. The enclosing primitive's Spinlock must
 // protect both its condition state and its WaitQueue so condition checking and
 // enqueueing are atomic. Wakers must unlink waiters (pop_one / wake_one /
 // wake_all) and call sched::wake() WHILE holding that lock (`Primitive::m_lock
-// -> cpu::lock`, where `cpu::lock` is a strict leaf lock). Waiters must
-// re-acquire that lock after sched::sleep() and call finish_wait() before
-// unwinding the stack frame holding `waiter`, preventing stack-waiter UAF,
-// Thread* UAF under concurrent interruption, and premature destruction of
-// stack-allocated primitives.
+// -> RunQueue::m_lock`, where `RunQueue::m_lock` is a strict leaf lock).
 
 #include <cstddef>
+#include <cstdint>
+#include <source_location>
 #include <type_traits>
+#include <utility>
 
+#include "concurrency/intr_guard.h"
+#include "concurrency/lock_guard.h"
+#include "concurrency/spinlock.h"
+#include "sched/schedule.h"
 #include "sched/sleep_mode.h"
 #include "util/list.h"
 
@@ -28,7 +33,7 @@ class Thread;
 }
 
 class WaitQueue {
-public:
+private:
     // Stack-allocated intrusive link representing one blocked thread.
     struct waiter {
         waiter* next = nullptr;
@@ -39,6 +44,13 @@ public:
 
     static_assert(intrusive_node<waiter>,
                   "WaitQueue::waiter must satisfy IntrusiveList's link contract");
+
+public:
+    enum class WaitStatus : uint8_t {
+        NoWait,          // `should_wait()` returned false; did not sleep
+        PreInterrupted,  // matching interrupt already pending before parking
+        Completed,       // slept (or early-woken) and `on_wake(woken)` ran under `lock`
+    };
 
     constexpr WaitQueue() noexcept = default;
     ~WaitQueue() noexcept = default;
@@ -56,22 +68,46 @@ public:
         return m_waiters.size();
     }
 
-    // Transition the current thread to ThreadState::Blocking (uninterruptible)
-    // via sched::prepare_sleep() and append `entry` to the tail of this queue.
+    // Two-phase wait protocol encapsulated behind a single scoped call.
     //
-    // Preconditions:
-    // - Caller holds the external Spinlock protecting this WaitQueue and has
-    //   already masked local interrupts outside that lock so SIE stays 0 after
-    //   unlocking through sched::sleep().
-    // - Current thread is a non-idle thread in ThreadState::Running.
-    // - `entry` is unlinked and remains alive on the current thread's stack
-    //   until after finish_wait(entry) returns under the external Spinlock.
-    void prepare_wait(waiter& entry) noexcept;
+    // Under `IntrGuard` + `LockGuard{lock}`, evaluates `should_wait()`. If it
+    // returns false, returns `WaitStatus::NoWait`. Otherwise prepares an
+    // interruptible/uninterruptible wait (`prepare_wait()`): if already
+    // interrupted, returns `WaitStatus::PreInterrupted`. Otherwise releases
+    // `lock`, calls `sched::sleep(std::move(ticket))`, re-acquires `lock`,
+    // unlinks/consumes the stack waiter via `finish_wait()`, and invokes
+    // `on_wake(woken)` under `lock` before releasing `IntrGuard`.
+    //
+    // Caller must enter with local interrupts enabled and no spinlock held.
+    template <typename ShouldWait, typename OnWake>
+    [[nodiscard]] WaitStatus
+        wait(Spinlock& lock,
+             sched::SleepMode mode,
+             ShouldWait&& should_wait,
+             OnWake&& on_wake,
+             std::source_location location = std::source_location::current()) noexcept {
+        sched::might_sleep(location);
+        waiter entry{};
+        IntrGuard intr_guard{};
+        sched::SleepTicket ticket{};
+        {
+            LockGuard guard{lock};
+            if(!should_wait()) {
+                return WaitStatus::NoWait;
+            }
+            ticket = prepare_wait(entry, mode);
+            if(!ticket) {
+                return WaitStatus::PreInterrupted;
+            }
+        }
 
-    // Interruptibility-aware variant of prepare_wait(). Returns false without
-    // enqueuing `entry` if `mode` is Killable/Interruptible and a matching
-    // interrupt is already pending.
-    [[nodiscard]] bool prepare_wait(waiter& entry, sched::SleepMode mode) noexcept;
+        sched::sleep(std::move(ticket));
+
+        LockGuard guard{lock};
+        const bool woken = finish_wait(entry);
+        on_wake(woken);
+        return WaitStatus::Completed;
+    }
 
     // Unlink the oldest waiter, mark `entry.woken = true`, and return its
     // thread, or nullptr if empty. Caller holds the external Spinlock
@@ -88,15 +124,10 @@ public:
     // via sched::wake() while holding the external Spinlock.
     void wake_all() noexcept;
 
-    // Complete waiting after sched::sleep() returns. Caller MUST hold the
-    // external Spinlock protecting this WaitQueue.
-    //
-    // Returns true if a waker unlinked `entry` (`entry.woken == true`);
-    // otherwise unlinks `entry` from this queue (interrupted wakeup) and
-    // returns false.
+private:
+    [[nodiscard]] sched::SleepTicket prepare_wait(waiter& entry, sched::SleepMode mode) noexcept;
     [[nodiscard]] bool finish_wait(waiter& entry) noexcept;
 
-private:
     IntrusiveList<waiter> m_waiters{};
 };
 

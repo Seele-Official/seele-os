@@ -35,10 +35,10 @@ _entry:
 
 .Lsecondary:
     # boot_hart_seq starts at 1, so the first secondary reads 1, the next 2,
-    # and so on. tp is the dense per-hart index used by cpus[] and spinlocks;
+    # and so on. tp is the dense per-hart index used by PerHart<T> and spinlocks;
     # hartid stays in a0 and is handed to kmain for FDT lookups.
     #
-    # MAX_HARTS is both the number of cpus[] entries and the number of boot
+    # MAX_HARTS is both the number of PerHart<T> slots and the number of boot
     # stack slots, so one compare is enough: a hart whose cpuid would fall
     # outside either bound parks instead of running on somebody else's stack.
     la t0, boot_hart_seq

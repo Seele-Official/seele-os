@@ -9,7 +9,7 @@ namespace trap {
 //
 // While executing in S-mode, sscratch is 0 so tvec.S recognizes kernel traps.
 // Before sret to U-mode, tvecret updates kernel_sp to the resuming thread's
-// kstack top and loads &mycpu()->trap_scratch into sscratch.
+// kstack top and loads trap::local_scratch() into sscratch.
 //
 //   kernel_sp    offset 0   current thread's kstack top (updated in tvecret)
 //   kernel_tp    offset 8   this hart's dense cpuid (initialized once per hart)
@@ -87,6 +87,14 @@ extern "C" void tvec();
 // `kstack_top - sizeof(trap_frame)` and this hart's `scratch` area. Requires
 // local interrupts disabled (sstatus.SIE == 0).
 extern "C" [[noreturn]] void enter_user(trap_frame* frame, trap_scratch* scratch);
+
+// Initialize this hart's per-hart `trap_scratch` (`kernel_tp = cpuid()`).
+// Must be called once per hart during boot with interrupts disabled.
+void init_hart() noexcept;
+
+// Return this hart's `trap_scratch` area. Requires local interrupts disabled
+// (`sstatus.SIE == 0`).
+[[nodiscard]] trap_scratch* local_scratch() noexcept;
 
 // External-interrupt routing: decouples the single platform interrupt
 // controller (ExternalController) from per-source device drivers

@@ -5,7 +5,6 @@
 #include <optional>
 #include <utility>
 
-#include "hart.h"
 #include "panic.h"
 #include "riscv.h"
 #include "trap.h"
@@ -32,12 +31,12 @@ std::atomic<Tid> g_next_tid{1};
 // automatically if `entry` returns.
 [[noreturn]] void kernel_thread_trampoline() noexcept {
     SEELE_ASSERT(!riscv::is_intr_on(), "proc: kernel trampoline entered with interrupts enabled");
-    reap_dying();
+    sched::finish_switch();
 
-    cpu* const hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr && hart->current->entry() != nullptr,
+    Thread* const current = sched::current();
+    SEELE_ASSERT(current != nullptr && current->entry() != nullptr,
                  "proc: kernel trampoline without entry");
-    void (*const entry)() = hart->current->entry();
+    void (*const entry)() = current->entry();
     entry();
 
     riscv::intr_off();
@@ -52,18 +51,18 @@ std::atomic<Tid> g_next_tid{1};
 // this thread's kernel stack directly to `trap::enter_user()`.
 [[noreturn]] void user_thread_trampoline() noexcept {
     SEELE_ASSERT(!riscv::is_intr_on(), "proc: user trampoline entered with interrupts enabled");
-    reap_dying();
+    sched::finish_switch();
 
-    cpu* const hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr, "proc: user trampoline without current thread");
+    Thread* const current = sched::current();
+    SEELE_ASSERT(current != nullptr, "proc: user trampoline without current thread");
 
-    if(hart->current->process().is_exiting()) {
+    if(current->process().is_exiting()) {
         sched::exit_current();
     }
 
-    const Vaddr kstack_top = hart->current->kstack().top();
+    const Vaddr kstack_top = current->kstack().top();
     auto* const frame = to_pointer<trap::trap_frame>(kstack_top - sizeof(trap::trap_frame));
-    trap::enter_user(frame, &hart->trap_scratch);
+    trap::enter_user(frame, trap::local_scratch());
 }
 
 }  // namespace

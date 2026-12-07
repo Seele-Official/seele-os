@@ -1,20 +1,11 @@
 #include "concurrency/wait_queue.h"
 
-#include "hart.h"
 #include "panic.h"
 #include "riscv.h"
 #include "sched/schedule.h"
 
-void WaitQueue::prepare_wait(waiter& entry) noexcept {
-    const bool ready = prepare_wait(entry, sched::SleepMode::Uninterruptible);
-    SEELE_ASSERT(ready, "WaitQueue::prepare_wait(Uninterruptible) returned false");
-}
-
-bool WaitQueue::prepare_wait(waiter& entry, sched::SleepMode mode) noexcept {
-    const cpu* hart = mycpu();
+sched::SleepTicket WaitQueue::prepare_wait(waiter& entry, sched::SleepMode mode) noexcept {
     SEELE_ASSERT(!riscv::is_intr_on(), "WaitQueue::prepare_wait() with interrupts enabled");
-    SEELE_ASSERT(hart->current != nullptr, "WaitQueue::prepare_wait() without a current thread");
-    SEELE_ASSERT(hart->current != hart->idle, "WaitQueue::prepare_wait() from the idle thread");
     SEELE_ASSERT(entry.next == nullptr && entry.prev == nullptr,
                  "WaitQueue::prepare_wait(): waiter is already linked");
 
@@ -22,13 +13,14 @@ bool WaitQueue::prepare_wait(waiter& entry, sched::SleepMode mode) noexcept {
     // Mark Blocking* before exposing `entry` on the queue so any concurrent
     // waker that acquires the enclosing lock observes Blocking* (or Blocked*),
     // never Running.
-    if(!sched::prepare_sleep(mode)) {
-        return false;
+    sched::SleepTicket ticket = sched::prepare_sleep(mode);
+    if(!ticket) {
+        return ticket;
     }
 
-    entry.thread = hart->current;
+    entry.thread = sched::current();
     m_waiters.push_back(&entry);
-    return true;
+    return ticket;
 }
 
 proc::Thread* WaitQueue::pop_one() noexcept {

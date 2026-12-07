@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include "console.h"
-#include "hart.h"
 #include "panic.h"
 #include "riscv.h"
 #include "concurrency/lock_guard.h"
@@ -228,8 +227,8 @@ std::optional<exit_status> Process::wait_interruptible() noexcept {
 
 std::optional<exit_status> Process::wait_impl(sched::SleepMode mode) noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: cannot wait on kernel process (pid 0)");
-    const cpu* hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr && &hart->current->process() != this,
+    const Thread* const current = sched::current();
+    SEELE_ASSERT(current != nullptr && &current->process() != this,
                  "proc: process cannot wait on itself");
 
     // Latch wait synchronizes with the count_down() performed after final
@@ -274,7 +273,7 @@ void Process::reap_thread(Thread* dead) noexcept {
         became_exited = try_complete_exit_locked(reclaimed_as);
     }
 
-    // `satp` has already switched away from this process before `reap_dying()`
+    // `satp` has already switched away from this process before `reap_thread()`
     // ran, and no other thread remains in this process when `reclaimed_as` is
     // populated.
     reclaimed_as.reset();
@@ -291,7 +290,7 @@ void Process::reap_thread(Thread* dead) noexcept {
 }
 
 [[noreturn]] void exit_current_thread() noexcept {
-    Thread* const current = mycpu()->current;
+    Thread* const current = sched::current();
     SEELE_ASSERT(current != nullptr, "proc: exit_current_thread() without current thread");
     SEELE_ASSERT(!current->process().is_kernel(), "proc: cannot exit kernel thread via user exit");
 
@@ -300,7 +299,7 @@ void Process::reap_thread(Thread* dead) noexcept {
 }
 
 [[noreturn]] void exit_current_process(int64_t code, uint64_t fault_cause) noexcept {
-    Thread* const current = mycpu()->current;
+    Thread* const current = sched::current();
     SEELE_ASSERT(current != nullptr, "proc: exit_current_process() without current thread");
     Process& owner = current->process();
     SEELE_ASSERT(!owner.is_kernel(), "proc: cannot exit kernel process (pid 0)");
@@ -311,17 +310,11 @@ void Process::reap_thread(Thread* dead) noexcept {
     sched::exit_current();
 }
 
-void reap_dying() noexcept {
-    cpu* const hart = mycpu();
-    SEELE_ASSERT(!riscv::is_intr_on(), "proc::reap_dying() with interrupts enabled");
-    SEELE_ASSERT(hart->interrupt_depth == 0, "proc::reap_dying() while holding a spinlock");
-
-    Thread* const dead = hart->dying_thread;
-    if(dead == nullptr) {
-        return;
-    }
-    hart->dying_thread = nullptr;
-    SEELE_ASSERT(dead != hart->current, "proc::reap_dying(): cannot reap current thread");
+void reap_thread(Thread* dead) noexcept {
+    SEELE_ASSERT(dead != nullptr, "proc::reap_thread(nullptr)");
+    SEELE_ASSERT(!riscv::is_intr_on(), "proc::reap_thread() with interrupts enabled");
+    SEELE_ASSERT(Spinlock::held_depth() == 0, "proc::reap_thread() while holding a spinlock");
+    SEELE_ASSERT(dead != sched::current(), "proc::reap_thread(): cannot reap current thread");
 
     dead->process().reap_thread(dead);
 }

@@ -25,7 +25,7 @@
 // Only usable once the kernel runs in S-mode: the interrupt flag is sstatus.SIE.
 class Spinlock {
 public:
-    Spinlock() = default;
+    constexpr Spinlock() noexcept = default;
     Spinlock(const Spinlock&) = delete;
     Spinlock& operator= (const Spinlock&) = delete;
 
@@ -38,6 +38,10 @@ public:
     // restore the interrupt-enable state that lock() found. Panics if this hart
     // does not own the lock.
     void unlock() noexcept;
+
+    // Return the number of spinlocks currently held on this hart. Safe to
+    // call with interrupts enabled (reads this hart's own nesting counter).
+    [[nodiscard]] static uint32_t held_depth() noexcept;
 
 private:
     // Sentinel for "no hart owns the lock". cpuid values are bounded by

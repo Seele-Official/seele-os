@@ -22,7 +22,7 @@
 //
 // The pool covers every possible cpuid, so the number of slots is exactly
 // MAX_HARTS in hart.h -- there is no separate "how many boot stacks" knob. One
-// number sizes g_cpus[] and the pool, so they cannot disagree; start.cc
+// number sizes PerHart<T> and the pool, so they cannot disagree; start.cc
 // static_asserts the equality as a safety net.
 //
 // The three sizes below are build parameters passed as -D by CMakeLists.txt

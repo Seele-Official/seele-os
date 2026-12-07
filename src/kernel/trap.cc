@@ -41,6 +41,8 @@ ExternalController* g_controller = nullptr;
 registration g_handlers[MAX_EXTERNAL_HANDLERS]{};
 uint32_t g_handler_count = 0;
 
+constinit PerHart<trap_scratch> g_trap_scratch{};
+
 // Route EXT_INT to the installed controller. A platform with no controller
 // driver (or before its Core probe has run) simply drops the interrupt: the CSR
 // side has nothing left to acknowledge once the trap has been taken.
@@ -128,16 +130,16 @@ extern "C" trap_scratch* usertrap(trap_frame* frame) {
                 tval,
                 frame->sstatus);
 
-            SEELE_ASSERT(mycpu()->current != nullptr, "usertrap fault without current thread");
+            SEELE_ASSERT(sched::current() != nullptr, "usertrap fault without current thread");
             proc::exit_current_process(-1, cause);
         }
     }
 
     SEELE_ASSERT(!is_intr_on(), "usertrap returning with interrupts enabled");
-    if(mycpu()->current->process().is_exiting()) {
+    if(sched::current()->process().is_exiting()) {
         sched::exit_current();
     }
-    return &mycpu()->trap_scratch;
+    return local_scratch();
 }
 
 // Traps taken while already in the kernel: tvec.S's sscratch == 0 path, which
@@ -186,6 +188,16 @@ extern "C" void kerneltrap(trap_frame* frame) {
                 frame->sstatus);
         }
     }
+}
+
+void init_hart() noexcept {
+    SEELE_ASSERT(!is_intr_on(), "trap::init_hart() with interrupts enabled");
+    g_trap_scratch.local().kernel_tp = cpuid();
+}
+
+trap_scratch* local_scratch() noexcept {
+    SEELE_ASSERT(!is_intr_on(), "trap::local_scratch() with interrupts enabled");
+    return &g_trap_scratch.local();
 }
 
 void set_external_controller(ExternalController& controller) noexcept {

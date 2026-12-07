@@ -11,7 +11,6 @@
 
 #include "char_device.h"
 #include "console.h"
-#include "hart.h"
 #include "panic.h"
 #include "power.h"
 #include "riscv.h"
@@ -35,7 +34,7 @@ constexpr size_t WRITE_STAGE_SIZE = 128;
 constexpr size_t PROC_LIST_MAX = 64;
 
 [[nodiscard]] proc::Thread* current_thread() noexcept {
-    proc::Thread* const current = mycpu()->current;
+    proc::Thread* const current = sched::current();
     SEELE_ASSERT(current != nullptr, "syscall: no current thread");
     return current;
 }

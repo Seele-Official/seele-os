@@ -9,7 +9,7 @@
 //     concurrent multi-chunk writes. Interrupt-driven mode is mandatory:
 //     probe() panics if no usable IRQ line can be attached.
 //   - `trap::ExternalHandler`: services RX/TX interrupts and wakes blocked
-//     `CharDevice` callers directly under `m_lock` (`m_lock -> cpu->lock`).
+//     `CharDevice` callers directly under `m_lock` (`m_lock -> RunQueue::m_lock`).
 //
 // Uses the shared stateless 16550 port helper (platform/ns16550_hw.h) for
 // register I/O and setup.
@@ -29,9 +29,7 @@
 #include "console_sink.h"
 #include "hart.h"
 #include "panic.h"
-#include "riscv.h"
 #include "trap.h"
-#include "concurrency/intr_guard.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/mutex.h"
 #include "concurrency/spinlock.h"
@@ -132,11 +130,8 @@ public:
 
     [[nodiscard]] std::expected<std::size_t, int64_t>
         read(std::span<char> buffer) noexcept override {
-        const cpu* hart = mycpu();
-        SEELE_ASSERT(hart->current != nullptr, "uart: read() from a context without a thread");
-        SEELE_ASSERT(hart->current != hart->idle, "uart: read() from the idle thread");
-        SEELE_ASSERT(hart->interrupt_depth == 0, "uart: read() while holding a spinlock");
-        SEELE_ASSERT(riscv::is_intr_on(), "uart: read() with interrupts disabled");
+        sched::might_sleep();
+        const proc::Thread* const self = sched::current();
 
         // UART IRQ is routed to hart 0 and wake() does not send cross-hart IPIs
         // yet, so keep the reader on hart 0 for immediate interrupt wakeup.
@@ -146,33 +141,34 @@ public:
             return std::size_t{0};
         }
 
-        proc::Thread* const self = hart->current;
         while(true) {
-            WaitQueue::waiter waiter{};
-            IntrGuard intr_guard{};
-            {
-                LockGuard guard{m_lock};
-                std::size_t count = 0;
-                while(count < buffer.size() && receive_count() != 0) {
-                    buffer[count++] = m_rx[m_rx_tail & RX_MASK];
-                    ++m_rx_tail;
-                }
-                if(count > 0 || m_panicking.load(std::memory_order_acquire)) {
-                    return count;
-                }
-                if(!m_rx_waiters.prepare_wait(waiter, sched::SleepMode::Interruptible)) {
-                    return std::unexpected(uapi::err::INTR);
-                }
+            std::size_t count = 0;
+            bool panicking = false;
+            bool interrupted = false;
+
+            const auto status = m_rx_waiters.wait(
+                m_lock,
+                sched::SleepMode::Interruptible,
+                [&]() noexcept {
+                    while(count < buffer.size() && receive_count() != 0) {
+                        buffer[count++] = m_rx[m_rx_tail & RX_MASK];
+                        ++m_rx_tail;
+                    }
+                    panicking = m_panicking.load(std::memory_order_acquire);
+                    return count == 0 && !panicking;
+                },
+                [&](bool woken) noexcept {
+                    // If interrupted before consuming bytes, return EINTR without
+                    // draining m_rx so a dying reader never steals foreground input.
+                    interrupted =
+                        !woken || self->has_pending_interrupt(sched::SleepMode::Interruptible,
+                                                              std::memory_order_acquire);
+                });
+
+            if(status == WaitQueue::WaitStatus::NoWait) {
+                return count;
             }
-
-            sched::sleep();
-
-            LockGuard guard{m_lock};
-            const bool woken = m_rx_waiters.finish_wait(waiter);
-            // If interrupted before consuming bytes, return EINTR without
-            // draining m_rx so a dying reader never steals foreground input.
-            if(!woken || self->has_pending_interrupt(sched::SleepMode::Interruptible,
-                                                     std::memory_order_acquire)) {
+            if(status == WaitQueue::WaitStatus::PreInterrupted || interrupted) {
                 return std::unexpected(uapi::err::INTR);
             }
         }
@@ -180,11 +176,8 @@ public:
 
     [[nodiscard]] std::expected<std::size_t, int64_t>
         write(std::span<const char> data) noexcept override {
-        const cpu* hart = mycpu();
-        SEELE_ASSERT(hart->current != nullptr, "uart: write() from a context without a thread");
-        SEELE_ASSERT(hart->current != hart->idle, "uart: write() from the idle thread");
-        SEELE_ASSERT(hart->interrupt_depth == 0, "uart: write() while holding a spinlock");
-        SEELE_ASSERT(riscv::is_intr_on(), "uart: write() with interrupts disabled");
+        sched::might_sleep();
+        const proc::Thread* const self = sched::current();
 
         if(data.empty() || m_panicking.load(std::memory_order_acquire)) {
             return std::size_t{0};
@@ -198,38 +191,36 @@ public:
             return std::unexpected(uapi::err::INTR);
         }
 
-        proc::Thread* const self = hart->current;
         std::size_t written = 0;
         while(written < data.size()) {
-            WaitQueue::waiter waiter{};
-            IntrGuard intr_guard{};
-            {
-                LockGuard guard{m_lock};
-                if(m_panicking.load(std::memory_order_acquire)) {
-                    break;
-                }
-                while(written < data.size() && transmit_count() < TX_CAPACITY) {
-                    m_tx[m_tx_head & TX_MASK] = data[written++];
-                    ++m_tx_head;
-                }
-                start_transmit_locked();
-                if(written == data.size()) {
-                    return written;
-                }
-                if(!m_tx_waiters.prepare_wait(waiter, sched::SleepMode::Interruptible)) {
-                    if(written > 0) {
-                        return written;
+            bool panicking = false;
+            bool interrupted = false;
+
+            const auto status = m_tx_waiters.wait(
+                m_lock,
+                sched::SleepMode::Interruptible,
+                [&]() noexcept {
+                    if(m_panicking.load(std::memory_order_acquire)) {
+                        panicking = true;
+                        return false;
                     }
-                    return std::unexpected(uapi::err::INTR);
-                }
+                    while(written < data.size() && transmit_count() < TX_CAPACITY) {
+                        m_tx[m_tx_head & TX_MASK] = data[written++];
+                        ++m_tx_head;
+                    }
+                    start_transmit_locked();
+                    return written < data.size();
+                },
+                [&](bool woken) noexcept {
+                    interrupted =
+                        !woken || self->has_pending_interrupt(sched::SleepMode::Interruptible,
+                                                              std::memory_order_acquire);
+                });
+
+            if(status == WaitQueue::WaitStatus::NoWait) {
+                break;
             }
-
-            sched::sleep();
-
-            LockGuard guard{m_lock};
-            const bool woken = m_tx_waiters.finish_wait(waiter);
-            if(!woken || self->has_pending_interrupt(sched::SleepMode::Interruptible,
-                                                     std::memory_order_acquire)) {
+            if(status == WaitQueue::WaitStatus::PreInterrupted || interrupted) {
                 if(written > 0) {
                     return written;
                 }

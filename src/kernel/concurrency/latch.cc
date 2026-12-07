@@ -1,13 +1,34 @@
 #include "concurrency/latch.h"
 
+#include <atomic>
 #include <cstdint>
 
-#include "hart.h"
 #include "panic.h"
-#include "riscv.h"
-#include "concurrency/intr_guard.h"
 #include "concurrency/lock_guard.h"
 #include "sched/schedule.h"
+
+namespace {
+
+[[nodiscard]] bool complete_latch_wait(const proc::Thread& self,
+                                       uint64_t count,
+                                       sched::SleepMode mode,
+                                       bool completed,
+                                       const char* caller) noexcept {
+    if(completed) {
+        SEELE_ASSERT(count == 0, "latch: woken waiter observed non-zero count");
+        return true;
+    }
+
+    SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
+                 "{}: uninterruptible wait returned before completion",
+                 caller);
+    SEELE_ASSERT(self.has_pending_interrupt(mode, std::memory_order_acquire),
+                 "{}: interrupted wait returned without pending interrupt",
+                 caller);
+    return false;
+}
+
+}  // namespace
 
 void Latch::count_down(uint64_t n) noexcept {
     if(n == 0) {
@@ -41,43 +62,28 @@ bool Latch::wait_interruptible() noexcept {
 }
 
 bool Latch::wait_impl(sched::SleepMode mode) noexcept {
-    const cpu* hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr, "latch: wait() without a current thread");
-    SEELE_ASSERT(hart->current != hart->idle, "latch: wait() from the idle thread");
-    SEELE_ASSERT(hart->interrupt_depth == 0, "latch: wait() while holding a spinlock");
-    SEELE_ASSERT(riscv::is_intr_on(), "latch: wait() with interrupts disabled");
+    const proc::Thread* const self = sched::current();
+    bool ready = false;
 
-    proc::Thread* const self = hart->current;
-    WaitQueue::waiter entry{};
-
-    // Mask local interrupts before taking m_lock so releasing m_lock keeps
-    // SIE = 0 through sched::sleep(), and hold IntrGuard across finish_wait().
-    IntrGuard intr_guard{};
-    {
-        LockGuard guard{m_lock};
-        if(m_count == 0) {
-            SEELE_DASSERT(m_waiters.empty(), "latch: waiters present when count is zero");
+    const auto status = m_waiters.wait(
+        m_lock,
+        mode,
+        [&]() noexcept {
+            if(m_count == 0) {
+                SEELE_DASSERT(m_waiters.empty(), "latch: waiters present when count is zero");
+                ready = true;
+                return false;
+            }
             return true;
-        }
-        if(!m_waiters.prepare_wait(entry, mode)) {
-            return false;
-        }
+        },
+        [&](bool completed) noexcept {
+            ready = complete_latch_wait(*self, m_count, mode, completed, "latch: wait()");
+        });
+
+    if(status == WaitQueue::WaitStatus::PreInterrupted) {
+        return false;
     }
-
-    sched::sleep();
-
-    LockGuard guard{m_lock};
-    const bool completed = m_waiters.finish_wait(entry);
-    if(completed) {
-        SEELE_ASSERT(m_count == 0, "latch: woken waiter observed non-zero count");
-        return true;
-    }
-
-    SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
-                 "latch: uninterruptible wait returned before completion");
-    SEELE_ASSERT(self->has_pending_interrupt(mode, std::memory_order_acquire),
-                 "latch: interrupted wait returned without pending interrupt");
-    return false;
+    return ready;
 }
 
 void Latch::arrive_and_wait(uint64_t n) noexcept {
@@ -94,44 +100,32 @@ bool Latch::arrive_and_wait_interruptible(uint64_t n) noexcept {
 }
 
 bool Latch::arrive_and_wait_impl(uint64_t n, sched::SleepMode mode) noexcept {
-    const cpu* hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr, "latch: arrive_and_wait() without a current thread");
-    SEELE_ASSERT(hart->current != hart->idle, "latch: arrive_and_wait() from the idle thread");
-    SEELE_ASSERT(hart->interrupt_depth == 0, "latch: arrive_and_wait() while holding a spinlock");
-    SEELE_ASSERT(riscv::is_intr_on(), "latch: arrive_and_wait() with interrupts disabled");
+    const proc::Thread* const self = sched::current();
+    bool ready = false;
 
-    proc::Thread* const self = hart->current;
-    WaitQueue::waiter entry{};
-
-    IntrGuard intr_guard{};
-    {
-        LockGuard guard{m_lock};
-        SEELE_ASSERT(n <= m_count,
-                     "latch: arrive_and_wait({}) exceeds remaining count {}",
-                     n,
-                     m_count);
-        m_count -= n;
-        if(m_count == 0) {
-            m_waiters.wake_all();
+    const auto status = m_waiters.wait(
+        m_lock,
+        mode,
+        [&]() noexcept {
+            SEELE_ASSERT(n <= m_count,
+                         "latch: arrive_and_wait({}) exceeds remaining count {}",
+                         n,
+                         m_count);
+            m_count -= n;
+            if(m_count == 0) {
+                m_waiters.wake_all();
+                ready = true;
+                return false;
+            }
             return true;
-        }
-        if(!m_waiters.prepare_wait(entry, mode)) {
-            return false;
-        }
+        },
+        [&](bool completed) noexcept {
+            ready =
+                complete_latch_wait(*self, m_count, mode, completed, "latch: arrive_and_wait()");
+        });
+
+    if(status == WaitQueue::WaitStatus::PreInterrupted) {
+        return false;
     }
-
-    sched::sleep();
-
-    LockGuard guard{m_lock};
-    const bool completed = m_waiters.finish_wait(entry);
-    if(completed) {
-        SEELE_ASSERT(m_count == 0, "latch: woken waiter observed non-zero count");
-        return true;
-    }
-
-    SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
-                 "latch: uninterruptible arrive_and_wait returned before completion");
-    SEELE_ASSERT(self->has_pending_interrupt(mode, std::memory_order_acquire),
-                 "latch: interrupted arrive_and_wait returned without pending interrupt");
-    return false;
+    return ready;
 }

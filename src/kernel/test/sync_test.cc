@@ -26,25 +26,25 @@ KTEST_CASE(sync, spinlock_irq_nesting) {
     Spinlock inner{};
 
     KTEST_ASSERT(riscv::is_intr_on());
-    KTEST_ASSERT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_ASSERT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     {
         LockGuard g1{outer};
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
 
         {
             LockGuard g2{inner};
             KTEST_EXPECT(!riscv::is_intr_on());
-            KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{2});
+            KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{2});
         }
 
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
     }
 
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     // Acquiring a lock while interrupts are already masked keeps them masked
     // on unlock.
@@ -53,10 +53,10 @@ KTEST_CASE(sync, spinlock_irq_nesting) {
         {
             LockGuard g{outer};
             KTEST_EXPECT(!riscv::is_intr_on());
-            KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+            KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
         }
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
     }
     KTEST_EXPECT(riscv::is_intr_on());
 }
@@ -65,29 +65,29 @@ KTEST_CASE(sync, intr_guard_nesting) {
     Spinlock lock{};
 
     KTEST_ASSERT(riscv::is_intr_on());
-    KTEST_ASSERT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_ASSERT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     // Nested IntrGuards keep interrupts disabled until the outermost exits,
     // without touching spinlock interrupt_depth.
     {
         IntrGuard outer{};
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 
         {
             IntrGuard inner{};
             KTEST_EXPECT(!riscv::is_intr_on());
-            KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+            KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
         }
 
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 
         // Yielding while masked by IntrGuard is legal because no spinlock is
         // held, and SIE remains clear on return.
         sched::yield();
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
     }
     KTEST_EXPECT(riscv::is_intr_on());
 
@@ -96,17 +96,17 @@ KTEST_CASE(sync, intr_guard_nesting) {
     {
         LockGuard lock_guard{lock};
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
         {
             IntrGuard inner{};
             KTEST_EXPECT(!riscv::is_intr_on());
-            KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+            KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
         }
         KTEST_EXPECT(!riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{1});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{1});
     }
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 }
 
 KTEST_CASE(sync, semaphore_nonblocking) {
@@ -123,18 +123,18 @@ KTEST_CASE(sync, semaphore_nonblocking) {
 KTEST_CASE(sync, mutex_basic) {
     Mutex mtx{};
     KTEST_ASSERT(riscv::is_intr_on());
-    KTEST_ASSERT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_ASSERT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     KTEST_EXPECT(mtx.try_lock());
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
     KTEST_EXPECT(!mtx.try_lock());
     mtx.unlock();
 
     {
         LockGuard guard{mtx};
         KTEST_EXPECT(riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
         KTEST_EXPECT(!mtx.try_lock());
     }
 
@@ -176,7 +176,7 @@ KTEST_SMP_CASE(sync, smp_mutex_contention) {
 
         LockGuard guard{g_smp_mutex};
         KTEST_EXPECT(riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
         KTEST_EXPECT(!g_smp_mutex_in_cs.exchange(true, std::memory_order_acq_rel));
         ++g_smp_mutex_counter;
         g_smp_mutex_in_cs.store(false, std::memory_order_release);
@@ -270,7 +270,7 @@ KTEST_CASE(sync, latch_basic) {
     zero.wait();
     zero.arrive_and_wait(0);
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     Latch counter{3};
     KTEST_EXPECT(!counter.try_wait());
@@ -284,7 +284,7 @@ KTEST_CASE(sync, latch_basic) {
     counter.wait();
     counter.wait();
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 }
 
 Latch* g_smp_broadcast_latch = nullptr;
@@ -319,14 +319,14 @@ KTEST_SMP_CASE(sync, smp_latch_broadcast_and_arrive) {
         KTEST_EXPECT(g_smp_broadcast_latch->try_wait());
         KTEST_EXPECT_EQ(g_smp_latch_payload.load(std::memory_order_relaxed), 0x1a7c'0001ull);
         KTEST_EXPECT(riscv::is_intr_on());
-        KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+        KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
     }
 
     // Phase 2: all harts synchronize via arrive_and_wait().
     g_smp_arrive_latch->arrive_and_wait();
     KTEST_EXPECT(g_smp_arrive_latch->try_wait());
     KTEST_EXPECT(riscv::is_intr_on());
-    KTEST_EXPECT_EQ(mycpu()->interrupt_depth, uint32_t{0});
+    KTEST_EXPECT_EQ(Spinlock::held_depth(), uint32_t{0});
 
     ktest::barrier();
     if(cpuid() == 0) {
@@ -471,7 +471,7 @@ static_assert(std::constructible_from<LockGuard<Mutex>, Mutex&, interruptible_lo
 
 KTEST_CASE(sync, interrupt_modes_and_lock_guard) {
     const size_t kthreads_before = proc::kernel_proc()->thread_count();
-    proc::Thread* const self = mycpu()->current;
+    proc::Thread* const self = sched::current();
     KTEST_ASSERT(self != nullptr);
 
     // 1. Tag-dispatched LockGuard acquisition and RAII release.
@@ -888,17 +888,17 @@ KTEST_SMP_CASE(sync, smp_interrupt_vs_wake_stress) {
             Semaphore stack_sem{0};
             g_smp_stress_latch = &stack_latch;
             g_smp_stress_sem = &stack_sem;
-            g_smp_stress_waiter.store(mycpu()->current, std::memory_order_release);
+            g_smp_stress_waiter.store(sched::current(), std::memory_order_release);
 
             ktest::barrier();
             const bool latch_ok = stack_latch.wait_interruptible();
-            mycpu()->current->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
+            sched::current()->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
             if(latch_ok) {
                 KTEST_EXPECT(stack_latch.try_wait());
             }
 
             const bool sem_ok = stack_sem.acquire_interruptible();
-            mycpu()->current->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
+            sched::current()->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
             if(sem_ok) {
                 KTEST_EXPECT(!stack_sem.try_acquire());
             } else {

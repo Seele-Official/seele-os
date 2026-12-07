@@ -17,12 +17,10 @@
 #include "mm/vm.h"
 #include "platform/device.h"
 #include "platform/platform.h"
-#include "proc/context.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "proc/user_programs.h"
 #include "sched/schedule.h"
-#include "sched/switch.h"
 
 #ifndef SEELE_TESTS
 #error "SEELE_TESTS is not defined: build the kernel through CMake (see CMakeLists.txt)"
@@ -85,6 +83,8 @@ static void free_boot_stack() noexcept {
 
 extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 
+    proc::Thread* idle_thread = nullptr;
+
     // cpuid was assigned by _entry, before any C++ ran: 0 is the boot hart,
     // the secondaries took the next values from the arrival-order counter.
     // Do not overwrite tp with hartid here -- hartid stays a plain argument
@@ -92,8 +92,8 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     if(cpuid() == 0) {
         memset(linker::BSS.start, 0, linker::BSS.size());
         cxx::init();
-        mycpu()->hartid = hartid;
-        mycpu()->trap_scratch.kernel_tp = cpuid();
+        hart::init(hartid);
+        trap::init_hart();
 
         // Bind the firmware DTB, bring up the early console if available,
         // enumerate devices, and discover memory/hart topology.
@@ -119,7 +119,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // process (PID 0) around the shared kernel root page table; every
         // kernel thread across all harts runs in this process.
         proc::init(vm::k::pagetable());
-        mycpu()->idle = proc::kernel_proc()->create_kernel_thread(&idle);
+        idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 
         LOG_DEBUG("boot: satp={:#018x}", riscv::csrr(satp));
 
@@ -148,34 +148,16 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // table, the system process, and drivers, then activate the same kernel
         // root page table and create this hart's idle thread in `kernel_proc()`.
         while(!g_started.load(std::memory_order_acquire)) {}
-        mycpu()->hartid = hartid;
-        mycpu()->trap_scratch.kernel_tp = cpuid();
+        hart::init(hartid);
+        trap::init_hart();
 
         vm::enable(vm::k::pagetable());
 
-        mycpu()->idle = proc::kernel_proc()->create_kernel_thread(&idle);
+        idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 #if SEELE_TESTS
         (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::worker_entry);
 #endif
     }
 
-    SEELE_ASSERT(mycpu()->idle != nullptr, "proc: no idle thread to enter");
-
-    // The idle thread is the first thread this hart runs. Bind it to this hart
-    // and mark it Running before the switch so mycpu()->current and thread
-    // state match from the moment the hart leaves the boot context. `satp` is
-    // already loaded with `vm::k::pagetable()`, matching `kernel_proc()`.
-    mycpu()->idle->bind_hart(mycpu(), std::memory_order_relaxed);
-    mycpu()->idle->set_state(proc::ThreadState::Running, std::memory_order_release);
-    mycpu()->current = mycpu()->idle;
-
-    // The boot context is disposable and never resumed (idle() frees the boot
-    // stack pages immediately on entry).
-    proc::kernel_context boot_context{};
-    sched::switch_context(&boot_context, &mycpu()->idle->context());
-
-    // Reaching here means something switched back to the throwaway boot
-    // context. Its stack pages are freed by idle(), so this path is a bug,
-    // not a resumable boot path.
-    SEELE_UNREACHABLE();
+    sched::start_hart(idle_thread);
 }

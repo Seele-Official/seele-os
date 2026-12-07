@@ -92,7 +92,7 @@ trampoline:
 .globl tvec
 .type tvec,@function
 tvec:
-    # Swap t6 (x31) with sscratch: a user trap yields &mycpu()->trap_scratch in
+    # Swap t6 (x31) with sscratch: a user trap yields trap::local_scratch() in
     # t6 (and stashes user t6 in sscratch); a kernel trap yields zero.
     csrrw t6, sscratch, t6
     beqz t6, kernel_trap
@@ -143,7 +143,7 @@ user_trap:
 # User-mode return path. Contract:
 #   - sstatus.SIE == 0
 #   - sp == trap_frame* (at kstack_top - 272)
-#   - a0 == trap_scratch* (&mycpu()->trap_scratch)
+#   - a0 == trap_scratch* (trap::local_scratch())
 #
 # Executable page loaders (not tvecret) are responsible for executing fence.i
 # when writing user code pages.

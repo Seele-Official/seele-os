@@ -8,6 +8,7 @@
 #include "linker.h"
 #include "boot/stack.h"
 #include "mm/addr.h"
+#include "sched/schedule.h"
 
 namespace {
 
@@ -46,7 +47,7 @@ struct link {
 // unwind. A corrupted frame pointer from one thread must not be accepted just
 // because it lands in a different thread's stack.
 //
-// Once mycpu()->current names a thread, that thread's KernelStack is the
+// Once sched::current() names a thread, that thread's KernelStack is the
 // range: every thread has its own slot in the shared kernel-stack window
 // (mm/vm.h), and switch_context() keeps the walk on the running thread's stack.
 // The boot stack is no longer accepted then, because idle() returns its pages
@@ -56,9 +57,8 @@ struct link {
 // hart is still on its boot stack, named by the linker layout, so only that
 // case falls back to the boot stack range.
 [[nodiscard]] bool in_stack(uintptr_t fp) noexcept {
-    const cpu* hart = mycpu();
-    if(hart->current != nullptr) {
-        const proc::KernelStack& stack = hart->current->kstack();
+    if(const proc::Thread* const current = sched::current(); current != nullptr) {
+        const proc::KernelStack& stack = current->kstack();
         return within_stack(fp, stack.base(), stack.top());
     }
 

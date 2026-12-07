@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <utility>
 
 #include "console.h"
 #include "hart.h"
@@ -110,11 +111,11 @@ void wake_worker(size_t hart) noexcept {
 }
 
 void verify_hart_postconditions(const test_case& tc) noexcept {
-    SEELE_ASSERT(mycpu()->interrupt_depth == 0,
+    SEELE_ASSERT(Spinlock::held_depth() == 0,
                  "ktest: {}.{} leaked {} held spinlock(s) on hart {}",
                  tc.suite,
                  tc.name,
-                 mycpu()->interrupt_depth,
+                 Spinlock::held_depth(),
                  cpuid());
     SEELE_ASSERT(riscv::is_intr_on(),
                  "ktest: {}.{} left S-mode interrupts disabled on hart {}",
@@ -209,25 +210,24 @@ void Context::fail_binary(const char* op,
     worker_slot& slot = g_workers[self];
     {
         LockGuard guard{slot.lock};
-        slot.thread = mycpu()->current;
+        slot.thread = sched::current();
     }
     g_workers_ready.fetch_add(1, std::memory_order_release);
 
     while(true) {
         {
             IntrGuard intr_guard{};
-            bool should_sleep = false;
+            sched::SleepTicket ticket{};
             {
                 LockGuard guard{slot.lock};
                 if(slot.run_requested) {
                     slot.run_requested = false;
                 } else {
-                    sched::prepare_sleep();
-                    should_sleep = true;
+                    ticket = sched::prepare_sleep();
                 }
             }
-            if(should_sleep) {
-                sched::sleep();
+            if(ticket) {
+                sched::sleep(std::move(ticket));
                 continue;
             }
         }

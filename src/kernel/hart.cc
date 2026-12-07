@@ -1,26 +1,36 @@
 #include "hart.h"
 
+#include "panic.h"
 #include "riscv.h"
 
 using namespace riscv::registers;
 
-// Per-hart state, indexed by the dense cpuid assigned in start.S.
+namespace {
+
+// Per-hart firmware hardware hartid, indexed by dense cpuid().
 //
 // _entry hands out cpuid 0 to the boot hart and 1, 2, ... to the secondaries in
-// arrival order, so cpuid() is always in [0, MAX_HARTS) and never
-// the sparse hardware hartid. The entry stub parks a hart that finds no stack
-// slot, which is what keeps this array in bounds even when the machine has more
-// harts than the pool.
-//
-// The mapping from hardware hartid to cpuid is not recorded. Nothing currently
-// needs it: kmain receives the hartid as an argument. Code that needs to go
-// from one to the other has to build a hartid -> cpuid table from the tree.
-static cpu g_cpus[MAX_HARTS];
+// arrival order, so cpuid() is always in [0, MAX_HARTS) and never the sparse
+// hardware hartid. The entry stub parks a hart that finds no stack slot, which
+// keeps PerHart<T> indexing in bounds even when the machine has more harts than
+// the pool.
+constinit PerHart<uint64_t> g_hartids{};
+
+}  // namespace
 
 uint64_t cpuid() noexcept {
     return riscv::read(tp);
 }
 
-cpu* mycpu() noexcept {
-    return &g_cpus[cpuid()];
+namespace hart {
+
+void init(uint64_t hardware_hartid) noexcept {
+    SEELE_ASSERT(!riscv::is_intr_on(), "hart::init() with interrupts enabled");
+    g_hartids.local() = hardware_hartid;
 }
+
+uint64_t hartid() noexcept {
+    return g_hartids.local();
+}
+
+}  // namespace hart

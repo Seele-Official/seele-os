@@ -31,14 +31,13 @@ namespace proc {
 
 class Process;
 
-using ProcessHandle = RefPtr<Process>;
 using Handle = uint64_t;
 
 inline constexpr Handle HANDLE_BASE = uapi::HANDLE_BASE;
 inline constexpr size_t MAX_HANDLES = 32;
 
 // Extensible sum type for handle-managed kernel objects.
-using HandleObject = std::variant<std::monostate, ProcessHandle>;
+using HandleObject = std::variant<std::monostate, RefPtr<Process>>;
 
 class HandleTable {
 public:

@@ -18,11 +18,11 @@ set(SEELE_LINKER_SCRIPT
     CACHE FILEPATH "Kernel linker script")
 
 # SEELE_MAX_HARTS is the one hart bound: it is MAX_HARTS in hart.h, it sizes
-# platform::Info's harts, the per-hart cpus[] table and the boot stack pool (one
+# platform::Info's harts, every PerHart<T> table and the boot stack pool (one
 # dense cpuid slot each). A hart whose dense cpuid does not fit is parked by
 # _entry instead of running. There is deliberately no second "how many boot
 # stacks" knob: two numbers that must agree are one number, and deriving it
-# keeps cpus[], the pool layout and start.S from drifting apart. Kernel stacks
+# keeps PerHart<T>, the pool layout and start.S from drifting apart. Kernel stacks
 # are per process, not per hart, so they are not bounded by this number.
 set(SEELE_MAX_HARTS 64 CACHE STRING "Maximum number of harts, cpuid slots and boot stacks")
 set(SEELE_BOOT_STACK_SIZE 65536 CACHE STRING "Stack size of the boot hart's boot stack, in bytes")
@@ -168,7 +168,7 @@ set(SEELE_KERNEL_DEFINITIONS
 
 message(STATUS "seele-os linker: ${SEELE_LINKER_SCRIPT}")
 message(STATUS
-    "seele-os harts: max=${SEELE_MAX_HARTS} (cpuid slots, boot stacks, cpus[]) "
+    "seele-os harts: max=${SEELE_MAX_HARTS} (cpuid slots, boot stacks, PerHart<T>) "
     "boot_stack=${SEELE_BOOT_STACK_SIZE}B secondary_stack=${SEELE_SECONDARY_STACK_SIZE}B "
     "kstack=${SEELE_KSTACK_SIZE}B")
 message(STATUS

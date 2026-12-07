@@ -2,10 +2,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
-#include "trap.h"
-#include "concurrency/spinlock.h"
-#include "proc/thread.h"
+#include "panic.h"
 
 // Maximum number of harts the kernel can describe.
 //
@@ -15,55 +14,18 @@
 // hart count than the one on the configure command line.
 //
 // The single hart bound in the kernel. One number sizes platform::Info's FDT
-// hart list (platform/platform.h), the per-hart `g_cpus[]` array in hart.cc and
+// hart list (platform/platform.h), every subsystem's PerHart<T> array, and
 // the boot stack pool (boot/stack.h), so none of those bounds can drift apart:
-// every dense cpuid, and g_cpus[] is indexed by exactly that cpuid. start.cc
-// static_asserts the pool equality. Kernel stacks live in the shared root-508
-// arena (one slot per thread, see mm/vm.h), so MAX_HARTS does not bound a
-// stack window.
+// every hart gets a dense cpuid, and PerHart<T> is indexed by exactly that
+// cpuid. start.cc static_asserts the pool equality. Kernel stacks live in the
+// shared root-508 arena (one slot per thread, see mm/vm.h), so MAX_HARTS does
+// not bound a stack window.
 #ifndef SEELE_MAX_HARTS
 #error "SEELE_MAX_HARTS is not defined: build the kernel through CMake (see CMakeLists.txt)"
 #endif
 
-constexpr std::size_t MAX_HARTS = SEELE_MAX_HARTS;
-
-struct cpu {
-    uint64_t hartid;
-
-    // Interrupt-disable bookkeeping for the current hart.
-    //
-    // `interrupt_depth` counts how many locks the current hart holds, and
-    // `interrupts_were_enabled` remembers sstatus.SIE from before the outermost
-    // lock(), so that only the outermost unlock() has to restore it.
-    uint32_t interrupt_depth = 0;
-    bool interrupts_were_enabled = false;
-
-    // Fallback thread when this hart has no ready kernel thread. Belongs to
-    // `proc::kernel_proc()` and has its own context and stack slot; never
-    // placed on the ready or sleeping list. Null until boot creates it.
-    proc::Thread* idle = nullptr;
-
-    // This hart's currently running thread. kmain() points it at the idle
-    // thread just before switch_context() enters it, so the hart always has a
-    // current thread once it leaves the boot context; the scheduler updates it
-    // on every switch.
-    proc::Thread* current = nullptr;
-
-    // Exited thread awaiting immediate deferred reclamation on this hart once
-    // switch_context() has moved execution onto the next thread's stack and
-    // address space. Written only by sched::exit_current() with SIE == 0 and
-    // consumed/cleared by proc::reap_dying().
-    proc::Thread* dying_thread = nullptr;
-
-    // Per-hart scratch area loaded into sscratch while executing in U-mode.
-    // `kernel_tp` is initialized once per hart in kmain(); `kernel_sp` is
-    // updated by tvecret before each return to U-mode.
-    trap::trap_scratch trap_scratch{};
-
-    Spinlock lock{};
-    proc::Thread::SchedList ready{};
-    proc::Thread::SchedList sleeping{};
-};
+inline constexpr std::size_t MAX_HARTS = SEELE_MAX_HARTS;
+inline constexpr std::size_t CACHE_LINE_SIZE = 64;
 
 // The current hart's dense index, 0..MAX_HARTS-1.
 //
@@ -71,9 +33,66 @@ struct cpu {
 // and keeps 0, every other hart takes the next value from an atomic
 // arrival-order counter. The hardware hartid is not this index -- firmware is
 // allowed to hand out sparse or large hartids -- so a hart that needs the
-// hardware id keeps the value the firmware passed to it (kmain receives it in
-// its first argument). cpuid() is what indexes g_cpus[] and what spinlocks store
-// as their owner.
-uint64_t cpuid() noexcept;
+// hardware id records it via hart::init() in kmain(). cpuid() is what indexes
+// PerHart<T> and what spinlocks store as their owner.
+[[nodiscard]] uint64_t cpuid() noexcept;
 
-cpu* mycpu() noexcept;
+namespace hart {
+
+// Record this hart's firmware hartid during boot (before enabling interrupts).
+void init(uint64_t hardware_hartid) noexcept;
+
+// Return this hart's firmware hartid recorded by `hart::init()`.
+[[nodiscard]] uint64_t hartid() noexcept;
+
+}  // namespace hart
+
+// Cache-line-isolated per-hart static storage indexed by dense `cpuid()`.
+//
+// Each subsystem owns its per-hart state privately as `static constinit
+// PerHart<State>` rather than sharing a kernel-wide `cpu` struct. Slots are
+// aligned to `CACHE_LINE_SIZE` to prevent false sharing across harts, and `T`
+// must be trivially destructible so static instances never emit `__cxa_atexit`
+// calls in freestanding builds.
+template <typename T>
+class PerHart {
+    static_assert(std::is_trivially_destructible_v<T>,
+                  "PerHart<T> requires a trivially destructible type");
+
+    struct alignas(CACHE_LINE_SIZE) slot {
+        T value{};
+    };
+
+public:
+    constexpr PerHart() noexcept = default;
+    ~PerHart() noexcept = default;
+
+    PerHart(const PerHart&) = delete;
+    PerHart& operator= (const PerHart&) = delete;
+    PerHart(PerHart&&) = delete;
+    PerHart& operator= (PerHart&&) = delete;
+
+    // Return the current hart's slot. Lockless and assert-free so panic and
+    // stacktrace paths can read per-hart state safely without recursion.
+    [[nodiscard]] T& local() noexcept {
+        return m_slots[cpuid()].value;
+    }
+
+    [[nodiscard]] const T& local() const noexcept {
+        return m_slots[cpuid()].value;
+    }
+
+    // Return the slot for dense `cpu_id` (used for cross-hart operations).
+    [[nodiscard]] T& at(uint64_t cpu_id) noexcept {
+        SEELE_ASSERT(cpu_id < MAX_HARTS, "PerHart::at(): cpuid {} out of range", cpu_id);
+        return m_slots[cpu_id].value;
+    }
+
+    [[nodiscard]] const T& at(uint64_t cpu_id) const noexcept {
+        SEELE_ASSERT(cpu_id < MAX_HARTS, "PerHart::at(): cpuid {} out of range", cpu_id);
+        return m_slots[cpu_id].value;
+    }
+
+private:
+    slot m_slots[MAX_HARTS]{};
+};

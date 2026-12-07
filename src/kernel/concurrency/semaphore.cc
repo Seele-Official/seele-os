@@ -1,11 +1,9 @@
 #include "concurrency/semaphore.h"
 
+#include <atomic>
 #include <limits>
 
-#include "hart.h"
 #include "panic.h"
-#include "riscv.h"
-#include "concurrency/intr_guard.h"
 #include "concurrency/lock_guard.h"
 #include "sched/schedule.h"
 
@@ -23,51 +21,46 @@ bool Semaphore::acquire_interruptible() noexcept {
 }
 
 bool Semaphore::acquire_impl(sched::SleepMode mode) noexcept {
-    const cpu* hart = mycpu();
-    SEELE_ASSERT(hart->current != nullptr, "semaphore: acquire() without a current thread");
-    SEELE_ASSERT(hart->current != hart->idle, "semaphore: acquire() from the idle thread");
-    SEELE_ASSERT(hart->interrupt_depth == 0, "semaphore: acquire() while holding a spinlock");
-    SEELE_ASSERT(riscv::is_intr_on(), "semaphore: acquire() with interrupts disabled");
+    const proc::Thread* const self = sched::current();
+    bool acquired = false;
 
-    proc::Thread* const self = hart->current;
-    WaitQueue::waiter entry{};
-
-    // Disable local interrupts before taking m_lock so unlocking m_lock leaves
-    // SIE = 0 through sched::sleep(). Keep IntrGuard alive until finish_wait()
-    // under m_lock completes so the stack waiter outlives all accesses.
-    IntrGuard intr_guard{};
-    {
-        LockGuard guard{m_lock};
-        if(m_count > 0) {
-            SEELE_DASSERT(m_waiters.empty(), "semaphore: waiters present with positive count");
-            --m_count;
+    const auto status = m_waiters.wait(
+        m_lock,
+        mode,
+        [&]() noexcept {
+            if(m_count > 0) {
+                SEELE_DASSERT(m_waiters.empty(), "semaphore: waiters present with positive count");
+                --m_count;
+                acquired = true;
+                return false;
+            }
             return true;
-        }
-        if(!m_waiters.prepare_wait(entry, mode)) {
-            return false;
-        }
+        },
+        [&](bool handed_off) noexcept {
+            if(handed_off) {
+                if(mode != sched::SleepMode::Uninterruptible &&
+                   self->has_pending_interrupt(mode, std::memory_order_acquire)) {
+                    // Strategy 2b: return the concurrently handed-off permit so an
+                    // interrupted waiter neither consumes nor leaks it.
+                    release_locked();
+                    acquired = false;
+                    return;
+                }
+                acquired = true;
+                return;
+            }
+
+            SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
+                         "semaphore: uninterruptible wait returned without handoff");
+            SEELE_ASSERT(self->has_pending_interrupt(mode, std::memory_order_acquire),
+                         "semaphore: interrupted wait returned without pending interrupt");
+            acquired = false;
+        });
+
+    if(status == WaitQueue::WaitStatus::PreInterrupted) {
+        return false;
     }
-
-    sched::sleep();
-
-    LockGuard guard{m_lock};
-    const bool handed_off = m_waiters.finish_wait(entry);
-    if(handed_off) {
-        if(mode != sched::SleepMode::Uninterruptible &&
-           self->has_pending_interrupt(mode, std::memory_order_acquire)) {
-            // Strategy 2b: return the concurrently handed-off permit so an
-            // interrupted waiter neither consumes nor leaks it.
-            release_locked();
-            return false;
-        }
-        return true;
-    }
-
-    SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
-                 "semaphore: uninterruptible wait returned without handoff");
-    SEELE_ASSERT(self->has_pending_interrupt(mode, std::memory_order_acquire),
-                 "semaphore: interrupted wait returned without pending interrupt");
-    return false;
+    return acquired;
 }
 
 bool Semaphore::try_acquire() noexcept {

@@ -17,7 +17,7 @@
 //   (no unstarted `Created` user threads sit in `m_threads`), preventing any
 //   reference cycle between `Process` and `Thread`.
 //
-// Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> `cpu::lock`.
+// Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> `sched::RunQueue` lock.
 // `HandleTable::m_lock` is a strict leaf lock (never nests with other locks or
 // drops references while held). `Latch::m_lock` and memory/page-table/handle
 // reclamation always run outside `Process::m_lock`.
@@ -248,7 +248,7 @@ public:
 private:
     friend class RefCounted<Process>;
     friend class ProcessManager;
-    friend void reap_dying() noexcept;
+    friend void reap_thread(Thread* dead) noexcept;
 
     Process(Pid pid, AddressSpace address_space, std::string_view name) noexcept;
 
@@ -294,9 +294,9 @@ public:
 // returns; must not be called from `PID 0`.
 [[noreturn]] void exit_current_process(int64_t code, uint64_t fault_cause = 0) noexcept;
 
-// Reclaim any exited thread parked in `mycpu()->dying_thread` after switching
-// off its kernel stack and address space. No-op when `dying_thread == nullptr`.
-// Must be called with local interrupts disabled and no spinlock held.
-void reap_dying() noexcept;
+// Reclaim a retired thread after switching off its kernel stack and address
+// space. `dead` must be non-null and not executing on any hart; must be called
+// with local interrupts disabled and no spinlock held.
+void reap_thread(Thread* dead) noexcept;
 
 }  // namespace proc

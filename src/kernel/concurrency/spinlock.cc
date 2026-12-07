@@ -9,18 +9,30 @@
 
 namespace {
 
+// Interrupt-disable bookkeeping for one hart.
+//
+// `depth` counts how many spinlocks the hart holds, and
+// `interrupts_were_enabled` remembers sstatus.SIE from before the outermost
+// lock(), so that only the outermost unlock() has to restore it.
+struct irq_nesting {
+    uint32_t depth = 0;
+    bool interrupts_were_enabled = false;
+};
+
+constinit PerHart<irq_nesting> g_irq_nesting{};
+
 // Disable interrupts, remembering whether they were on. Only the outermost
 // push_off() captures the state, so nested critical sections keep them off.
 // intr_save() reads and clears SIE in one CSR instruction, so no trap can run
 // between the capture and the disable.
 void push_off() noexcept {
     const bool interrupts_were_on = riscv::intr_save();
-    auto* cpu = mycpu();
-    if(cpu->interrupt_depth == 0) {
-        cpu->interrupts_were_enabled = interrupts_were_on;
+    irq_nesting& nesting = g_irq_nesting.local();
+    if(nesting.depth == 0) {
+        nesting.interrupts_were_enabled = interrupts_were_on;
     }
 
-    ++cpu->interrupt_depth;
+    ++nesting.depth;
 }
 
 // Undo one push_off(), restoring the interrupt state the outermost lock found
@@ -28,15 +40,20 @@ void push_off() noexcept {
 // without a matching lock(); the hart's interrupt bookkeeping is already
 // inconsistent, so report it instead of wrapping around.
 void pop_off() noexcept {
-    auto* cpu = mycpu();
-    SEELE_ASSERT(cpu->interrupt_depth > 0);
-    --cpu->interrupt_depth;
-    if(cpu->interrupt_depth == 0) {
-        riscv::intr_restore(cpu->interrupts_were_enabled);
+    SEELE_ASSERT(!riscv::is_intr_on(), "spinlock: unlock with interrupts enabled");
+    irq_nesting& nesting = g_irq_nesting.local();
+    SEELE_ASSERT(nesting.depth > 0);
+    --nesting.depth;
+    if(nesting.depth == 0) {
+        riscv::intr_restore(nesting.interrupts_were_enabled);
     }
 }
 
 }  // namespace
+
+uint32_t Spinlock::held_depth() noexcept {
+    return g_irq_nesting.local().depth;
+}
 
 void Spinlock::lock() noexcept {
     const uint64_t self = cpuid();

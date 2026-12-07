@@ -12,6 +12,7 @@
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "proc/thread.h"
+#include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
 #include "util/interface.h"
@@ -157,7 +158,7 @@ KTEST_CASE(platform, char_device_read_interrupt_fast_path) {
     CharDevice* const dev = char_device::active();
     KTEST_ASSERT(dev != nullptr);
 
-    proc::Thread* const self = mycpu()->current;
+    proc::Thread* const self = sched::current();
     KTEST_ASSERT(self != nullptr);
     self->set_interrupt_flag(proc::INTERRUPT_SIGNAL);
 

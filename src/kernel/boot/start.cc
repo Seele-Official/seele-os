@@ -86,7 +86,7 @@ static_assert(sizeof(boot_stack_pool) == boot::POOL_SIZE);
 static_assert(sizeof(boot_stack_pool) ==
               boot::stack_offset(boot::STACK_COUNT - 1) + boot::stack_size(boot::STACK_COUNT - 1));
 static_assert(boot::STACK_COUNT == MAX_HARTS,
-              "the boot stack pool must cover every cpuid g_cpus[] is indexed by");
+              "the boot stack pool must cover every cpuid PerHart<T> is indexed by");
 static_assert(boot::STACK_COUNT >= 1, "the pool needs at least the boot hart's stack");
 static_assert(SEELE_BOOT_STACK_SIZE % riscv::PGSIZE == 0 &&
                   SEELE_SECONDARY_STACK_SIZE % riscv::PGSIZE == 0,

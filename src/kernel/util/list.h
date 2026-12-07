@@ -200,7 +200,7 @@ public:
     using iterator = Iterator<false>;
     using const_iterator = Iterator<true>;
 
-    IntrusiveList() noexcept = default;
+    constexpr IntrusiveList() noexcept = default;
 
     // Nodes belong to the caller, so destruction does not unlink them; see the
     // type comment. This keeps the type usable in static storage.
