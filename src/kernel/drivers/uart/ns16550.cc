@@ -193,7 +193,7 @@ public:
         // Serialize concurrent multi-chunk writers with an interruptible
         // sleepable lock so blocked waiters can abort cleanly while keeping
         // `m_lock` strictly short-held and non-sleeping.
-        auto writer_guard = UniqueLock<Mutex>::lock_interruptible(m_tx_writer);
+        LockGuard writer_guard{m_tx_writer, INTERRUPTIBLE_LOCK};
         if(!writer_guard) {
             return std::unexpected(uapi::err::INTR);
         }

@@ -1,4 +1,5 @@
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -460,27 +461,35 @@ void helper_entry_b() noexcept {
     return proc::to_blocked_state(proc::to_blocking_state(mode));
 }
 
-KTEST_CASE(sync, interrupt_modes_and_uniquelock) {
+static_assert(std::constructible_from<LockGuard<Spinlock>, Spinlock&>);
+static_assert(!std::constructible_from<LockGuard<Spinlock>, Spinlock&, killable_lock_t>);
+static_assert(!std::constructible_from<LockGuard<Spinlock>, Spinlock&, interruptible_lock_t>);
+static_assert(std::constructible_from<LockGuard<Mutex>, Mutex&>);
+static_assert(std::constructible_from<LockGuard<Mutex>, Mutex&, try_lock_t>);
+static_assert(std::constructible_from<LockGuard<Mutex>, Mutex&, killable_lock_t>);
+static_assert(std::constructible_from<LockGuard<Mutex>, Mutex&, interruptible_lock_t>);
+
+KTEST_CASE(sync, interrupt_modes_and_lock_guard) {
     const size_t kthreads_before = proc::kernel_proc()->thread_count();
     proc::Thread* const self = mycpu()->current;
     KTEST_ASSERT(self != nullptr);
 
-    // 1. UniqueLock uncontended acquisition and RAII release.
+    // 1. Tag-dispatched LockGuard acquisition and RAII release.
     {
         Mutex mtx{};
         {
-            auto guard = UniqueLock<Mutex>::try_lock(mtx);
+            LockGuard guard{mtx, TRY_LOCK};
             KTEST_EXPECT(guard.owns_lock());
             KTEST_EXPECT(static_cast<bool>(guard));
             KTEST_EXPECT(!mtx.try_lock());
         }
         {
-            auto guard = UniqueLock<Mutex>::lock_killable(mtx);
+            LockGuard guard{mtx, KILLABLE_LOCK};
             KTEST_EXPECT(guard.owns_lock());
             KTEST_EXPECT(!mtx.try_lock());
         }
         {
-            auto guard = UniqueLock<Mutex>::lock_interruptible(mtx);
+            LockGuard guard{mtx, INTERRUPTIBLE_LOCK};
             KTEST_EXPECT(guard.owns_lock());
             guard.unlock();
             KTEST_EXPECT(!guard.owns_lock());
@@ -519,11 +528,17 @@ KTEST_CASE(sync, interrupt_modes_and_uniquelock) {
         sched::enqueue(holder);
         held.wait();
 
+        // Contended TRY_LOCK fails without blocking.
+        {
+            LockGuard guard{mtx, TRY_LOCK};
+            KTEST_EXPECT(!guard.owns_lock());
+        }
+
         // Signal interrupts Interruptible but NOT Killable.
         self->set_interrupt_flag(proc::INTERRUPT_SIGNAL);
         KTEST_EXPECT(!mtx.lock_interruptible());
         {
-            auto guard = UniqueLock<Mutex>::lock_interruptible(mtx);
+            LockGuard guard{mtx, INTERRUPTIBLE_LOCK};
             KTEST_EXPECT(!guard.owns_lock());
         }
         KTEST_EXPECT(!sem.acquire_interruptible());
@@ -541,7 +556,7 @@ KTEST_CASE(sync, interrupt_modes_and_uniquelock) {
         self->set_interrupt_flag(proc::INTERRUPT_KILL);
         KTEST_EXPECT(!mtx.lock_killable());
         {
-            auto guard = UniqueLock<Mutex>::lock_killable(mtx);
+            LockGuard guard{mtx, KILLABLE_LOCK};
             KTEST_EXPECT(!guard.owns_lock());
         }
         KTEST_EXPECT(!mtx.lock_interruptible());

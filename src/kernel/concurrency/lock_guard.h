@@ -1,74 +1,68 @@
 #pragma once
 
-// RAII owner for a lock.
+// Scoped RAII lock owner with tag-dispatched acquisition modes.
 //
-// LockGuard acquires in its constructor and releases in its destructor, so
-// every early return and every error path leaves the critical section. It is
-// deliberately non-copyable and non-movable: ownership of a scoped lock cannot
-// outlive the scope that acquired it.
+// `LockGuard guard{lock}` acquires unconditionally via `lock()`. Passing a
+// compile-time mode tag (`TRY_LOCK`, `KILLABLE_LOCK`, or `INTERRUPTIBLE_LOCK`)
+// attempts conditional acquisition via `try_lock()`, `lock_killable()`, or
+// `lock_interruptible()`, leaving `owns_lock()` false if acquisition failed or
+// was interrupted.
 //
-// The interface is generic: it only requires lock()/unlock(). The lock's lock()
-// must be noexcept; Spinlock's lock() also disables interrupts and nests
-// safely.
+// Deliberately non-copyable and non-movable: ownership of a scoped lock cannot
+// outlive the scope that acquired it. `unlock()` permits idempotent early
+// release before scope exit.
+
+#include <concepts>
+
+struct try_lock_t {
+    explicit try_lock_t() = default;
+};
+
+struct killable_lock_t {
+    explicit killable_lock_t() = default;
+};
+
+struct interruptible_lock_t {
+    explicit interruptible_lock_t() = default;
+};
+
+inline constexpr try_lock_t TRY_LOCK{};
+inline constexpr killable_lock_t KILLABLE_LOCK{};
+inline constexpr interruptible_lock_t INTERRUPTIBLE_LOCK{};
+
 template <typename Lock>
 class LockGuard {
 public:
-    explicit LockGuard(Lock& lock) noexcept : m_lock(lock) {
-        m_lock.lock();
+    explicit LockGuard(Lock& lock) noexcept : m_lock(&lock) {
+        m_lock->lock();
     }
 
+    LockGuard(Lock& lock, try_lock_t) noexcept
+        requires requires(Lock& l) {
+            { l.try_lock() } -> std::same_as<bool>;
+        }
+        : m_lock(lock.try_lock() ? &lock : nullptr) {}
+
+    LockGuard(Lock& lock, killable_lock_t) noexcept
+        requires requires(Lock& l) {
+            { l.lock_killable() } -> std::same_as<bool>;
+        }
+        : m_lock(lock.lock_killable() ? &lock : nullptr) {}
+
+    LockGuard(Lock& lock, interruptible_lock_t) noexcept
+        requires requires(Lock& l) {
+            { l.lock_interruptible() } -> std::same_as<bool>;
+        }
+        : m_lock(lock.lock_interruptible() ? &lock : nullptr) {}
+
     ~LockGuard() noexcept {
-        m_lock.unlock();
+        unlock();
     }
 
     LockGuard(const LockGuard&) = delete;
     LockGuard& operator= (const LockGuard&) = delete;
     LockGuard(LockGuard&&) = delete;
     LockGuard& operator= (LockGuard&&) = delete;
-
-private:
-    Lock& m_lock;
-};
-
-// Scoped conditional RAII owner for a lock supporting try_lock() /
-// lock_killable() / lock_interruptible() (e.g., Mutex).
-//
-// Uses guaranteed prvalue copy elision in its static factories so it stays
-// non-copyable and non-movable while allowing clean early-return checks.
-template <typename Lock>
-class UniqueLock {
-public:
-    constexpr UniqueLock() noexcept = default;
-
-    ~UniqueLock() noexcept {
-        unlock();
-    }
-
-    UniqueLock(const UniqueLock&) = delete;
-    UniqueLock& operator= (const UniqueLock&) = delete;
-    UniqueLock(UniqueLock&&) = delete;
-    UniqueLock& operator= (UniqueLock&&) = delete;
-
-    [[nodiscard]] static UniqueLock try_lock(Lock& lock) noexcept {
-        if(lock.try_lock()) {
-            return UniqueLock{&lock};
-        }
-        return UniqueLock{};
-    }
-
-    [[nodiscard]] static UniqueLock lock_killable(Lock& lock) noexcept {
-        if(lock.lock_killable()) {
-            return UniqueLock{&lock};
-        }
-        return UniqueLock{};
-    }
-
-    [[nodiscard]] static UniqueLock lock_interruptible(Lock& lock) noexcept {
-        if(lock.lock_interruptible()) {
-            return UniqueLock{&lock};
-        }
-        return UniqueLock{};
-    }
 
     [[nodiscard]] bool owns_lock() const noexcept {
         return m_lock != nullptr;
@@ -87,7 +81,17 @@ public:
     }
 
 private:
-    explicit constexpr UniqueLock(Lock* lock) noexcept : m_lock(lock) {}
-
     Lock* m_lock = nullptr;
 };
+
+template <typename Lock>
+LockGuard(Lock&) -> LockGuard<Lock>;
+
+template <typename Lock>
+LockGuard(Lock&, try_lock_t) -> LockGuard<Lock>;
+
+template <typename Lock>
+LockGuard(Lock&, killable_lock_t) -> LockGuard<Lock>;
+
+template <typename Lock>
+LockGuard(Lock&, interruptible_lock_t) -> LockGuard<Lock>;
