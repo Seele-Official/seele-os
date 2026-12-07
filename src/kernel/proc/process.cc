@@ -197,6 +197,9 @@ void Process::terminate(int64_t code, uint64_t fault_cause) noexcept {
         if(m_state == ProcessState::Alive) {
             m_state = ProcessState::Exiting;
             m_exit_status = exit_status{code, fault_cause};
+            for(Thread& thread: m_threads) {
+                sched::interrupt(&thread, sched::InterruptKind::Kill);
+            }
         }
         became_exited = try_complete_exit_locked(reclaimed_as);
     }
@@ -210,14 +213,39 @@ void Process::terminate(int64_t code, uint64_t fault_cause) noexcept {
 }
 
 exit_status Process::wait() noexcept {
+    const std::optional<exit_status> st = wait_impl(sched::SleepMode::Uninterruptible);
+    SEELE_ASSERT(st.has_value(), "proc: uninterruptible wait() failed");
+    return *st;
+}
+
+std::optional<exit_status> Process::wait_killable() noexcept {
+    return wait_impl(sched::SleepMode::Killable);
+}
+
+std::optional<exit_status> Process::wait_interruptible() noexcept {
+    return wait_impl(sched::SleepMode::Interruptible);
+}
+
+std::optional<exit_status> Process::wait_impl(sched::SleepMode mode) noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: cannot wait on kernel process (pid 0)");
     const cpu* hart = mycpu();
     SEELE_ASSERT(hart->current != nullptr && &hart->current->process() != this,
                  "proc: process cannot wait on itself");
 
-    // Latch::wait() synchronizes with the count_down() performed after final
+    // Latch wait synchronizes with the count_down() performed after final
     // m_exit_status publication in reap_thread() or terminate().
-    m_exited.wait();
+    bool ready = false;
+    switch(mode) {
+        case sched::SleepMode::Uninterruptible:
+            m_exited.wait();
+            ready = true;
+            break;
+        case sched::SleepMode::Killable: ready = m_exited.wait_killable(); break;
+        case sched::SleepMode::Interruptible: ready = m_exited.wait_interruptible(); break;
+    }
+    if(!ready) {
+        return std::nullopt;
+    }
     return m_exit_status;
 }
 

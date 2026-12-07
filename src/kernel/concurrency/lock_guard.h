@@ -29,3 +29,65 @@ public:
 private:
     Lock& m_lock;
 };
+
+// Scoped conditional RAII owner for a lock supporting try_lock() /
+// lock_killable() / lock_interruptible() (e.g., Mutex).
+//
+// Uses guaranteed prvalue copy elision in its static factories so it stays
+// non-copyable and non-movable while allowing clean early-return checks.
+template <typename Lock>
+class UniqueLock {
+public:
+    constexpr UniqueLock() noexcept = default;
+
+    ~UniqueLock() noexcept {
+        unlock();
+    }
+
+    UniqueLock(const UniqueLock&) = delete;
+    UniqueLock& operator= (const UniqueLock&) = delete;
+    UniqueLock(UniqueLock&&) = delete;
+    UniqueLock& operator= (UniqueLock&&) = delete;
+
+    [[nodiscard]] static UniqueLock try_lock(Lock& lock) noexcept {
+        if(lock.try_lock()) {
+            return UniqueLock{&lock};
+        }
+        return UniqueLock{};
+    }
+
+    [[nodiscard]] static UniqueLock lock_killable(Lock& lock) noexcept {
+        if(lock.lock_killable()) {
+            return UniqueLock{&lock};
+        }
+        return UniqueLock{};
+    }
+
+    [[nodiscard]] static UniqueLock lock_interruptible(Lock& lock) noexcept {
+        if(lock.lock_interruptible()) {
+            return UniqueLock{&lock};
+        }
+        return UniqueLock{};
+    }
+
+    [[nodiscard]] bool owns_lock() const noexcept {
+        return m_lock != nullptr;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return owns_lock();
+    }
+
+    void unlock() noexcept {
+        if(m_lock != nullptr) {
+            Lock* const owned = m_lock;
+            m_lock = nullptr;
+            owned->unlock();
+        }
+    }
+
+private:
+    explicit constexpr UniqueLock(Lock* lock) noexcept : m_lock(lock) {}
+
+    Lock* m_lock = nullptr;
+};

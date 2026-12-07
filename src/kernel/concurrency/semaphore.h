@@ -15,6 +15,7 @@
 
 #include "concurrency/spinlock.h"
 #include "concurrency/wait_queue.h"
+#include "sched/sleep_mode.h"
 
 class Semaphore {
 public:
@@ -32,6 +33,17 @@ public:
     // spinlock held.
     void acquire() noexcept;
 
+    // Acquire one permit, aborting if a Kill interrupt is pending or arrives
+    // while waiting. Returns true on acquisition, or false if interrupted
+    // (Strategy 2b: any permit handed off at the moment of interruption is
+    // forwarded to the next waiter or returned to the permit count).
+    [[nodiscard]] bool acquire_killable() noexcept;
+
+    // Acquire one permit, aborting if a Signal or Kill interrupt is pending or
+    // arrives while waiting. Returns true on acquisition, or false if
+    // interrupted (forwarding or returning any concurrent handoff).
+    [[nodiscard]] bool acquire_interruptible() noexcept;
+
     // Acquire one permit without blocking. Returns true on success, false if no
     // permit is currently available. Safe from thread or interrupt context.
     [[nodiscard]] bool try_acquire() noexcept;
@@ -42,6 +54,9 @@ public:
     void release() noexcept;
 
 private:
+    [[nodiscard]] bool acquire_impl(sched::SleepMode mode) noexcept;
+    void release_locked() noexcept;
+
     Spinlock m_lock{};
     uint64_t m_count;
     WaitQueue m_waiters{};

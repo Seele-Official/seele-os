@@ -34,6 +34,7 @@
 #include "mm/addr.h"
 #include "proc/handle_table.h"
 #include "proc/thread.h"
+#include "sched/sleep_mode.h"
 #include "uapi/syscall.h"
 #include "util/list.h"
 #include "util/ref_ptr.h"
@@ -234,6 +235,12 @@ public:
     // `ProcessHandle`.
     [[nodiscard]] exit_status wait() noexcept;
 
+    // Killable / interruptible variants of wait(). Return the final
+    // `exit_status` once `Exited`, or `std::nullopt` if interrupted before the
+    // target process exits.
+    [[nodiscard]] std::optional<exit_status> wait_killable() noexcept;
+    [[nodiscard]] std::optional<exit_status> wait_interruptible() noexcept;
+
     // Non-blocking check: returns the final `exit_status` once `Exited`, or
     // `std::nullopt` while still `Alive`/`Exiting`.
     [[nodiscard]] std::optional<exit_status> try_status() noexcept;
@@ -248,6 +255,7 @@ private:
     void on_zero_refs() noexcept;
     [[nodiscard]] bool try_complete_exit_locked(AddressSpace& reclaimed_as) noexcept;
     void reap_thread(Thread* dead) noexcept;
+    [[nodiscard]] std::optional<exit_status> wait_impl(sched::SleepMode mode) noexcept;
 
     // Immutable after construction.
     const Pid m_pid;

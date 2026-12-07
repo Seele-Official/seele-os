@@ -11,7 +11,9 @@
 #include "trap.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "proc/thread.h"
 #include "test/ktest.h"
+#include "uapi/syscall.h"
 #include "util/interface.h"
 
 namespace {
@@ -70,7 +72,9 @@ KTEST_CASE(platform, char_device_blocking_write) {
     memcpy(payload, "[ktest-char] ", 13);
     payload[PAYLOAD_SIZE - 1] = '\n';
 
-    KTEST_EXPECT_EQ(dev->write(std::span<const char>{payload, PAYLOAD_SIZE}), PAYLOAD_SIZE);
+    const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+    KTEST_ASSERT(res.has_value());
+    KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
 }
 
 KTEST_SMP_CASE(platform, smp_log_and_char_write) {
@@ -87,7 +91,9 @@ KTEST_SMP_CASE(platform, smp_log_and_char_write) {
         payload[PAYLOAD_SIZE - 1] = '\n';
 
         for(int round = 0; round < 3; ++round) {
-            KTEST_EXPECT_EQ(dev->write(std::span<const char>{payload, PAYLOAD_SIZE}), PAYLOAD_SIZE);
+            const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+            KTEST_ASSERT(res.has_value());
+            KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
         }
     } else {
         // Concurrent synchronous kernel logs drain Ns16550's async TX ring
@@ -115,7 +121,11 @@ KTEST_SMP_CASE(platform, smp_char_device_concurrent_write) {
     payload[PAYLOAD_SIZE - 1] = '\n';
 
     ktest::barrier();
-    KTEST_EXPECT_EQ(dev->write(std::span<const char>{payload, PAYLOAD_SIZE}), PAYLOAD_SIZE);
+    {
+        const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+        KTEST_ASSERT(res.has_value());
+        KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
+    }
     ktest::barrier();
 }
 
@@ -138,6 +148,25 @@ KTEST_CASE(platform, libc_string_primitives) {
 
     KTEST_EXPECT_EQ(memchr(buf, '7', 16), static_cast<void*>(buf + 7));
     KTEST_EXPECT_EQ(memchr(buf, 'z', 16), nullptr);
+}
+
+KTEST_CASE(platform, char_device_read_interrupt_fast_path) {
+    if(cpuid() != 0) {
+        return;
+    }
+    CharDevice* const dev = char_device::active();
+    KTEST_ASSERT(dev != nullptr);
+
+    proc::Thread* const self = mycpu()->current;
+    KTEST_ASSERT(self != nullptr);
+    self->set_interrupt_flag(proc::INTERRUPT_SIGNAL);
+
+    char rx[8]{};
+    const auto res = dev->read(std::span<char>{rx, sizeof(rx)});
+    self->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
+
+    KTEST_ASSERT(!res.has_value());
+    KTEST_EXPECT_EQ(res.error(), uapi::err::INTR);
 }
 
 }  // namespace

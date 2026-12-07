@@ -3,7 +3,7 @@
 // Shared C-linkage (`extern "C"`) raw syscall declarations for kernel and
 // user space.
 //
-// Pointer arguments cross the user/kernel boundary through `SEELE_USER_PTR(T)`:
+// Pointer arguments cross the user/kernel boundary through `USER_PTR(T)`:
 //   - User space sees ordinary C pointers (`T*`).
 //   - Kernel space (`SEELE_KERNEL`) sees `uapi::UserPtr<T>`, an opaque
 //     register-width wrapper that cannot be dereferenced directly and must be
@@ -59,20 +59,18 @@ static_assert(std::is_standard_layout_v<UserPtr<void>>);
 
 }  // namespace uapi
 
-#define SEELE_USER_PTR(T) uapi::UserPtr<T>
+#define USER_PTR(T) uapi::UserPtr<T>
 
 #else
 
-#define SEELE_USER_PTR(T) T*
+#define USER_PTR(T) T*
 
 #endif
 
 extern "C" {
 
-    [[nodiscard]] int64_t sys_read(uint64_t fd, SEELE_USER_PTR(void) buf, size_t count) noexcept;
-    [[nodiscard]] int64_t sys_write(uint64_t fd,
-                                    SEELE_USER_PTR(const void) buf,
-                                    size_t count) noexcept;
+    [[nodiscard]] int64_t sys_read(uint64_t fd, USER_PTR(void) buf, size_t count) noexcept;
+    [[nodiscard]] int64_t sys_write(uint64_t fd, USER_PTR(const void) buf, size_t count) noexcept;
     [[noreturn]] void sys_exit() noexcept;
     [[noreturn]] void sys_exit_group(int64_t status) noexcept;
     void sys_sched_yield() noexcept;
@@ -80,17 +78,15 @@ extern "C" {
     [[nodiscard]] uint64_t sys_gettid() noexcept;
     [[nodiscard]] int64_t sys_shutdown(uint16_t code) noexcept;
     [[nodiscard]] int64_t sys_close(uint64_t handle) noexcept;
-    [[nodiscard]] int64_t sys_spawn(SEELE_USER_PTR(const char) name,
+    [[nodiscard]] int64_t sys_spawn(USER_PTR(const char) name,
                                     size_t name_len,
-                                    SEELE_USER_PTR(uint64_t) pid_out) noexcept;
+                                    USER_PTR(uint64_t) pid_out) noexcept;
     [[nodiscard]] int64_t sys_open_process(uint64_t pid) noexcept;
-    [[nodiscard]] int64_t sys_wait(uint64_t handle,
-                                   SEELE_USER_PTR(uapi::wait_status) status) noexcept;
+    [[nodiscard]] int64_t sys_wait(uint64_t handle, USER_PTR(uapi::wait_status) status) noexcept;
     [[nodiscard]] int64_t sys_kill(uint64_t handle, int64_t exit_code) noexcept;
     [[nodiscard]] int64_t sys_thread_create(uintptr_t entry,
                                             uintptr_t user_sp,
                                             uint64_t arg) noexcept;
-    [[nodiscard]] int64_t sys_proc_list(SEELE_USER_PTR(uapi::proc_info) buf,
-                                        size_t capacity) noexcept;
+    [[nodiscard]] int64_t sys_proc_list(USER_PTR(uapi::proc_info) buf, size_t capacity) noexcept;
 
 }  // extern "C"

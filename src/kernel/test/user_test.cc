@@ -5,6 +5,7 @@
 #include <span>
 #include <string.h>
 
+#include "hart.h"
 #include "riscv.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/semaphore.h"
@@ -914,6 +915,331 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         KTEST_EXPECT_EQ(*reused, saved_kstack);
         vm::k::free_stack(*reused);
     }
+}
+
+KTEST_CASE(user, wait_interrupted_by_kill) {
+    const size_t baseline_procs = proc::user_process_count();
+
+    auto spin = proc::spawn_user_program("spin");
+    KTEST_ASSERT(spin.has_value());
+    const proc::Pid spin_pid = (*spin)->pid();
+
+    const Paddr pt = vm::create_process_pagetable();
+    KTEST_ASSERT(!is_null(pt));
+    const Paddr code_pa = phymem::alloc();
+    const Paddr data_pa = phymem::alloc();
+    const Paddr stack_pa = phymem::alloc();
+    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(data_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memcpy(data_dst, &spin_pid, sizeof(spin_pid));
+
+    // U-mode waiter: h = OPEN_PROCESS(spin_pid); WAIT(h, nullptr); EXIT_GROUP(0).
+    ProgBuilder p{code_dst};
+    p.emit(rv_auipc(S1, 0x10));
+    p.emit(rv_ld(A0, S1, 0));
+    p.syscall(uapi::sys::OPEN_PROCESS);
+    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 201);
+    p.li_small(A1, 0);
+    p.syscall(uapi::sys::WAIT);
+    p.li_small(A0, 0);
+    p.syscall(uapi::sys::EXIT_GROUP);
+
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  TEST_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    riscv::fence_i();
+
+    proc::ProcessHandle waiter = proc::create_process(pt, "waiter");
+    const std::optional<proc::Tid> tid = waiter->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(tid.has_value());
+
+    KTEST_ASSERT(wait_with_yield([&]() noexcept {
+        bool blocked = false;
+        (void)waiter->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+            blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
+        });
+        return blocked;
+    }));
+
+    waiter->terminate(-9);
+    const proc::exit_status wst = waiter->wait();
+    KTEST_EXPECT_EQ(wst.code, int64_t{-9});
+    KTEST_EXPECT_EQ(wst.fault_cause, uint64_t{0});
+    KTEST_EXPECT(is_null(waiter->pagetable()));
+    KTEST_EXPECT_EQ(waiter->thread_count(), size_t{0});
+    waiter.reset();
+
+    // Killing the waiter must leave the target `spin` alive until explicitly killed.
+    KTEST_EXPECT_EQ((*spin)->state(), proc::ProcessState::Alive);
+    (*spin)->terminate(-9);
+    const proc::exit_status sst = (*spin)->wait();
+    KTEST_EXPECT_EQ(sst.code, int64_t{-9});
+    spin->reset();
+
+    KTEST_ASSERT(
+        wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
+}
+
+KTEST_CASE(user, read_interrupted_by_kill) {
+    if(cpuid() != 0) {
+        return;
+    }
+    const size_t baseline_procs = proc::user_process_count();
+
+    const Paddr pt = vm::create_process_pagetable();
+    KTEST_ASSERT(!is_null(pt));
+    const Paddr code_pa = phymem::alloc();
+    const Paddr data_pa = phymem::alloc();
+    const Paddr stack_pa = phymem::alloc();
+    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(data_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+
+    ProgBuilder p{code_dst};
+    p.emit(rv_auipc(S1, 0x10));
+    p.li_small(A0, static_cast<int32_t>(uapi::STDIN_FD));
+    p.mv(A1, S1);
+    p.li_small(A2, 1);
+    p.syscall(uapi::sys::READ);
+    p.li_small(A0, 0);
+    p.syscall(uapi::sys::EXIT_GROUP);
+
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  TEST_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    riscv::fence_i();
+
+    proc::ProcessHandle reader = proc::create_process(pt, "reader");
+    const std::optional<proc::Tid> tid = reader->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(tid.has_value());
+
+    KTEST_ASSERT(wait_with_yield([&]() noexcept {
+        bool blocked = false;
+        (void)reader->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+            blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
+        });
+        return blocked;
+    }));
+
+    reader->terminate(-15);
+    const proc::exit_status st = reader->wait();
+    KTEST_EXPECT_EQ(st.code, int64_t{-15});
+    KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    KTEST_EXPECT(is_null(reader->pagetable()));
+    KTEST_EXPECT_EQ(reader->thread_count(), size_t{0});
+    reader.reset();
+
+    KTEST_ASSERT(
+        wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
+}
+
+KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
+    if(cpuid() != 0) {
+        return;
+    }
+    const size_t baseline_procs = proc::user_process_count();
+
+    const Paddr pt = vm::create_process_pagetable();
+    KTEST_ASSERT(!is_null(pt));
+    const Paddr code_pa = phymem::alloc();
+    const Paddr data_pa = phymem::alloc();
+    const Paddr stack1_pa = phymem::alloc();
+    const Paddr stack2_pa = phymem::alloc();
+    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack1_pa) &&
+                 !is_null(stack2_pa));
+
+    constexpr int32_t EXIT_OFF = 0x400;
+    constexpr Vaddr STACK2_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
+    constexpr Vaddr STACK2_TOP_VA = STACK2_PAGE_VA + riscv::PGSIZE;
+
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    memset(code_dst, 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(data_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack1_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack2_pa)), 0, riscv::PGSIZE);
+
+    ProgBuilder reader_prog{code_dst};
+    reader_prog.emit(rv_auipc(S1, 0x10));
+    reader_prog.li_small(A0, static_cast<int32_t>(uapi::STDIN_FD));
+    reader_prog.mv(A1, S1);
+    reader_prog.li_small(A2, 1);
+    reader_prog.syscall(uapi::sys::READ);
+    reader_prog.li_small(A0, 1);
+    reader_prog.syscall(uapi::sys::EXIT_GROUP);
+
+    ProgBuilder exiter_prog{code_dst + (EXIT_OFF / 4)};
+    exiter_prog.li_small(A0, 77);
+    exiter_prog.syscall(uapi::sys::EXIT_GROUP);
+
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+    KTEST_ASSERT(
+        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  TEST_STACK_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack1_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_pages(pt,
+                                  STACK2_PAGE_VA,
+                                  riscv::PGSIZE,
+                                  stack2_pa,
+                                  riscv::PTE_R | riscv::PTE_W));
+    riscv::fence_i();
+
+    proc::ProcessHandle uproc = proc::create_process(pt, "mt_read_exit");
+    const std::optional<proc::Tid> t1 = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+    KTEST_ASSERT(t1.has_value());
+
+    KTEST_ASSERT(wait_with_yield([&]() noexcept {
+        bool blocked = false;
+        (void)uproc->with_thread(*t1, [&](const proc::Thread& t) noexcept {
+            blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
+        });
+        return blocked;
+    }));
+
+    const std::optional<proc::Tid> t2 =
+        uproc->spawn_user_thread(TEST_CODE_VA + EXIT_OFF, STACK2_TOP_VA);
+    KTEST_ASSERT(t2.has_value());
+
+    const proc::exit_status st = uproc->wait();
+    KTEST_EXPECT_EQ(st.code, int64_t{77});
+    KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    KTEST_EXPECT(is_null(uproc->pagetable()));
+    KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
+    uproc.reset();
+
+    KTEST_ASSERT(
+        wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
+}
+
+proc::Pid g_smp_kill_waiter_pid = proc::KERNEL_PID;
+std::atomic<bool> g_smp_waiter_ready{false};
+
+KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
+    const size_t harts = ktest::hart_count();
+    const uint64_t self = cpuid();
+
+    proc::ProcessHandle spin_holder{};
+    proc::ProcessHandle waiter_holder{};
+    size_t baseline = 0;
+
+    if(self == 0) {
+        baseline = proc::user_process_count();
+        g_smp_kill_waiter_pid = proc::KERNEL_PID;
+        g_smp_waiter_ready.store(false, std::memory_order_release);
+
+        auto spin = proc::spawn_user_program("spin");
+        KTEST_ASSERT(spin.has_value());
+        spin_holder = std::move(*spin);
+        const proc::Pid spin_pid = spin_holder->pid();
+
+        const Paddr pt = vm::create_process_pagetable();
+        KTEST_ASSERT(!is_null(pt));
+        const Paddr code_pa = phymem::alloc();
+        const Paddr data_pa = phymem::alloc();
+        const Paddr stack_pa = phymem::alloc();
+        KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+
+        auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+        auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+        memset(code_dst, 0, riscv::PGSIZE);
+        memset(data_dst, 0, riscv::PGSIZE);
+        memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+        memcpy(data_dst, &spin_pid, sizeof(spin_pid));
+
+        ProgBuilder p{code_dst};
+        p.emit(rv_auipc(S1, 0x10));
+        p.emit(rv_ld(A0, S1, 0));
+        p.syscall(uapi::sys::OPEN_PROCESS);
+        p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 211);
+        p.li_small(A1, 0);
+        p.syscall(uapi::sys::WAIT);
+        p.li_small(A0, 0);
+        p.syscall(uapi::sys::EXIT_GROUP);
+
+        KTEST_ASSERT(vm::u::map_pages(pt,
+                                      TEST_CODE_VA,
+                                      riscv::PGSIZE,
+                                      code_pa,
+                                      riscv::PTE_R | riscv::PTE_X));
+        KTEST_ASSERT(vm::u::map_pages(pt,
+                                      TEST_DATA_VA,
+                                      riscv::PGSIZE,
+                                      data_pa,
+                                      riscv::PTE_R | riscv::PTE_W));
+        KTEST_ASSERT(vm::u::map_pages(pt,
+                                      TEST_STACK_PAGE_VA,
+                                      riscv::PGSIZE,
+                                      stack_pa,
+                                      riscv::PTE_R | riscv::PTE_W));
+        riscv::fence_i();
+
+        waiter_holder = proc::create_process(pt, "smp_waiter");
+        const std::optional<proc::Tid> tid =
+            waiter_holder->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
+        KTEST_ASSERT(tid.has_value());
+
+        KTEST_ASSERT(wait_with_yield([&]() noexcept {
+            bool blocked = false;
+            (void)waiter_holder->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+                blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
+            });
+            return blocked;
+        }));
+
+        g_smp_kill_waiter_pid = waiter_holder->pid();
+        g_smp_waiter_ready.store(true, std::memory_order_release);
+    }
+
+    ktest::barrier();
+
+    const uint64_t killer_hart = (harts >= 2) ? 1 : 0;
+    if(self == killer_hart) {
+        while(!g_smp_waiter_ready.load(std::memory_order_acquire)) {}
+        proc::ProcessHandle target = proc::find(g_smp_kill_waiter_pid);
+        KTEST_ASSERT(static_cast<bool>(target));
+        target->terminate(-11);
+    }
+
+    if(self == 0) {
+        const proc::exit_status wst = waiter_holder->wait();
+        KTEST_EXPECT_EQ(wst.code, int64_t{-11});
+        KTEST_EXPECT_EQ(wst.fault_cause, uint64_t{0});
+        waiter_holder.reset();
+
+        KTEST_EXPECT_EQ(spin_holder->state(), proc::ProcessState::Alive);
+        spin_holder->terminate(-9);
+        const proc::exit_status sst = spin_holder->wait();
+        KTEST_EXPECT_EQ(sst.code, int64_t{-9});
+        spin_holder.reset();
+
+        KTEST_ASSERT(
+            wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline; }));
+    }
+
+    ktest::barrier();
 }
 
 }  // namespace

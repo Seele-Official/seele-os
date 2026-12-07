@@ -15,6 +15,7 @@
 
 #include "mm/addr.h"
 #include "proc/context.h"
+#include "sched/sleep_mode.h"
 #include "util/list.h"
 #include "util/ref_ptr.h"
 
@@ -92,20 +93,24 @@ private:
 
 // Explicit scheduler lifecycle of a thread.
 //
-// `Blocking` is the two-phase sleep intermediate state set by
+// `Blocking*` states are two-phase sleep intermediate states set by
 // `sched::prepare_sleep()` while local interrupts are disabled, before the
-// thread exposes itself to a waker. A concurrent `sched::wake()` that arrives
-// before `sched::sleep()` acquires the target hart's lock flips `Blocking` back
-// to `Running`, so `sched::sleep()` returns immediately without losing the
-// wake. Stored as uint32_t so RV64A word atomics operate natively without
-// sub-word masking loops.
+// thread exposes itself to a waker. A concurrent `sched::wake()` or matching
+// `sched::interrupt()` that arrives before `sched::sleep()` acquires the
+// target hart's lock flips `Blocking*` back to `Running`, so `sched::sleep()`
+// returns immediately without losing the wake. Stored as uint32_t so RV64A word
+// atomics operate natively without sub-word masking loops.
 enum class ThreadState : uint32_t {
-    Created,   // newly allocated; attached to process, not yet enqueued
-    Ready,     // runnable on its bound hart (in `ready`, or parked idle)
-    Running,   // executing on its bound hart (`cpu->current == this`)
-    Blocking,  // preparing to sleep with local interrupts disabled
-    Blocked,   // parked in its bound hart's `sleeping` queue until woken
-    Exiting,   // retired or cancelled; awaiting immediate destruction
+    Created,                // newly allocated; attached to process, not yet enqueued
+    Ready,                  // runnable on its bound hart (in `ready`, or parked idle)
+    Running,                // executing on its bound hart (`cpu->current == this`)
+    Blocking,               // preparing uninterruptible sleep with local interrupts disabled
+    BlockingKillable,       // preparing killable sleep with local interrupts disabled
+    BlockingInterruptible,  // preparing interruptible sleep with local interrupts disabled
+    Blocked,                // parked in `sleeping` until woken by resource
+    BlockedKillable,        // parked in `sleeping` until woken by resource or Kill
+    BlockedInterruptible,   // parked in `sleeping` until woken by resource, Signal, or Kill
+    Exiting,                // retired or cancelled; awaiting immediate destruction
 };
 
 [[nodiscard]] constexpr const char* thread_state_name(ThreadState state) noexcept {
@@ -114,10 +119,77 @@ enum class ThreadState : uint32_t {
         case ThreadState::Ready: return "ready";
         case ThreadState::Running: return "running";
         case ThreadState::Blocking: return "blocking";
+        case ThreadState::BlockingKillable: return "blocking(killable)";
+        case ThreadState::BlockingInterruptible: return "blocking(interruptible)";
         case ThreadState::Blocked: return "blocked";
+        case ThreadState::BlockedKillable: return "blocked(killable)";
+        case ThreadState::BlockedInterruptible: return "blocked(interruptible)";
         case ThreadState::Exiting: return "exiting";
     }
     return "unknown";
+}
+
+inline constexpr uint32_t INTERRUPT_SIGNAL = 1u << 0;
+inline constexpr uint32_t INTERRUPT_KILL = 1u << 1;
+
+[[nodiscard]] constexpr uint32_t interrupt_bit(sched::InterruptKind kind) noexcept {
+    switch(kind) {
+        case sched::InterruptKind::Signal: return INTERRUPT_SIGNAL;
+        case sched::InterruptKind::Kill: return INTERRUPT_KILL;
+    }
+    return 0;
+}
+
+[[nodiscard]] constexpr uint32_t interrupt_mask(sched::SleepMode mode) noexcept {
+    switch(mode) {
+        case sched::SleepMode::Uninterruptible: return 0;
+        case sched::SleepMode::Killable: return INTERRUPT_KILL;
+        case sched::SleepMode::Interruptible: return INTERRUPT_SIGNAL | INTERRUPT_KILL;
+    }
+    return 0;
+}
+
+[[nodiscard]] constexpr bool is_blocking(ThreadState state) noexcept {
+    return state == ThreadState::Blocking || state == ThreadState::BlockingKillable ||
+           state == ThreadState::BlockingInterruptible;
+}
+
+[[nodiscard]] constexpr bool is_blocked(ThreadState state) noexcept {
+    return state == ThreadState::Blocked || state == ThreadState::BlockedKillable ||
+           state == ThreadState::BlockedInterruptible;
+}
+
+[[nodiscard]] constexpr ThreadState to_blocking_state(sched::SleepMode mode) noexcept {
+    switch(mode) {
+        case sched::SleepMode::Uninterruptible: return ThreadState::Blocking;
+        case sched::SleepMode::Killable: return ThreadState::BlockingKillable;
+        case sched::SleepMode::Interruptible: return ThreadState::BlockingInterruptible;
+    }
+    return ThreadState::Blocking;
+}
+
+[[nodiscard]] constexpr ThreadState to_blocked_state(ThreadState state) noexcept {
+    switch(state) {
+        case ThreadState::Blocking: return ThreadState::Blocked;
+        case ThreadState::BlockingKillable: return ThreadState::BlockedKillable;
+        case ThreadState::BlockingInterruptible: return ThreadState::BlockedInterruptible;
+        default: return ThreadState::Blocked;
+    }
+}
+
+[[nodiscard]] constexpr bool matches_interrupt(ThreadState state,
+                                               sched::InterruptKind kind) noexcept {
+    switch(kind) {
+        case sched::InterruptKind::Signal:
+            return state == ThreadState::BlockingInterruptible ||
+                   state == ThreadState::BlockedInterruptible;
+        case sched::InterruptKind::Kill:
+            return state == ThreadState::BlockingKillable ||
+                   state == ThreadState::BlockedKillable ||
+                   state == ThreadState::BlockingInterruptible ||
+                   state == ThreadState::BlockedInterruptible;
+    }
+    return false;
 }
 
 // One schedulable execution context within a `Process`.
@@ -184,6 +256,28 @@ public:
         m_hart.store(hart, order);
     }
 
+    [[nodiscard]] uint32_t
+        interrupt_flags(std::memory_order order = std::memory_order_acquire) const noexcept {
+        return m_interrupt_flags.load(order);
+    }
+
+    [[nodiscard]] bool
+        has_pending_interrupt(sched::SleepMode mode,
+                              std::memory_order order = std::memory_order_acquire) const noexcept {
+        const uint32_t mask = interrupt_mask(mode);
+        return mask != 0 && (m_interrupt_flags.load(order) & mask) != 0;
+    }
+
+    void set_interrupt_flag(uint32_t bits,
+                            std::memory_order order = std::memory_order_seq_cst) noexcept {
+        m_interrupt_flags.fetch_or(bits, order);
+    }
+
+    void clear_interrupt_flags(uint32_t bits,
+                               std::memory_order order = std::memory_order_release) noexcept {
+        m_interrupt_flags.fetch_and(~bits, order);
+    }
+
 private:
     friend class Process;
 
@@ -204,6 +298,7 @@ private:
     KernelStack m_kstack;
     void (*m_entry)() = nullptr;
     std::atomic<ThreadState> m_state{ThreadState::Created};
+    std::atomic<uint32_t> m_interrupt_flags{0};
     std::atomic<::cpu*> m_hart{nullptr};
     IntrusiveLink<Thread> m_sched_link{};
     IntrusiveLink<Thread> m_proc_link{};
@@ -215,6 +310,8 @@ public:
 
 static_assert(std::atomic<ThreadState>::is_always_lock_free,
               "ThreadState atomics must not require libatomic helpers");
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "Interrupt flag atomics must not require libatomic helpers");
 static_assert(std::atomic<::cpu*>::is_always_lock_free,
               "hart pointer atomics must not require libatomic helpers");
 

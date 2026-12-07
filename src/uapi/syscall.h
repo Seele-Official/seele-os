@@ -77,6 +77,7 @@ namespace err {
 inline constexpr int64_t PERM = -1;    // EPERM: operation not permitted
 inline constexpr int64_t NOENT = -2;   // ENOENT: no such embedded program
 inline constexpr int64_t SRCH = -3;    // ESRCH: no such process
+inline constexpr int64_t INTR = -4;    // EINTR: interrupted system call
 inline constexpr int64_t BADF = -9;    // EBADF: invalid file descriptor or handle
 inline constexpr int64_t NOMEM = -12;  // ENOMEM: out of memory
 inline constexpr int64_t FAULT = -14;  // EFAULT: invalid or inaccessible user buffer

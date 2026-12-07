@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <span>
 #include <string>
 #include <string_view>
@@ -115,15 +116,17 @@ public:
 
 class CharOnlyDevice final : public Implements<CharDevice> {
 public:
-    [[nodiscard]] std::size_t read(std::span<char> buffer) noexcept override {
+    [[nodiscard]] std::expected<std::size_t, int64_t>
+        read(std::span<char> buffer) noexcept override {
         if(buffer.empty()) {
-            return 0;
+            return std::size_t{0};
         }
         buffer[0] = 'z';
-        return 1;
+        return std::size_t{1};
     }
 
-    [[nodiscard]] std::size_t write(std::span<const char> data) noexcept override {
+    [[nodiscard]] std::expected<std::size_t, int64_t>
+        write(std::span<const char> data) noexcept override {
         stream_out.append(data.data(), data.size());
         return data.size();
     }
@@ -145,15 +148,17 @@ public:
 
     void enter_panic() noexcept override {}
 
-    [[nodiscard]] std::size_t read(std::span<char> buffer) noexcept override {
+    [[nodiscard]] std::expected<std::size_t, int64_t>
+        read(std::span<char> buffer) noexcept override {
         if(buffer.empty()) {
-            return 0;
+            return std::size_t{0};
         }
         buffer[0] = 'x';
-        return 1;
+        return std::size_t{1};
     }
 
-    [[nodiscard]] std::size_t write(std::span<const char> data) noexcept override {
+    [[nodiscard]] std::expected<std::size_t, int64_t>
+        write(std::span<const char> data) noexcept override {
         stream_out.append(data.data(), data.size());
         return data.size();
     }
@@ -183,9 +188,13 @@ TEST(InterfaceTest, ConsoleSinkAndCharDeviceOrthogonal) {
     sink->write_sync("log");
     sink->write_emergency("panic");
     const char payload[] = {'u', 's', 'e', 'r'};
-    EXPECT_EQ(chars->write(payload), std::size_t{4});
+    const auto written = chars->write(payload);
+    ASSERT_TRUE(written.has_value());
+    EXPECT_EQ(*written, std::size_t{4});
     char rx = '\0';
-    EXPECT_EQ(chars->read(std::span<char>{&rx, 1}), std::size_t{1});
+    const auto received = chars->read(std::span<char>{&rx, 1});
+    ASSERT_TRUE(received.has_value());
+    EXPECT_EQ(*received, std::size_t{1});
 
     EXPECT_EQ(dual.sync_out, "log");
     EXPECT_EQ(dual.emergency_out, "panic");

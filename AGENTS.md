@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`seele-os` is a freestanding C++26 RISC-V 64-bit experimental kernel targeting QEMU `virt`.
+`seele-os` is an experimental 64-bit RISC-V kernel based on C++26.
 
 ## Operating Rules
 

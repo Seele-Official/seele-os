@@ -20,6 +20,7 @@
 
 #include "concurrency/spinlock.h"
 #include "concurrency/wait_queue.h"
+#include "sched/sleep_mode.h"
 
 namespace proc {
 class Thread;
@@ -40,6 +41,17 @@ public:
     // spinlock held. Panics on recursive lock by the current owner.
     void lock() noexcept;
 
+    // Acquire ownership, aborting if a Kill interrupt is pending or arrives
+    // while waiting. Returns true if ownership was acquired, or false if
+    // interrupted (Strategy 2b: any ownership handed off at the moment of
+    // interruption is forwarded to the next waiter or released).
+    [[nodiscard]] bool lock_killable() noexcept;
+
+    // Acquire ownership, aborting if a Signal or Kill interrupt is pending or
+    // arrives while waiting. Returns true if ownership was acquired, or false
+    // if interrupted (forwarding any concurrent handoff to the next waiter).
+    [[nodiscard]] bool lock_interruptible() noexcept;
+
     // Try to acquire ownership without blocking. Returns true on success, or
     // false if the mutex is already owned (including by the current thread).
     // Must be called from a non-idle thread context (not from interrupt
@@ -54,6 +66,9 @@ public:
     void unlock() noexcept;
 
 private:
+    [[nodiscard]] bool lock_impl(sched::SleepMode mode) noexcept;
+    void handoff_or_unlock_locked() noexcept;
+
     Spinlock m_lock{};
     proc::Thread* m_owner = nullptr;
     WaitQueue m_waiters{};

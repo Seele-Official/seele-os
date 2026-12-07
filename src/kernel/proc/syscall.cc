@@ -124,14 +124,17 @@ extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) 
     }
 
     char stage[READ_STAGE_SIZE]{};
-    const size_t received = dev->read(std::span<char>{stage, chunk});
-    if(received == 0) {
+    const std::expected<size_t, int64_t> received = dev->read(std::span<char>{stage, chunk});
+    if(!received.has_value()) {
+        return received.error();
+    }
+    if(*received == 0) {
         return 0;
     }
-    if(!vm::copy_to_user(pt, buf_va, stage, received)) {
+    if(!vm::copy_to_user(pt, buf_va, stage, *received)) {
         return uapi::err::FAULT;
     }
-    return static_cast<int64_t>(received);
+    return static_cast<int64_t>(*received);
 }
 
 extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t count) noexcept {
@@ -162,9 +165,13 @@ extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t 
         if(!vm::copy_from_user(pt, stage, buf_va + done, chunk)) {
             return done > 0 ? static_cast<int64_t>(done) : uapi::err::FAULT;
         }
-        const size_t accepted = dev->write(std::span<const char>{stage, chunk});
-        done += accepted;
-        if(accepted < chunk) {
+        const std::expected<size_t, int64_t> accepted =
+            dev->write(std::span<const char>{stage, chunk});
+        if(!accepted.has_value()) {
+            return done > 0 ? static_cast<int64_t>(done) : accepted.error();
+        }
+        done += *accepted;
+        if(*accepted < chunk) {
             break;
         }
     }
@@ -305,9 +312,12 @@ extern "C" int64_t sys_wait(uint64_t handle, uapi::UserPtr<uapi::wait_status> st
         return uapi::err::INVAL;
     }
 
-    const proc::exit_status st = target->wait();
+    const std::optional<proc::exit_status> st = target->wait_interruptible();
+    if(!st.has_value()) {
+        return uapi::err::INTR;
+    }
     if(status) {
-        const uapi::wait_status out{st.code, st.fault_cause};
+        const uapi::wait_status out{st->code, st->fault_cause};
         if(!vm::copy_to_user(pt, user_vaddr(status), &out, sizeof(out))) {
             return uapi::err::FAULT;
         }

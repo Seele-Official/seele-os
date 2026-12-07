@@ -20,6 +20,7 @@
 
 #include "concurrency/spinlock.h"
 #include "concurrency/wait_queue.h"
+#include "sched/sleep_mode.h"
 
 class Latch {
 public:
@@ -50,13 +51,35 @@ public:
     // spinlock held.
     void wait() noexcept;
 
+    // Wait until the counter reaches zero, aborting if a Kill interrupt is
+    // pending or arrives while waiting. Returns true if the latch opened, or
+    // false if interrupted before completion.
+    [[nodiscard]] bool wait_killable() noexcept;
+
+    // Wait until the counter reaches zero, aborting if a Signal or Kill
+    // interrupt is pending or arrives while waiting. Returns true if the latch
+    // opened, or false if interrupted before completion.
+    [[nodiscard]] bool wait_interruptible() noexcept;
+
     // Decrement the counter by `n` and block until it reaches zero (waking all
     // waiters if this call drops the counter to zero). Requires a non-idle
     // thread with local interrupts enabled and no spinlock held. Panics if
     // `n > m_count`.
     void arrive_and_wait(uint64_t n = 1) noexcept;
 
+    // Decrement the counter by `n` and wait killably until it reaches zero.
+    // Note: `count_down(n)` always takes effect even if waiting is interrupted.
+    [[nodiscard]] bool arrive_and_wait_killable(uint64_t n = 1) noexcept;
+
+    // Decrement the counter by `n` and wait interruptibly until it reaches
+    // zero. Note: `count_down(n)` always takes effect even if waiting is
+    // interrupted.
+    [[nodiscard]] bool arrive_and_wait_interruptible(uint64_t n = 1) noexcept;
+
 private:
+    [[nodiscard]] bool wait_impl(sched::SleepMode mode) noexcept;
+    [[nodiscard]] bool arrive_and_wait_impl(uint64_t n, sched::SleepMode mode) noexcept;
+
     Spinlock m_lock{};
     uint64_t m_count;
     WaitQueue m_waiters{};

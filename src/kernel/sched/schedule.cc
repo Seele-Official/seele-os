@@ -135,6 +135,11 @@ void enqueue(proc::Thread* thread) noexcept {
 }
 
 void prepare_sleep() noexcept {
+    const bool ready = prepare_sleep(SleepMode::Uninterruptible);
+    SEELE_ASSERT(ready, "sched::prepare_sleep(Uninterruptible) returned false");
+}
+
+bool prepare_sleep(SleepMode mode) noexcept {
     cpu* const hart = mycpu();
     SEELE_ASSERT(!is_intr_on(), "sched::prepare_sleep() with interrupts enabled");
     proc::Thread* const current = hart->current;
@@ -146,7 +151,29 @@ void prepare_sleep() noexcept {
                  "sched::prepare_sleep(): current thread is not running (state={})",
                  proc::thread_state_name(current->state(std::memory_order_relaxed)));
 
-    current->set_state(proc::ThreadState::Blocking, std::memory_order_release);
+    if(mode == SleepMode::Uninterruptible) {
+        current->set_state(proc::ThreadState::Blocking, std::memory_order_release);
+        return true;
+    }
+
+    if(current->has_pending_interrupt(mode, std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Dekker store-load pair with sched::interrupt(): publish Blocking* with
+    // seq_cst before re-checking pending interrupt flags with seq_cst so
+    // neither side can miss the other.
+    current->set_state(proc::to_blocking_state(mode), std::memory_order_seq_cst);
+    if(current->has_pending_interrupt(mode, std::memory_order_seq_cst)) {
+        // Serialize rollback under hart->lock with any concurrent
+        // sched::interrupt() that may have observed Blocking* above, preventing
+        // a delayed Running store from racing with a subsequent prepare_sleep().
+        LockGuard guard{hart->lock};
+        current->set_state(proc::ThreadState::Running, std::memory_order_release);
+        return false;
+    }
+
+    return true;
 }
 
 void sleep() noexcept {
@@ -159,16 +186,17 @@ void sleep() noexcept {
 
         const auto state = current->state(std::memory_order_acquire);
         if(state == proc::ThreadState::Running) {
-            // A concurrent wake() arrived after prepare_sleep() and flipped
-            // Blocking back to Running; consume it without parking.
+            // A concurrent wake() or interrupt() arrived after prepare_sleep()
+            // and flipped Blocking* back to Running; consume it without
+            // parking.
             return;
         }
-        SEELE_ASSERT(state == proc::ThreadState::Blocking,
+        SEELE_ASSERT(proc::is_blocking(state),
                      "sched::sleep() requires prepare_sleep() (state={})",
                      proc::thread_state_name(state));
 
         next = pick_next_locked(hart, current, true, "sched::sleep()");
-        current->set_state(proc::ThreadState::Blocked, std::memory_order_release);
+        current->set_state(proc::to_blocked_state(state), std::memory_order_release);
         hart->sleeping.push_back(current);
     }
 
@@ -196,16 +224,49 @@ void wake(proc::Thread* thread) noexcept {
     LockGuard guard{target_cpu->lock};
 
     const auto state = thread->state(std::memory_order_acquire);
-    if(state == proc::ThreadState::Blocking) {
+    if(proc::is_blocking(state)) {
         // Early wake: the thread has not entered cpu->sleeping yet. Flipping
-        // Blocking -> Running tells sleep() to return immediately.
+        // Blocking* -> Running tells sleep() to return immediately.
         thread->set_state(proc::ThreadState::Running, std::memory_order_release);
         return;
     }
 
-    if(state == proc::ThreadState::Blocked) {
-        // Under target_cpu->lock, Blocked holds iff the thread is linked in
+    if(proc::is_blocked(state)) {
+        // Under target_cpu->lock, Blocked* holds iff the thread is linked in
         // target_cpu->sleeping, so unlinking is O(1).
+        target_cpu->sleeping.erase(thread);
+        thread->set_state(proc::ThreadState::Ready, std::memory_order_release);
+        target_cpu->ready.push_back(thread);
+    }
+}
+
+void interrupt(proc::Thread* thread, InterruptKind kind) noexcept {
+    if(thread == nullptr) {
+        return;
+    }
+
+    // Dekker store-load pair with prepare_sleep(): publish the interrupt bit
+    // with seq_cst before inspecting the thread's sleep state with seq_cst.
+    thread->set_interrupt_flag(proc::interrupt_bit(kind), std::memory_order_seq_cst);
+
+    cpu* const target_cpu = thread->hart(std::memory_order_acquire);
+    if(target_cpu == nullptr) {
+        return;
+    }
+
+    LockGuard guard{target_cpu->lock};
+
+    const auto state = thread->state(std::memory_order_seq_cst);
+    if(!proc::matches_interrupt(state, kind)) {
+        return;
+    }
+
+    if(proc::is_blocking(state)) {
+        thread->set_state(proc::ThreadState::Running, std::memory_order_release);
+        return;
+    }
+
+    if(proc::is_blocked(state)) {
         target_cpu->sleeping.erase(thread);
         thread->set_state(proc::ThreadState::Ready, std::memory_order_release);
         target_cpu->ready.push_back(thread);
