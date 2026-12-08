@@ -12,11 +12,11 @@
 // thread, local interrupts disabled, and no spinlock held: lock ownership and
 // interrupt nesting belong to the hart, not to the thread.
 //
-// `RunQueue::m_lock` (one per hart in `sched/schedule.cc`) is a strict
+// Each hart's scheduler lock (one per hart in `sched/schedule.cc`) is a strict
 // kernel-wide leaf lock: while holding it, code must never acquire any other
 // lock or call normal `LOG_*` paths. This allows blocking primitives
-// (`Primitive::m_lock -> RunQueue::m_lock`) and `Process` (`Process::m_lock ->
-// RunQueue::m_lock`) to call `wake()` / `interrupt()` while holding their own
+// (`Primitive::m_lock -> scheduler lock`) and `Process` (`Process::m_lock ->
+// scheduler lock`) to call `wake()` / `interrupt()` while holding their own
 // spinlocks.
 //
 // Blocking uses a two-phase handshake linked by a linear `SleepTicket`:
@@ -62,7 +62,6 @@ public:
     }
 
 private:
-    friend SleepTicket prepare_sleep() noexcept;
     friend SleepTicket prepare_sleep(SleepMode mode) noexcept;
     friend void sleep(SleepTicket&& ticket) noexcept;
 
@@ -93,9 +92,6 @@ void finish_switch() noexcept;
 // `start_hart()`. Lockless and assert-free so panic/stacktrace paths are safe.
 [[nodiscard]] proc::Thread* current() noexcept;
 
-// Return true iff this hart is currently running its `idle` thread.
-[[nodiscard]] bool is_idle() noexcept;
-
 // Sleep-context contract sentinel: assert that the caller runs in a non-idle
 // thread, holds no spinlock, and has local interrupts enabled. Attributes any
 // failure to the caller's `location`.
@@ -105,22 +101,21 @@ void might_sleep(std::source_location location = std::source_location::current()
 // hart and append it to its ready queue in `ThreadState::Ready`.
 void enqueue(proc::Thread* thread) noexcept;
 
-// Mark the current non-idle thread `Blocking` (uninterruptible) before
-// publishing it to a waker and return an armed `SleepTicket`. Requires local
-// interrupts disabled (which must stay disabled until `sleep()` returns) and
-// `current->state == Running`. May be called while holding a synchronization
-// primitive's spinlock; does not acquire the run-queue lock.
-[[nodiscard]] SleepTicket prepare_sleep() noexcept;
-
-// Two-phase sleep preparation with interruptibility `mode`.
+// Two-phase sleep preparation with interruptibility `mode` (defaults to
+// `Uninterruptible`), returning a linear `SleepTicket` before publishing to a
+// waker.
+//
+// Requires local interrupts disabled (kept disabled until `sleep()` returns)
+// and `current->state == Running`. May be called while holding a synchronization
+// primitive's spinlock; does not acquire the scheduler lock.
 //
 // For `Killable` / `Interruptible` modes, checks pending interrupts via a
 // Dekker store-load pair (`Blocking*` store vs `m_interrupt_flags` load). If a
-// matching interrupt is already pending, restores `Running` (under the run-queue
+// matching interrupt is already pending, restores `Running` (under the scheduler
 // lock if `Blocking*` was already published) and returns a disarmed ticket
 // without publishing the waiter. Otherwise leaves state `Blocking*` and returns
 // an armed `SleepTicket`.
-[[nodiscard]] SleepTicket prepare_sleep(SleepMode mode) noexcept;
+[[nodiscard]] SleepTicket prepare_sleep(SleepMode mode = SleepMode::Uninterruptible) noexcept;
 
 // Complete a two-phase sleep initiated by `prepare_sleep()`, consuming `ticket`.
 //

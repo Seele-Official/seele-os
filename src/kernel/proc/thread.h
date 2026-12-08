@@ -16,7 +16,6 @@
 #include "mm/addr.h"
 #include "proc/context.h"
 #include "sched/sleep_mode.h"
-#include "sched/thread_state.h"
 #include "util/list.h"
 #include "util/ref_ptr.h"
 
@@ -90,17 +89,60 @@ private:
     uint64_t m_size = 0;
 };
 
-using sched::INTERRUPT_KILL;
-using sched::INTERRUPT_SIGNAL;
-using sched::ThreadState;
-using sched::interrupt_bit;
-using sched::interrupt_mask;
-using sched::is_blocked;
-using sched::is_blocking;
-using sched::matches_interrupt;
-using sched::thread_state_name;
-using sched::to_blocked_state;
-using sched::to_blocking_state;
+// Sentinel for a thread that has not been bound to any hart's run queue yet.
+inline constexpr uint64_t UNBOUND_HART = ~uint64_t{0};
+
+// Explicit scheduler lifecycle of a thread.
+//
+// `Blocking*` states are two-phase sleep intermediate states set by
+// `sched::prepare_sleep()` while local interrupts are disabled, before the
+// thread exposes itself to a waker. A concurrent `sched::wake()` or matching
+// `sched::interrupt()` that arrives before `sched::sleep()` acquires the
+// target hart's lock flips `Blocking*` back to `Running`, so `sched::sleep()`
+// returns immediately without losing the wake. Stored as uint32_t so RV64A word
+// atomics operate natively without sub-word masking loops.
+enum class ThreadState : uint32_t {
+    Created,                // newly allocated; attached to process, not yet enqueued
+    Ready,                  // runnable on its bound hart (in `ready`, or parked idle)
+    Running,                // executing on its bound hart (`sched::current() == this`)
+    Blocking,               // preparing uninterruptible sleep with local interrupts disabled
+    BlockingKillable,       // preparing killable sleep with local interrupts disabled
+    BlockingInterruptible,  // preparing interruptible sleep with local interrupts disabled
+    Blocked,                // parked in `sleeping` until woken by resource
+    BlockedKillable,        // parked in `sleeping` until woken by resource or Kill
+    BlockedInterruptible,   // parked in `sleeping` until woken by resource, Signal, or Kill
+    Exiting,                // retired or cancelled; awaiting immediate destruction
+};
+
+inline constexpr uint32_t INTERRUPT_SIGNAL = 1u << 0;
+inline constexpr uint32_t INTERRUPT_KILL = 1u << 1;
+
+[[nodiscard]] constexpr uint32_t interrupt_mask(sched::SleepMode mode) noexcept {
+    switch(mode) {
+        case sched::SleepMode::Uninterruptible: return 0;
+        case sched::SleepMode::Killable: return INTERRUPT_KILL;
+        case sched::SleepMode::Interruptible: return INTERRUPT_SIGNAL | INTERRUPT_KILL;
+    }
+    return 0;
+}
+
+[[nodiscard]] constexpr ThreadState to_blocking_state(sched::SleepMode mode) noexcept {
+    switch(mode) {
+        case sched::SleepMode::Uninterruptible: return ThreadState::Blocking;
+        case sched::SleepMode::Killable: return ThreadState::BlockingKillable;
+        case sched::SleepMode::Interruptible: return ThreadState::BlockingInterruptible;
+    }
+    return ThreadState::Blocking;
+}
+
+[[nodiscard]] constexpr ThreadState to_blocked_state(ThreadState state) noexcept {
+    switch(state) {
+        case ThreadState::Blocking: return ThreadState::Blocked;
+        case ThreadState::BlockingKillable: return ThreadState::BlockedKillable;
+        case ThreadState::BlockingInterruptible: return ThreadState::BlockedInterruptible;
+        default: return ThreadState::Blocked;
+    }
+}
 
 // One schedulable execution context within a `Process`.
 //
@@ -109,7 +151,7 @@ using sched::to_blocking_state;
 // U-mode via the initial `trap::trap_frame` at the top of `m_kstack`.
 //
 // A thread can reside simultaneously in a scheduler queue (`SchedList`, owned
-// by its bound hart's `RunQueue`) and in its owning process's thread list
+// by its bound hart's scheduler) and in its owning process's thread list
 // (`ProcList`).
 class Thread {
 public:
@@ -159,7 +201,7 @@ public:
         return m_entry;
     }
 
-    // Scheduler state transitions (used by `sched::` and `kmain` idle handoff).
+    // Scheduler state transitions (used by `sched::`).
     void set_state(ThreadState next, std::memory_order order = std::memory_order_release) noexcept {
         m_state.store(next, order);
     }
@@ -211,7 +253,7 @@ private:
     void (*m_entry)() = nullptr;
     std::atomic<ThreadState> m_state{ThreadState::Created};
     std::atomic<uint32_t> m_interrupt_flags{0};
-    std::atomic<uint64_t> m_bound_hart{sched::UNBOUND_HART};
+    std::atomic<uint64_t> m_bound_hart{UNBOUND_HART};
     IntrusiveLink<Thread> m_sched_link{};
     IntrusiveLink<Thread> m_proc_link{};
 

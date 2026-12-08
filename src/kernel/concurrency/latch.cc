@@ -65,7 +65,7 @@ bool Latch::wait_impl(sched::SleepMode mode) noexcept {
     const proc::Thread* const self = sched::current();
     bool ready = false;
 
-    const auto status = m_waiters.wait(
+    m_waiters.wait(
         m_lock,
         mode,
         [&]() noexcept {
@@ -80,9 +80,6 @@ bool Latch::wait_impl(sched::SleepMode mode) noexcept {
             ready = complete_latch_wait(*self, m_count, mode, completed, "latch: wait()");
         });
 
-    if(status == WaitQueue::WaitStatus::PreInterrupted) {
-        return false;
-    }
     return ready;
 }
 
@@ -103,7 +100,7 @@ bool Latch::arrive_and_wait_impl(uint64_t n, sched::SleepMode mode) noexcept {
     const proc::Thread* const self = sched::current();
     bool ready = false;
 
-    const auto status = m_waiters.wait(
+    m_waiters.wait(
         m_lock,
         mode,
         [&]() noexcept {
@@ -124,8 +121,5 @@ bool Latch::arrive_and_wait_impl(uint64_t n, sched::SleepMode mode) noexcept {
                 complete_latch_wait(*self, m_count, mode, completed, "latch: arrive_and_wait()");
         });
 
-    if(status == WaitQueue::WaitStatus::PreInterrupted) {
-        return false;
-    }
     return ready;
 }

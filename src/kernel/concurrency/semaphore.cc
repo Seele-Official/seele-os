@@ -24,7 +24,7 @@ bool Semaphore::acquire_impl(sched::SleepMode mode) noexcept {
     const proc::Thread* const self = sched::current();
     bool acquired = false;
 
-    const auto status = m_waiters.wait(
+    m_waiters.wait(
         m_lock,
         mode,
         [&]() noexcept {
@@ -57,9 +57,6 @@ bool Semaphore::acquire_impl(sched::SleepMode mode) noexcept {
             acquired = false;
         });
 
-    if(status == WaitQueue::WaitStatus::PreInterrupted) {
-        return false;
-    }
     return acquired;
 }
 

@@ -1,15 +1,9 @@
 #include "concurrency/wait_queue.h"
 
 #include "panic.h"
-#include "riscv.h"
 #include "sched/schedule.h"
 
 sched::SleepTicket WaitQueue::prepare_wait(waiter& entry, sched::SleepMode mode) noexcept {
-    SEELE_ASSERT(!riscv::is_intr_on(), "WaitQueue::prepare_wait() with interrupts enabled");
-    SEELE_ASSERT(entry.next == nullptr && entry.prev == nullptr,
-                 "WaitQueue::prepare_wait(): waiter is already linked");
-
-    entry.woken = false;
     // Mark Blocking* before exposing `entry` on the queue so any concurrent
     // waker that acquires the enclosing lock observes Blocking* (or Blocked*),
     // never Running.

@@ -9,7 +9,7 @@
 //     concurrent multi-chunk writes. Interrupt-driven mode is mandatory:
 //     probe() panics if no usable IRQ line can be attached.
 //   - `trap::ExternalHandler`: services RX/TX interrupts and wakes blocked
-//     `CharDevice` callers directly under `m_lock` (`m_lock -> RunQueue::m_lock`).
+//     `CharDevice` callers directly under `m_lock` (`m_lock -> scheduler lock`).
 //
 // Uses the shared stateless 16550 port helper (platform/ns16550_hw.h) for
 // register I/O and setup.

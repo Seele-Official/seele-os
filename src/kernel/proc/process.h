@@ -17,7 +17,7 @@
 //   (no unstarted `Created` user threads sit in `m_threads`), preventing any
 //   reference cycle between `Process` and `Thread`.
 //
-// Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> `sched::RunQueue` lock.
+// Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> per-hart scheduler lock.
 // `HandleTable::m_lock` is a strict leaf lock (never nests with other locks or
 // drops references while held). `Latch::m_lock` and memory/page-table/handle
 // reclamation always run outside `Process::m_lock`.

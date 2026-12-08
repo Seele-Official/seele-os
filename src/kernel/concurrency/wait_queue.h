@@ -13,7 +13,7 @@
 // protect both its condition state and its WaitQueue so condition checking and
 // enqueueing are atomic. Wakers must unlink waiters (pop_one / wake_one /
 // wake_all) and call sched::wake() WHILE holding that lock (`Primitive::m_lock
-// -> RunQueue::m_lock`, where `RunQueue::m_lock` is a strict leaf lock).
+// -> scheduler lock`, where the per-hart scheduler lock is a strict leaf lock).
 
 #include <cstddef>
 #include <cstdint>
@@ -80,12 +80,11 @@ public:
     //
     // Caller must enter with local interrupts enabled and no spinlock held.
     template <typename ShouldWait, typename OnWake>
-    [[nodiscard]] WaitStatus
-        wait(Spinlock& lock,
-             sched::SleepMode mode,
-             ShouldWait&& should_wait,
-             OnWake&& on_wake,
-             std::source_location location = std::source_location::current()) noexcept {
+    WaitStatus wait(Spinlock& lock,
+                    sched::SleepMode mode,
+                    ShouldWait&& should_wait,
+                    OnWake&& on_wake,
+                    std::source_location location = std::source_location::current()) noexcept {
         sched::might_sleep(location);
         waiter entry{};
         IntrGuard intr_guard{};

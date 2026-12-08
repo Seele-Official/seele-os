@@ -93,6 +93,63 @@ public:
         return m_slots[cpu_id].value;
     }
 
+    // Return the dense cpuid of `item`, which must reside in one of this
+    // container's slots. Computes the slot index from the byte offset against
+    // `&m_slots[0].value`, so it requires neither standard-layout nor per-slot
+    // id storage.
+    [[nodiscard]] uint64_t index_of(const T& item) const noexcept {
+        const auto base = reinterpret_cast<uintptr_t>(&m_slots[0].value);
+        const auto addr = reinterpret_cast<uintptr_t>(&item);
+        SEELE_ASSERT(addr >= base, "PerHart::index_of(): pointer before array");
+        const uintptr_t offset = addr - base;
+        SEELE_ASSERT(offset % sizeof(slot) == 0, "PerHart::index_of(): misaligned slot pointer");
+        const uint64_t idx = static_cast<uint64_t>(offset / sizeof(slot));
+        SEELE_ASSERT(idx < MAX_HARTS, "PerHart::index_of(): pointer past array");
+        return idx;
+    }
+
 private:
     slot m_slots[MAX_HARTS]{};
+};
+
+// CRTP base for a module-private per-hart singleton backed by `PerHart<Derived>`.
+//
+// Exposes `Derived::local()` and `Derived::at(cpu_id)` without a separate global
+// container object, and provides `slot_cpuid()` via address offset against the
+// backing array (zero extra member storage under EBO, and zero `.data` promotion
+// for zero-initialized types). Derived classes should make their constructor
+// private and befriend `PerHart<Derived>` so instances can only exist inside the
+// per-hart array (keeping their destructor public so `is_trivially_destructible`
+// remains true).
+template <typename Derived>
+class PerHartSingleton {
+    // Nested struct defers instantiating `PerHart<Derived>` until `Derived` is
+    // complete (when `local()`, `at()`, or `slot_cpuid()` is instantiated).
+    struct Storage {
+        static inline constinit PerHart<Derived> instance{};
+    };
+
+public:
+    PerHartSingleton(const PerHartSingleton&) = delete;
+    PerHartSingleton& operator= (const PerHartSingleton&) = delete;
+    PerHartSingleton(PerHartSingleton&&) = delete;
+    PerHartSingleton& operator= (PerHartSingleton&&) = delete;
+
+    [[nodiscard]] static Derived& local() noexcept {
+        return Storage::instance.local();
+    }
+
+    [[nodiscard]] static Derived& at(uint64_t cpu_id) noexcept {
+        return Storage::instance.at(cpu_id);
+    }
+
+protected:
+    constexpr PerHartSingleton() noexcept = default;
+    ~PerHartSingleton() noexcept = default;
+
+    // Return the dense cpuid of the slot that owns `*this` (distinct from
+    // global `::cpuid()`, which returns the currently executing hart).
+    [[nodiscard]] uint64_t slot_cpuid() const noexcept {
+        return Storage::instance.index_of(*static_cast<const Derived*>(this));
+    }
 };
