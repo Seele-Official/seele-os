@@ -2,7 +2,7 @@
 
 本文说明环境准备、构建与测试工作流、freestanding ABI 验证以及故障诊断实操。最快上手见 [README.md](../README.md)；全部 Pixi 任务、构建选项默认值与编译标志分别以 [pixi.toml](../pixi.toml)、[cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 与 [CMakeLists.txt](../CMakeLists.txt) 为唯一真源。
 
-## 1. 环境与工具链
+## 环境与工具链
 
 - **平台要求**：Linux x86-64（宿主机 glibc ≥ 2.28），Pixi 版本要求见 [pixi.toml](../pixi.toml)。
 - **统一入口**：所有依赖（含来自 `https://prefix.dev/seele-official/seele-os-toolchain` 的 RISC-V GCC 与 freestanding libstdc++ 头文件）均由 Pixi 管理。**始终通过 `pixi run` 调用构建、测试、格式化与交叉工具**，不直接调用宿主机二进制。
@@ -18,7 +18,7 @@ pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx
 pixi install
 ```
 
-## 2. 构建、运行与测试
+## 构建、运行与测试
 
 ### 常用任务
 
@@ -38,8 +38,8 @@ pixi run clean <buildDir>          # 递归删除指定构建目录（谨慎确�
 
 使用说明：
 
-- **参数与缓存**：`configure` / `build` 接受 `[buildDir] [preset]`（可用 preset 见 [CMakePresets.json](../CMakePresets.json)）；`configure` 在目标目录已存在 `CMakeCache.txt` 时跳过重配，修改缓存变量须显式调用 `pixi run cmake`。
-- **磁盘副作用**：`qemu`、`test-kernel` 与 `disk` 均会覆盖 `<buildDir>/disk.img`（1 MiB virtio-blk 测试盘），请勿存放持久数据。
+- **参数与缓存**：`configure` / `build` 接受 `[buildDir] [preset]`（可用 preset 见 [CMakePresets.json](../CMakePresets.json)）；`configure` 在目标目录已存在 `CMakeCache.txt` 时跳过重配，因此对已配置目录传入不同 preset 会被静默忽略（应换用新的 `buildDir` 或先 `pixi run clean <buildDir>`），修改缓存变量须显式调用 `pixi run cmake`。
+- **磁盘副作用**：`qemu`、`test-kernel` 与 `disk` 均会覆盖 `<buildDir>/disk.img`（1 MiB virtio-blk 测试盘，当前仅用于设备发现，内核尚不读写），请勿存放持久数据。
 - **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios none`、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖 QEMU 路径）。shell 中执行 `poweroff` 可正常关机退出；因未启用 monitor multiplexer 且 `Ctrl-C` 仅取消当前输入行，若内核卡死请在另一终端确认本次启动的 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
 
 ### Debug 构建与参数覆写
@@ -54,17 +54,19 @@ pixi run qemu 1 build-debug
 
 内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）：
 
+覆写值会持久写入该目录的 CMake 缓存，后续构建持续生效；建议使用独立构建目录，避免污染默认 `build/`：
+
 ```bash
-pixi run cmake --preset qemu-virt -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
-pixi run build
+pixi run cmake --preset qemu-virt -B build-custom -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
+pixi run build build-custom
 ```
 
 ### 两套测试的定位
 
 - **宿主机单测（`test-host`）**：基于 GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件 CSR 解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过 [panic_stub.cc](../src/tests/host/panic_stub.cc) 将 `panic` 转为 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
-- **内核态自检（`test-kernel`）**：`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
+- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），与默认 Release 构建的优化级别和日志阈值不同。`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
-## 3. Freestanding ABI 与构建流水线
+## Freestanding ABI 与构建流水线
 
 - **硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic；局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象，`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
@@ -83,13 +85,15 @@ pixi run build
 ```bash
 pixi run build
 pixi run riscv64-unknown-elf-nm -u build/kernel.elf build/user/*.elf
+# build-debug 须先以 Debug 配置；否则 configure 会按默认 preset 生成 Release 构建
+pixi run cmake --preset qemu-virt -B build-debug -DCMAKE_BUILD_TYPE=Debug
 pixi run build build-debug
 pixi run riscv64-unknown-elf-nm -u build-debug/kernel.elf build-debug/user/*.elf
 ```
 
 3. 在 QEMU 中实际运行并覆盖相关路径。
 
-## 4. 调试与诊断实操
+## 调试与诊断实操
 
 断言宏与 panic 语义见 [panic.h](../src/kernel/panic.h)，日志与格式串检查见 [console.h](../src/kernel/console.h) 与 [src/util/format.h](../src/util/format.h)，帧指针栈回溯见 [stacktrace.cc](../src/kernel/stacktrace.cc)。
 
@@ -110,4 +114,4 @@ pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x8000019a
 - **仅见 `abort() called`**：多为 Debug 下 `_GLIBCXX_ASSERTIONS` 触发（如空 `optional`/`expected`），从回溯 `#0` 向上定位调用点。
 - **栈回溯提前截断**：仅回溯当前线程栈（或建线程前的本 hart 启动栈），遇到汇编入口、无标准序言函数、尾调用、`switch_thread()` 或 `s0 = 0`（用户态边界）会自然截断。
 - **输出交织或缺失**：检查是否发生多 hart 并发 panic（`console::enter_panic()` 仅屏蔽常规日志，多核同时走无锁紧急通道可能交织）。
-- **链接或启动异常**：按第 3 节检查 `nm -u`、`.init_array` 构造期是否过早访问堆，以及 [architecture.md](architecture.md) 中的汇编偏移与启动顺序约束。
+- **链接或启动异常**：按上文“新增运行时依赖验证流程”检查 `nm -u`、`.init_array` 构造期是否过早访问堆，以及 [architecture.md](architecture.md) 中的汇编偏移与启动顺序约束。

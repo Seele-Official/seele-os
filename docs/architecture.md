@@ -5,7 +5,7 @@
 ## 设计原则
 
 - **自主完成 M-mode 引导**：QEMU 以 `-bios none` 启动，内核自行配置 PMP、trap 委托、计数器访问与 Sstc，经 `mret` 进入 S-mode。
-- **freestanding 运行时**：不链接宿主 libc、libstdc++、libgcc 或 CRT，仅使用工具链提供的 freestanding 头文件与仓库自带运行时符号。
+- **freestanding 运行时**：不链接宿主运行时，仅使用工具链 freestanding 头文件与仓库自带运行时符号；编译约束与运行时归属见 [build.md](build.md)。
 - **启动期建立静态拓扑**：内存区域、设备、平台表、系统进程与初始线程均在启动期建立；运行期支持内核堆按需增长以及用户进程/线程的创建与退出即时回收。
 - **固定容量与显式失败**：平台表采用构建期固定容量（见 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake)）；发现阶段超限时告警并截断，注册接口返回失败，页表或线程栈等关键资源耗尽时 panic。
 
@@ -46,7 +46,7 @@ util + libc + cxx + user/crt          共享 freestanding 工具与运行时
 | 早期发现       | 清 `.bss`、`cxx::init()` 执行 `.init_array`；`platform::init()` 绑定 DTB、尽力挂接 early console 并枚举拓扑与设备                                        | DTB、内存表与设备资源表只读就绪；early console 可输出    |
 | 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                                                      | 物理页可分配，共享内核根项冻结，高位堆与内核栈窗口可用   |
 | 内核对象与驱动 | `proc::init()` 建立 `PID 0` 系统进程并创建 `idle`；`driver::probe_all()` 按 `Core → Device → Late` 探测并挂接正式外设                                    | 外部中断、正式串口与关机设备就绪                         |
-| 初始线程与发布 | 默认构建在存在活跃 `CharDevice` 时加载 `#embed` 的 `shell`（测试构建入队 `ktest`）；release 发布 `g_started` 并切入 `idle()`                             | secondary 可继续启动；boot 上下文不再恢复                |
+| 初始线程与发布 | 默认构建在存在活跃 `CharDevice` 时加载 `#embed` 的 `shell`（测试构建入队 `ktest`）；以 release 内存序发布 `g_started` 并切入 `idle()`                    | secondary 可继续启动；boot 上下文不再恢复                |
 
 ### secondary hart（原子分配稠密 `cpuid = 1, 2, ...`）
 
@@ -96,5 +96,5 @@ secondary 完成 M-mode 交接后 acquire 等待 `g_started`，随后直接启�
 
 - **硬件与中断**：仅面向 QEMU `virt`，boot hart 固定为硬件 hart 0；PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁；virtio 等外设仅完成发现，尚无块设备驱动。
 - **内存管理**：无跨 hart TLB shootdown、无按需分页、无栈溢出恢复；内核堆仅支持 ≤ 1024 字节且不归还数据页，物理页分配器无引用计数或重复释放检测。
-- **进程与调度**：支持多用户线程、基于 trap 边界的协同退出、`Uninterruptible` / `Killable` / `Interruptible` 睡眠与阻塞打断（覆盖 `WaitQueue`、`Mutex`、`Semaphore`、`Latch`、`Process::wait_*` 与 `CharDevice`/`Ns16550`），以及基于每进程句柄表的最小进程/线程系统调用（`spawn`/`open_process`/`wait`/`kill`/`close`/`proc_list`/`thread_create`/`exit`/`sched_yield`/`getpid`/`gettid`）；尚无 POSIX 信号、睡眠超时、文件系统、统一流/文件句柄表、命令行 `argv` 传参、`fork`/`exec`、优先级、跨 hart 调度迁移或唤醒 IPI；上下文切换不保存/恢复浮点寄存器。
-- **设备与诊断**：平台表与驱动 arena 为固定容量，不支持设备卸载或热插拔；日志无级别过滤，默认构建 panic 后仅停住当前 hart（无内核转储或跨特权级用户栈回溯）。
+- **进程与调度**：支持多用户线程、基于 trap 边界的协同退出、`Uninterruptible` / `Killable` / `Interruptible` 睡眠与阻塞打断（覆盖 `WaitQueue`、`Mutex`、`Semaphore`、`Latch`、`Process::wait_*` 与 `CharDevice`/`Ns16550`），以及基于每进程句柄表的最小控制台 I/O、进程/线程管理与关机系统调用（完整列表见 [syscall_table.h](../src/uapi/syscall_table.h)）；尚无 POSIX 信号、睡眠超时、文件系统、统一流/文件句柄表、命令行 `argv` 传参、`fork`/`exec`、优先级、跨 hart 调度迁移或唤醒 IPI；上下文切换不保存/恢复浮点寄存器。
+- **设备与诊断**：平台表与驱动 arena 为固定容量，不支持设备卸载或热插拔；日志级别仅支持编译期过滤（`SEELE_LOG_LEVEL`），无运行期调整；默认构建 panic 后仅停住当前 hart（无内核转储或跨特权级用户栈回溯）。

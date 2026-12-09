@@ -17,10 +17,10 @@
 
 默认遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)（RAII、值语义、`enum class`、显式初始化与转换、`constexpr`/`static_assert`、`[[nodiscard]]`/`noexcept`、头文件自包含等）。以下仅列出本内核在 freestanding 环境下的偏离与补充约束：
 
-- **无异常、无 RTTI**：内核以 `-fno-exceptions -fno-rtti` 编译且无宿主运行时，禁用异常、`dynamic_cast` 与 `typeid`。可恢复错误通过返回值、`std::optional` 或 `std::expected` 显式表达，不依赖 `abort()` 或终止路径做错误处理。
+- **无异常、无 RTTI**：编译约束见 [构建、测试与调试](build.md)；代码中不使用 `throw`/`try`、`dynamic_cast` 与 `typeid`。可恢复错误通过返回值、`std::optional` 或 `std::expected` 显式表达，不依赖 `abort()` 或终止路径做错误处理。
 - **错误处理分界**：内核不变量违反与调用方契约错误使用 `SEELE_ASSERT`/`panic`；可恢复的资源/分配失败返回失败值并明确是否留下部分修改，不静默修正非法输入。
 - **静态存储优先与显式所有权**：内核生命周期对象优先使用静态存储或静态 arena（placement new），避免为永久对象分配堆页；裸指针不隐含所有权，新增动态资源必须明确释放者与生命周期。
-- **锁与并发**：锁优先使用 RAII（`Spinlock` + `LockGuard`），局部关中断区间使用 `IntrGuard`，避免手写配对的 `sstatus.SIE` 开关；**禁止持自旋锁调用 `sleep()`、`schedule()` 或 `yield()`**，详细契约见 [系统架构](architecture.md) 与 [schedule.h](../src/kernel/sched/schedule.h)。`std::atomic` 显式指定内存序并说明同步意图。
+- **锁与并发**：锁优先使用 RAII（`Spinlock` + `LockGuard`），局部关中断区间使用 `IntrGuard`，避免手写配对的 `sstatus.SIE` 开关；锁序与睡眠/调度前提（如禁止持自旋锁睡眠或调度）见 [系统架构](architecture.md) 与 [schedule.h](../src/kernel/sched/schedule.h)。`std::atomic` 显式指定内存序并说明同步意图。
 - **强类型地址与段约束**：物理/虚拟地址统一使用 `Paddr`/`Vaddr`，经由 [addr.h](../src/kernel/mm/addr.h) 与 [vm.h](../src/kernel/mm/vm.h) 边界函数转换，不以裸整数替代。
 
 ## 注释
@@ -44,6 +44,6 @@
 ## 提交前
 
 - **格式化**：统一运行 `pixi run format`（覆盖 C/C++、TS、Markdown、JSON、YAML 及基础文本）；未跟踪文件用 `pixi run pre-commit run --files <files>`。
-- **代码变更**：至少构建 Release 并在 QEMU 中验证受影响路径；涉及 ABI/libc/运行时或布局/并发不变量时，补跑 Debug 构建、核对 `nm -u` 输出及多 hart 启动（步骤见 [构建、测试与调试](build.md)）。
-- **纯文档变更**：核对引用的命令、默认值、相对链接及格式化结果，不必机械重编译内核。
+- **代码变更**：至少运行 `pixi run build` 与 `pixi run test`（或针对性的 `test-host`/`test-kernel`），涉及 shell 或启动路径时在 QEMU 中交互验证；涉及 ABI/libc/运行时时补跑 Debug 构建并核对 `nm -u`，涉及布局时新增/更新 `static_assert` 并跑 Debug 构建，涉及多 hart 共享状态或锁时跑 4 hart `test-kernel` 或 `pixi run qemu 4`（步骤见 [构建、测试与调试](build.md)）。
+- **纯文档变更**：对照 [pixi.toml](../pixi.toml) 核对引用的任务与参数，核对默认值、路径与相对链接是否存在及格式化结果，不必机械重编译内核。
 - **说明变更与边界**：提交/交接时明确写出改动、已执行的验证及未覆盖路径，不把“编译通过”当作功能验证。
