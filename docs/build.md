@@ -1,11 +1,11 @@
 # 构建、测试与调试
 
-本文说明环境准备、构建与测试工作流、freestanding ABI 验证以及故障诊断实操。最快上手见 [README.md](../README.md)；全部 Pixi 任务、构建选项默认值与编译标志分别以 [pixi.toml](../pixi.toml)、[cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 与 [CMakeLists.txt](../CMakeLists.txt) 为唯一真源。
+本文说明环境准备、构建与测试工作流、freestanding ABI 验证以及故障诊断实操。
 
 ## 环境与工具链
 
 - **平台要求**：Linux x86-64（宿主机 glibc ≥ 2.28），Pixi 版本要求见 [pixi.toml](../pixi.toml)。
-- **统一入口**：所有依赖（含来自 `https://prefix.dev/seele-official/seele-os-toolchain` 的 RISC-V GCC 与 freestanding libstdc++ 头文件）均由 Pixi 管理。**始终通过 `pixi run` 调用构建、测试、格式化与交叉工具**，不直接调用宿主机二进制。
+- **统一入口**：所有依赖均由 Pixi 管理。**始终通过 `pixi run` 调用构建、测试、格式化与交叉工具**，不直接调用宿主机二进制。
 
 ```bash
 pixi install
