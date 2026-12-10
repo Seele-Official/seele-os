@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <source_location>
 
 #include "panic.h"
 #include "concurrency/lock_guard.h"
@@ -9,22 +10,23 @@
 
 namespace {
 
-[[nodiscard]] bool complete_latch_wait(const proc::Thread& self,
-                                       uint64_t count,
-                                       sched::SleepMode mode,
-                                       bool completed,
-                                       const char* caller) noexcept {
+[[nodiscard]] bool
+    complete_latch_wait(const proc::Thread& self,
+                        uint64_t count,
+                        sched::SleepMode mode,
+                        bool completed,
+                        std::source_location location = std::source_location::current()) noexcept {
     if(completed) {
-        SEELE_ASSERT(count == 0, "latch: woken waiter observed non-zero count");
+        SEELE_ASSERT_AT(location, count == 0, "latch: woken waiter observed non-zero count");
         return true;
     }
 
-    SEELE_ASSERT(mode != sched::SleepMode::Uninterruptible,
-                 "{}: uninterruptible wait returned before completion",
-                 caller);
-    SEELE_ASSERT(self.has_pending_interrupt(mode, std::memory_order_acquire),
-                 "{}: interrupted wait returned without pending interrupt",
-                 caller);
+    SEELE_ASSERT_AT(location,
+                    mode != sched::SleepMode::Uninterruptible,
+                    "latch: uninterruptible wait returned before completion");
+    SEELE_ASSERT_AT(location,
+                    self.has_pending_interrupt(mode, std::memory_order_acquire),
+                    "latch: interrupted wait returned without pending interrupt");
     return false;
 }
 
@@ -77,7 +79,7 @@ bool Latch::wait_impl(sched::SleepMode mode) noexcept {
             return true;
         },
         [&](bool completed) noexcept {
-            ready = complete_latch_wait(*self, m_count, mode, completed, "latch: wait()");
+            ready = complete_latch_wait(*self, m_count, mode, completed);
         });
 
     return ready;
@@ -117,8 +119,7 @@ bool Latch::arrive_and_wait_impl(uint64_t n, sched::SleepMode mode) noexcept {
             return true;
         },
         [&](bool completed) noexcept {
-            ready =
-                complete_latch_wait(*self, m_count, mode, completed, "latch: arrive_and_wait()");
+            ready = complete_latch_wait(*self, m_count, mode, completed);
         });
 
     return ready;

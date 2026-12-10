@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <source_location>
 
 #include "hart.h"
 #include "panic.h"
@@ -160,7 +161,7 @@ public:
     }
 
     [[nodiscard]] bool prepare_sleep(SleepMode mode) noexcept {
-        proc::Thread* const cur = require_current("sched::prepare_sleep()", false);
+        proc::Thread* const cur = require_current(false);
         SEELE_ASSERT(cur->state(std::memory_order_relaxed) == ThreadState::Running,
                      "sched::prepare_sleep(): current thread is not running (state={})",
                      thread_state_name(cur->state(std::memory_order_relaxed)));
@@ -192,7 +193,7 @@ public:
 
     [[nodiscard]] switch_plan commit_sleep() noexcept {
         LockGuard guard{m_lock};
-        proc::Thread* const cur = require_current("sched::sleep()", false);
+        proc::Thread* const cur = require_current(false);
 
         const auto state = cur->state(std::memory_order_acquire);
         if(state == ThreadState::Running) {
@@ -202,7 +203,7 @@ public:
                      "sched::sleep() requires prepare_sleep() (state={})",
                      thread_state_name(state));
 
-        proc::Thread* const next = pick_next_locked(cur, true, "sched::sleep()");
+        proc::Thread* const next = pick_next_locked(cur, true);
         cur->set_state(to_blocked_state(state), std::memory_order_release);
         m_sleeping.push_back(cur);
         return {cur, next};
@@ -210,13 +211,13 @@ public:
 
     [[nodiscard]] switch_plan commit_reschedule() noexcept {
         LockGuard guard{m_lock};
-        proc::Thread* const cur = require_current("sched::schedule()", true);
+        proc::Thread* const cur = require_current(true);
 
         SEELE_ASSERT(cur->state(std::memory_order_acquire) == ThreadState::Running,
                      "sched::schedule(): current thread is not running (state={})",
                      thread_state_name(cur->state(std::memory_order_relaxed)));
 
-        proc::Thread* const next = pick_next_locked(cur, false, "sched::schedule()");
+        proc::Thread* const next = pick_next_locked(cur, false);
         if(next == nullptr) {
             return {};
         }
@@ -230,7 +231,7 @@ public:
 
     [[nodiscard]] switch_plan commit_exit() noexcept {
         LockGuard guard{m_lock};
-        proc::Thread* const cur = require_current("sched::exit_current()", false);
+        proc::Thread* const cur = require_current(false);
 
         SEELE_ASSERT(cur->state(std::memory_order_acquire) == ThreadState::Running,
                      "sched::exit_current(): current thread is not running (state={})",
@@ -239,7 +240,7 @@ public:
                      "sched::exit_current(): previous dying thread was not reaped");
 
         cur->set_state(ThreadState::Exiting, std::memory_order_release);
-        proc::Thread* const next = pick_next_locked(cur, true, "sched::exit_current()");
+        proc::Thread* const next = pick_next_locked(cur, true);
         m_dying = cur;
         return {cur, next};
     }
@@ -276,19 +277,24 @@ public:
 private:
     constexpr HartScheduler() noexcept = default;
 
-    proc::Thread* require_current(const char* caller, bool allow_idle) const noexcept {
+    proc::Thread* require_current(
+        bool allow_idle,
+        std::source_location location = std::source_location::current()) const noexcept {
         proc::Thread* const cur = m_current;
-        SEELE_ASSERT(cur != nullptr, "{}: without a current thread", caller);
-        SEELE_ASSERT(allow_idle || cur != m_idle, "{}: called from the idle thread", caller);
-        SEELE_ASSERT(cur->bound_hart(std::memory_order_relaxed) == slot_cpuid(),
-                     "{}: current thread does not belong to this hart",
-                     caller);
+        SEELE_ASSERT_AT(location, cur != nullptr, "sched: without a current thread");
+        SEELE_ASSERT_AT(location,
+                        allow_idle || cur != m_idle,
+                        "sched: called from the idle thread");
+        SEELE_ASSERT_AT(location,
+                        cur->bound_hart(std::memory_order_relaxed) == slot_cpuid(),
+                        "sched: current thread does not belong to this hart");
         return cur;
     }
 
-    proc::Thread* pick_next_locked(proc::Thread* cur,
-                                   bool fallback_to_idle,
-                                   const char* caller) noexcept {
+    proc::Thread*
+        pick_next_locked(proc::Thread* cur,
+                         bool fallback_to_idle,
+                         std::source_location location = std::source_location::current()) noexcept {
         proc::Thread* next = m_ready.pick_next();
         if(next == nullptr) {
             if(!fallback_to_idle) {
@@ -296,11 +302,11 @@ private:
             }
             next = m_idle;
         }
-        SEELE_ASSERT(next != cur, "{}: current thread was already ready", caller);
-        SEELE_ASSERT(next->state(std::memory_order_acquire) == ThreadState::Ready,
-                     "{}: next thread is not ready (state={})",
-                     caller,
-                     thread_state_name(next->state(std::memory_order_relaxed)));
+        SEELE_ASSERT_AT(location, next != cur, "sched: current thread was already ready");
+        SEELE_ASSERT_AT(location,
+                        next->state(std::memory_order_acquire) == ThreadState::Ready,
+                        "sched: next thread is not ready (state={})",
+                        thread_state_name(next->state(std::memory_order_relaxed)));
 
         next->set_state(ThreadState::Running, std::memory_order_release);
         m_current = next;
@@ -331,9 +337,10 @@ private:
 static_assert(UNBOUND_HART >= MAX_HARTS,
               "UNBOUND_HART must not collide with any valid dense cpuid");
 
-void require_switch_preconditions(const char* caller) noexcept {
-    SEELE_ASSERT(!is_intr_on(), "{}: interruptible", caller);
-    SEELE_ASSERT(Spinlock::held_depth() == 0, "{}: spinlock", caller);
+void require_switch_preconditions(
+    std::source_location location = std::source_location::current()) noexcept {
+    SEELE_ASSERT_AT(location, !is_intr_on(), "sched: interruptible");
+    SEELE_ASSERT_AT(location, Spinlock::held_depth() == 0, "sched: spinlock");
 }
 
 // Switch `satp` whenever `current` and `next` belong to different processes
@@ -354,7 +361,7 @@ void switch_to(proc::Thread& current, proc::Thread& next) noexcept {
 // Shared path for timer/external preemption and voluntary yield(). Idle stays
 // outside the ready set and only runs when there is no ready work.
 void reschedule() noexcept {
-    require_switch_preconditions("sched::schedule()");
+    require_switch_preconditions();
     HartScheduler& sched = HartScheduler::local();
 
     while(true) {
@@ -379,7 +386,7 @@ void reschedule() noexcept {
 
 [[noreturn]] void start_hart(proc::Thread* idle_thread) noexcept {
     SEELE_ASSERT(idle_thread != nullptr, "sched::start_hart(nullptr)");
-    require_switch_preconditions("sched::start_hart()");
+    require_switch_preconditions();
 
     HartScheduler::local().bind_idle(*idle_thread);
 
@@ -391,7 +398,7 @@ void reschedule() noexcept {
 }
 
 void finish_switch() noexcept {
-    require_switch_preconditions("sched::finish_switch()");
+    require_switch_preconditions();
     if(proc::Thread* const dead = HartScheduler::local().take_dying()) {
         proc::reap_thread(dead);
     }
@@ -404,24 +411,12 @@ proc::Thread* current() noexcept {
 void might_sleep(std::source_location location) noexcept {
     const HartScheduler& sched = HartScheduler::local();
     const proc::Thread* const cur = sched.current();
-    if(cur == nullptr) {
-        debug::assert_fail(location,
-                           "sched::current() != nullptr",
-                           "might_sleep() without a current thread");
-    }
-    if(sched.is_idle(*cur)) {
-        debug::assert_fail(location, "cur != idle", "might_sleep() from the idle thread");
-    }
-    if(Spinlock::held_depth() != 0) {
-        debug::assert_fail(location,
-                           "Spinlock::held_depth() == 0",
-                           "might_sleep() while holding a spinlock");
-    }
-    if(!is_intr_on()) {
-        debug::assert_fail(location,
-                           "riscv::is_intr_on()",
-                           "might_sleep() with interrupts disabled");
-    }
+    SEELE_ASSERT_AT(location, cur != nullptr, "might_sleep() without a current thread");
+    SEELE_ASSERT_AT(location, !sched.is_idle(*cur), "might_sleep() from the idle thread");
+    SEELE_ASSERT_AT(location,
+                    Spinlock::held_depth() == 0,
+                    "might_sleep() while holding a spinlock");
+    SEELE_ASSERT_AT(location, is_intr_on(), "might_sleep() with interrupts disabled");
 }
 
 void enqueue(proc::Thread* thread) noexcept {
@@ -437,7 +432,7 @@ SleepTicket prepare_sleep(SleepMode mode) noexcept {
 void sleep(SleepTicket&& ticket) noexcept {
     const bool armed = ticket.consume();
     SEELE_ASSERT(armed, "sched::sleep() called with disarmed SleepTicket");
-    require_switch_preconditions("sched::sleep()");
+    require_switch_preconditions();
 
     const HartScheduler::switch_plan plan = HartScheduler::local().commit_sleep();
     if(!plan) {
@@ -486,7 +481,7 @@ void interrupt(proc::Thread* thread, InterruptKind kind) noexcept {
 }
 
 [[noreturn]] void exit_current() noexcept {
-    require_switch_preconditions("sched::exit_current()");
+    require_switch_preconditions();
 
     const HartScheduler::switch_plan plan = HartScheduler::local().commit_exit();
     switch_to(*plan.from, *plan.to);

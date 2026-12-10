@@ -80,21 +80,32 @@ template <typename... Args>
 // be parenthesised: SEELE_ASSERT((std::is_same_v<A, B>)). Without the extra
 // parentheses the comma splits the macro arguments and the second half is
 // parsed as a message.
-#define SEELE_ASSERT(condition, ...)                                                               \
+//
+// SEELE_ASSERT_AT / SEELE_DASSERT_AT take an explicit std::source_location so
+// helper functions can attribute a contract violation to their caller.
+#define SEELE_ASSERT_AT(location, condition, ...)                                                  \
     do {                                                                                           \
         if(!(condition)) {                                                                         \
-            ::debug::assert_fail(std::source_location::current(),                                  \
-                                 #condition __VA_OPT__(, ) __VA_ARGS__);                           \
+            ::debug::assert_fail((location), #condition __VA_OPT__(, ) __VA_ARGS__);               \
         }                                                                                          \
     } while(false)
 
-// SEELE_ASSERT for checks that only matter while debugging: compiled out when
-// NDEBUG is defined (the Release build), so the condition is not evaluated.
+#define SEELE_ASSERT(condition, ...)                                                               \
+    SEELE_ASSERT_AT(std::source_location::current(), condition __VA_OPT__(, ) __VA_ARGS__)
+
+// SEELE_ASSERT / SEELE_ASSERT_AT for checks that only matter while debugging:
+// compiled out when NDEBUG is defined (the Release build), so neither the
+// location nor the condition is evaluated.
 #if defined(NDEBUG)
+#define SEELE_DASSERT_AT(location, condition, ...)                                                 \
+    do {                                                                                           \
+    } while(false)
 #define SEELE_DASSERT(condition, ...)                                                              \
     do {                                                                                           \
     } while(false)
 #else
+#define SEELE_DASSERT_AT(location, condition, ...)                                                 \
+    SEELE_ASSERT_AT(location, condition __VA_OPT__(, ) __VA_ARGS__)
 #define SEELE_DASSERT(condition, ...) SEELE_ASSERT(condition __VA_OPT__(, ) __VA_ARGS__)
 #endif
 

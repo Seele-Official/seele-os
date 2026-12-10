@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <source_location>
 #include <span>
 #include <string.h>
 
@@ -391,19 +392,25 @@ void reserve_empty_level1(riscv::PageTable* root, uint64_t index, const char* na
 // init(): valid and V-only, i.e. a table, not a leaf. Runtime kernel mapping
 // must stay below these entries; creating or re-pointing one would leave every
 // process root table that copied it stale.
-void require_reserved_root(Vaddr va, uint64_t size) noexcept {
-    SEELE_ASSERT(size != 0 && is_page_aligned(va) && is_page_multiple(size) && range_fits(va, size),
-                 "vm: root range check: va={:#x} size={:#x} is not a page-aligned range",
-                 to_uint64(va),
-                 size);
+void require_reserved_root(
+    Vaddr va,
+    uint64_t size,
+    std::source_location location = std::source_location::current()) noexcept {
+    SEELE_ASSERT_AT(location,
+                    size != 0 && is_page_aligned(va) && is_page_multiple(size) &&
+                        range_fits(va, size),
+                    "vm: root range check: va={:#x} size={:#x} is not a page-aligned range",
+                    to_uint64(va),
+                    size);
     const Vaddr end = va + size;
     for(uint64_t index = PX<2>(va); index <= PX<2>(end - 1); ++index) {
         const riscv::PageTableEntry pte = (*g_kernel_pagetable)[index];
-        SEELE_ASSERT((pte & riscv::PTE_V) != 0 && (pte & PTE_RWX) == 0,
-                     "vm: root entry {} for [{:#x}, {:#x}) is not a reserved table",
-                     index,
-                     to_uint64(va),
-                     to_uint64(end));
+        SEELE_ASSERT_AT(location,
+                        (pte & riscv::PTE_V) != 0 && (pte & PTE_RWX) == 0,
+                        "vm: root entry {} for [{:#x}, {:#x}) is not a reserved table",
+                        index,
+                        to_uint64(va),
+                        to_uint64(end));
     }
 }
 
@@ -674,21 +681,23 @@ bool map_pages(Vaddr va, uint64_t size, Paddr pa) noexcept {
 namespace u {
 namespace {
 
-void require_process_root(Paddr root_pa, const char* caller) noexcept {
-    SEELE_ASSERT(!is_null(root_pa) && is_page_aligned(root_pa) &&
-                     range_contains(k::DIRECT_MAP_BASE, k::DIRECT_MAP_END, root_pa),
-                 "{}: invalid root pagetable {:#x}",
-                 caller,
-                 to_uint64(root_pa));
-    SEELE_ASSERT(root_pa != k::pagetable(),
-                 "{}: must not mutate the shared kernel pagetable",
-                 caller);
+void
+    require_process_root(Paddr root_pa,
+                         std::source_location location = std::source_location::current()) noexcept {
+    SEELE_ASSERT_AT(location,
+                    !is_null(root_pa) && is_page_aligned(root_pa) &&
+                        range_contains(k::DIRECT_MAP_BASE, k::DIRECT_MAP_END, root_pa),
+                    "vm::u: invalid root pagetable {:#x}",
+                    to_uint64(root_pa));
+    SEELE_ASSERT_AT(location,
+                    root_pa != k::pagetable(),
+                    "vm::u: must not mutate the shared kernel pagetable");
 }
 
 }  // namespace
 
 bool map_pages(Paddr root_pa, Vaddr va, uint64_t size, Paddr pa, uint64_t perm) noexcept {
-    require_process_root(root_pa, "vm::u::map_pages");
+    require_process_root(root_pa);
     SEELE_ASSERT(size != 0 && contains(va, size),
                  "vm::u::map_pages: [{:#018x}, +{:#x}) is outside user space",
                  to_uint64(va),
@@ -729,7 +738,7 @@ bool is_mapped(Paddr root_pa, Vaddr va, size_t size, uint64_t required_perm) noe
 }
 
 void destroy_mappings(Paddr root_pa) noexcept {
-    require_process_root(root_pa, "vm::u::destroy_mappings");
+    require_process_root(root_pa);
 
     riscv::PageTable* const root = PA2PT(root_pa);
     constexpr size_t ENTRIES_PER_TABLE = riscv::PGSIZE / sizeof(riscv::PageTableEntry);

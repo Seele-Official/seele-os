@@ -18,6 +18,7 @@
 #include <concepts>
 #include <cstddef>
 #include <iterator>
+#include <source_location>
 
 #include "panic.h"
 
@@ -372,12 +373,16 @@ private:
         return Accessor::next(node) != nullptr;
     }
 
-    static void require_unlinked(const T* node) noexcept {
-        SEELE_ASSERT(!is_linked(node), "IntrusiveList: node is already linked");
+    static void
+        require_unlinked(const T* node,
+                         std::source_location location = std::source_location::current()) noexcept {
+        SEELE_ASSERT_AT(location, !is_linked(node), "IntrusiveList: node is already linked");
     }
 
-    static void require_linked(const T* node) noexcept {
-        SEELE_ASSERT(is_linked(node), "IntrusiveList: node is not linked");
+    static void
+        require_linked(const T* node,
+                       std::source_location location = std::source_location::current()) noexcept {
+        SEELE_ASSERT_AT(location, is_linked(node), "IntrusiveList: node is not linked");
     }
 
     // A one-element ring is its own successor and predecessor.
