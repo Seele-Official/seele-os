@@ -14,7 +14,7 @@ pixi install
 远程工具链 channel 发布新版本时，仅刷新交叉工具链包并核对 `pixi.lock`：
 
 ```bash
-pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx host-gcc host-gcc-specs libgcc libgcc-ng libstdcxx libstdcxx-ng libsanitizer
+pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx
 pixi install
 ```
 
@@ -63,7 +63,7 @@ pixi run build build-custom
 
 ### 两套测试的定位
 
-- **宿主机单测（`test-host`）**：使用工具链 channel 提供的宿主机编译器 `host-gcc`（`host-g++`，见 [CMakePresets.json](../CMakePresets.json)，配套 GCC 17 运行库 `libgcc`/`libstdcxx`/`libsanitizer` 安装在标准 `$PREFIX/lib`），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件 CSR 解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过 [panic_stub.cc](../src/tests/host/panic_stub.cc) 将 `panic` 转为 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
+- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境（避免宿主机编译器激活脚本污染交叉编译环境），使用 conda-forge 提供的 `gxx_linux-64`（GCC 16），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件 CSR 解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过 [panic_stub.cc](../src/tests/host/panic_stub.cc) 将 `panic` 转为 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
 - **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），与默认 Release 构建的优化级别和日志阈值不同。`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线

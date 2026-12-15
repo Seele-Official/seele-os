@@ -113,14 +113,17 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
     size_t spawn_arity = 0;
 
     template for(constexpr uapi::syscall_desc entry: uapi::SYSCALL_TABLE) {
+        constexpr auto number = entry.number;
+        constexpr auto name = entry.name();
+        constexpr auto arity = entry.arity;
         ++count;
-        EXPECT_EQ(uapi::syscall_name(entry.number), entry.name());
-        if(entry.number == uapi::sys::READ) {
-            read_arity = entry.arity;
-        } else if(entry.number == uapi::sys::EXIT) {
-            exit_arity = entry.arity;
-        } else if(entry.number == uapi::sys::SPAWN) {
-            spawn_arity = entry.arity;
+        EXPECT_EQ(uapi::syscall_name(number), name);
+        if constexpr(number == uapi::sys::READ) {
+            read_arity = arity;
+        } else if constexpr(number == uapi::sys::EXIT) {
+            exit_arity = arity;
+        } else if constexpr(number == uapi::sys::SPAWN) {
+            spawn_arity = arity;
         }
     }
 
