@@ -9,8 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 
 #include "mm/addr.h"
+#include "util/enum.h"
 
 namespace elf {
 
@@ -58,42 +60,25 @@ static_assert(sizeof(elf64_ehdr) == 64);
 static_assert(sizeof(elf64_phdr) == 56);
 
 enum class Error : uint8_t {
-    Ok = 0,
-    Truncated,
-    BadMagic,
-    BadClass,
-    BadEndian,
-    BadVersion,
-    BadType,
-    BadMachine,
-    BadPhdrTable,
-    NoLoadSegments,
-    TooManySegments,
-    BadSegmentBounds,
-    BadSegmentFlags,
-    SegmentOverlap,
-    BadEntry,
+    Ok[[= enum_label{"ok"}]] = 0,
+    Truncated[[= enum_label{"truncated header"}]],
+    BadMagic[[= enum_label{"invalid ELF magic"}]],
+    BadClass[[= enum_label{"not ELF64"}]],
+    BadEndian[[= enum_label{"not little-endian"}]],
+    BadVersion[[= enum_label{"unsupported ELF version"}]],
+    BadType[[= enum_label{"not ET_EXEC"}]],
+    BadMachine[[= enum_label{"not EM_RISCV"}]],
+    BadPhdrTable[[= enum_label{"invalid program header table"}]],
+    NoLoadSegments[[= enum_label{"no PT_LOAD segments"}]],
+    TooManySegments[[= enum_label{"too many PT_LOAD segments"}]],
+    BadSegmentBounds[[= enum_label{"segment out of bounds or overflow"}]],
+    BadSegmentFlags[[= enum_label{"invalid or non-W^X segment permissions"}]],
+    SegmentOverlap[[= enum_label{"overlapping PT_LOAD page ranges"}]],
+    BadEntry[[= enum_label{"entry point outside executable segment"}]],
 };
 
-[[nodiscard]] constexpr const char* error_name(Error err) noexcept {
-    switch(err) {
-        case Error::Ok: return "ok";
-        case Error::Truncated: return "truncated header";
-        case Error::BadMagic: return "invalid ELF magic";
-        case Error::BadClass: return "not ELF64";
-        case Error::BadEndian: return "not little-endian";
-        case Error::BadVersion: return "unsupported ELF version";
-        case Error::BadType: return "not ET_EXEC";
-        case Error::BadMachine: return "not EM_RISCV";
-        case Error::BadPhdrTable: return "invalid program header table";
-        case Error::NoLoadSegments: return "no PT_LOAD segments";
-        case Error::TooManySegments: return "too many PT_LOAD segments";
-        case Error::BadSegmentBounds: return "segment out of bounds or overflow";
-        case Error::BadSegmentFlags: return "invalid or non-W^X segment permissions";
-        case Error::SegmentOverlap: return "overlapping PT_LOAD page ranges";
-        case Error::BadEntry: return "entry point outside executable segment";
-    }
-    return "unknown";
+[[nodiscard]] constexpr std::string_view error_name(Error err) noexcept {
+    return enum_name(err, "unknown");
 }
 
 constexpr size_t MAX_LOAD_SEGMENTS = 16;

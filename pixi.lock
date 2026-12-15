@@ -14,7 +14,6 @@ environments:
     - url: https://prefix.dev/seele-official/seele-os-toolchain/
     packages:
       linux-64:
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_10.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/c-ares-1.34.9-hebe6cf0_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/cffi-2.1.1-py315h0a45a71_4.conda
@@ -39,10 +38,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libexpat-2.9.0-hd2095e1_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libfdt-1.7.2-h280c20c_6.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libffi-3.7.0-h81df57d_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_7.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-ng-16.2.0-h69a702a_7.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libglib-2.90.1-hb382ddc_4.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libiconv-1.18-h0cb94f2_3.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libllvm21-21.1.8-h474f4eb_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/liblzma-5.8.3-hb03c661_1.conda
@@ -51,8 +47,6 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libpsl-0.23.1-hd9e3e90_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.54.1-h13e7031_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libssh2-1.11.1-h6154650_1.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_7.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-ng-16.2.0-hdf11a46_7.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.4-hcfc3c73_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libuv-1.52.1-h280c20c_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libxml2-16-2.15.4-hf3af7cc_1.conda
@@ -91,25 +85,16 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/virtualenv-21.15.13-pyh5ded981_0.conda
       - conda: https://conda.anaconda.org/ucb-bar/linux-64/qemu-8.2.0-h2c6b54f_0.conda
-      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-gcc-16.2.0-ha35fb5c_3.conda
-      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-libstdcxx-16.2.0-hb0f4dca_2.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/host-gcc-17.0.0.dev20261213-hf45f875_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/host-gcc-specs-17.0.0.dev20261213-hb0f4dca_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libgcc-17.0.0.dev20261213-h4ecc4df_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libgcc-ng-17.0.0.dev20261213-hd5039cf_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libsanitizer-17.0.0.dev20261213-h20b1030_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libstdcxx-17.0.0.dev20261213-h64624cb_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libstdcxx-ng-17.0.0.dev20261213-h87da1b1_1.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-gcc-17.0.0.dev20261213-ha35fb5c_0.conda
+      - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-libstdcxx-17.0.0.dev20261213-hb0f4dca_1.conda
 packages:
-- conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
-  build_number: 20
-  sha256: 1dd3fffd892081df9726d7eb7e0dea6198962ba775bd88842135a4ddb4deb3c9
-  md5: a9f577daf3de00bca7c3c76c0ecbd1de
-  depends:
-  - __glibc >=2.17,<3.0.a0
-  - libgomp >=7.5.0
-  constrains:
-  - openmp_impl <0.0a0
-  license: BSD-3-Clause
-  license_family: BSD
-  run_exports:
-    strong:
-    - _openmp_mutex >=4.5
-  size: 28948
-  timestamp: 1770939786096
 - conda: https://conda.anaconda.org/conda-forge/linux-64/bzip2-1.0.8-hda65f42_10.conda
   sha256: 1a0d382c515ebf55f8ee1f38c8b81bc95af5c2acc42ad53b66bc5df932032f96
   md5: e675fabcf81499adc7edf58124fb1e01
@@ -458,32 +443,6 @@ packages:
     - libffi >=3.7.0,<3.8.0a0
   size: 68004
   timestamp: 1787753412298
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-16.2.0-ha9f2e26_7.conda
-  sha256: e031634c3a928f9594eba868bc46ef5230d6571a364a0c63215b06c4563bfcea
-  md5: 735629b400b70eeab21a2ba8f5b1c2ce
-  depends:
-  - __glibc >=2.17,<3.0.a0
-  - _openmp_mutex >=4.5
-  constrains:
-  - libgcc-ng ==16.2.0=*_7
-  - libgomp 16.2.0 he0feb66_7
-  license: GPL-3.0-only WITH GCC-exception-3.1
-  license_family: GPL
-  run_exports: {}
-  size: 1058444
-  timestamp: 1790303109576
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libgcc-ng-16.2.0-h69a702a_7.conda
-  sha256: 03b54d7008de080a17cc2174b0e4acd6d06e1c981b2eb19846f46d8f59966034
-  md5: 2005515ac9340f816fb2ac7e83afe553
-  depends:
-  - libgcc 16.2.0 ha9f2e26_7
-  license: GPL-3.0-only WITH GCC-exception-3.1
-  license_family: GPL
-  run_exports:
-    strong:
-    - libgcc
-  size: 28616
-  timestamp: 1790303114248
 - conda: https://conda.anaconda.org/conda-forge/linux-64/libglib-2.90.1-hb382ddc_4.conda
   sha256: c653d9117857f8f8f3f21afc52f5938e1c7d43807ee2a0b24a31628f966640c1
   md5: c4dcbff030d49dadba2c683664ccf1bf
@@ -502,18 +461,6 @@ packages:
     - libglib >=2.90.1,<3.0a0
   size: 4856049
   timestamp: 1795284511860
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libgomp-16.2.0-he0feb66_7.conda
-  sha256: 92a0bb350c7be6a4eedcb4e111c60aefd176018e6b1c009a6e025dbe9bbcd758
-  md5: d904c7ddd95e026254b4b80808ee9e12
-  depends:
-  - __glibc >=2.17,<3.0.a0
-  license: GPL-3.0-only WITH GCC-exception-3.1
-  license_family: GPL
-  run_exports:
-    strong:
-    - _openmp_mutex >=4.5
-  size: 640566
-  timestamp: 1790303046034
 - conda: https://conda.anaconda.org/conda-forge/linux-64/libiconv-1.18-h0cb94f2_3.conda
   sha256: f943117edb9cd4d9c61cc972eee5a34291dc55ea7a6e9e38da104995841cbcb6
   md5: f92233bf33e24a25668bb2119e2c51f9
@@ -632,31 +579,6 @@ packages:
     - libssh2 >=1.11.1,<2.0a0
   size: 306045
   timestamp: 1786713107897
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-16.2.0-h934c35e_7.conda
-  sha256: fa7018298629fc429971fffd6ecba3d27a7b02e4e890d6a93ea01ffebe8cb745
-  md5: 9b6707e0caca917fa6ea9ee473f37a5d
-  depends:
-  - __glibc >=2.17,<3.0.a0
-  - libgcc 16.2.0 ha9f2e26_7
-  constrains:
-  - libstdcxx-ng ==16.2.0=*_7
-  license: GPL-3.0-only WITH GCC-exception-3.1
-  license_family: GPL
-  run_exports: {}
-  size: 6615436
-  timestamp: 1790303132935
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libstdcxx-ng-16.2.0-hdf11a46_7.conda
-  sha256: 337f481db36cc357884f05f404ccd1b3a7e0fc1ee48ec5c884e4281d213bc863
-  md5: 25a23bde5e26d548374f3e02b4669670
-  depends:
-  - libstdcxx 16.2.0 h934c35e_7
-  license: GPL-3.0-only WITH GCC-exception-3.1
-  license_family: GPL
-  run_exports:
-    strong:
-    - libstdcxx
-  size: 28665
-  timestamp: 1790303164510
 - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.4-hcfc3c73_1.conda
   sha256: 0e2e8f2daa9306e67f046e31092d637431d8cf0a26c407ab22401d108c2d4631
   md5: d852293faea3c04a6e896b908b43aded
@@ -1176,9 +1098,93 @@ packages:
   license_family: GPL
   size: 39367584
   timestamp: 1788349828851
-- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-gcc-16.2.0-ha35fb5c_3.conda
-  sha256: 924312642ed06af3b089e772192e4781ce9bad3054eceb13c5dccbce7e42c13f
-  md5: a3e2cdc173f1e050ed466a80e314ac27
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/host-gcc-17.0.0.dev20261213-hf45f875_1.conda
+  sha256: 81f1ae0f912f1f5e2cc9e6e688a7ef497ce8173ab14c7b553ddddf83a76512b2
+  md5: 96e294178d85153ac6a9c201edae4487
+  depends:
+  - libgcc ==17.0.0.dev20261213 h4ecc4df_1
+  - libstdcxx ==17.0.0.dev20261213 h64624cb_1
+  - libsanitizer ==17.0.0.dev20261213 h20b1030_1
+  - libgcc >=16
+  - libstdcxx >=16
+  - __glibc >=2.28,<3.0.a0
+  - mpfr >=4.2.2,<5.0a0
+  - mpc >=1.4.1,<2.0a0
+  - libzlib >=1.3.2,<2.0a0
+  - isl >=0.25,<0.26.0a0
+  - gmp >=6.3.0,<7.0a0
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports: {}
+  size: 98164144
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/host-gcc-specs-17.0.0.dev20261213-hb0f4dca_1.conda
+  sha256: 576171ab2b02e296578787a0a2c1d45523123d607aeaeb38545537cec86da8ed
+  md5: 9af452e56968ff50316ac56797f675ab
+  depends:
+  - host-gcc ==17.0.0.dev20261213
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports: {}
+  size: 21145
+  timestamp: 1797318562402
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libgcc-17.0.0.dev20261213-h4ecc4df_1.conda
+  sha256: 7e9b44f09de04ee6f25204750d285d7a439ffad4f45aeac2828266fe7a4d77a5
+  md5: 03da1f6e8fbe4b63578741b9b914d147
+  depends:
+  - __glibc >=2.28,<3.0.a0
+  constrains:
+  - libgcc-ng ==17.0.0.dev20261213
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports: {}
+  size: 384097
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libgcc-ng-17.0.0.dev20261213-hd5039cf_1.conda
+  sha256: aa0f3d57f5082d74272c541aed333c7c00762d7b286add22b55def56bf699c7b
+  md5: eb2365f22810683f176a51a3743fbfda
+  depends:
+  - libgcc ==17.0.0.dev20261213 h4ecc4df_1
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports:
+    strong:
+    - libgcc
+  size: 18641
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libsanitizer-17.0.0.dev20261213-h20b1030_1.conda
+  sha256: c4ea00cec9432bb083c6c4e3bd2299e417f7a61d9e4da7ae6e13ef497120081a
+  md5: 7a0a538fb08c75f1f47fcce90c2b7be5
+  depends:
+  - __glibc >=2.28,<3.0.a0
+  - libgcc ==17.0.0.dev20261213 h4ecc4df_1
+  - libstdcxx ==17.0.0.dev20261213 h64624cb_1
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports: {}
+  size: 1342536
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libstdcxx-17.0.0.dev20261213-h64624cb_1.conda
+  sha256: 6c9b5addccc25a9b65ac62f4690a08ef86a780e3de9145a5ec742112b86639e1
+  md5: de0fca46aabcc98f7976d20e60ec409c
+  depends:
+  - __glibc >=2.28,<3.0.a0
+  - libgcc ==17.0.0.dev20261213 h4ecc4df_1
+  constrains:
+  - libstdcxx-ng ==17.0.0.dev20261213
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports: {}
+  size: 1072363
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/libstdcxx-ng-17.0.0.dev20261213-h87da1b1_1.conda
+  sha256: 80b79aa018c84e0cc6a5f7caf3f4bbcb60bb16a1cb36962ab62302ffd6d7ab9e
+  md5: 22f27b3a789113b9c9689ada7b6fccaf
+  depends:
+  - libstdcxx ==17.0.0.dev20261213 h64624cb_1
+  license: GPL-3.0-or-later WITH GCC-exception-3.1
+  run_exports:
+    strong:
+    - libstdcxx
+  size: 18693
+  timestamp: 1797315446386
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-gcc-17.0.0.dev20261213-ha35fb5c_0.conda
+  sha256: c6a5c77be5b8bae609a8e813096b5217f103f4f5163540da756575f2a885539b
+  md5: 922d2c94129b6adb81af6d3d03da0527
   depends:
   - __glibc >=2.28,<3.0.a0
   - libgcc >=16
@@ -1190,14 +1196,14 @@ packages:
   - libzlib >=1.3.2,<2.0a0
   license: GPL-3.0-or-later WITH GCC-exception-3.1
   run_exports: {}
-  size: 129650289
-  timestamp: 1795519763449
-- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-libstdcxx-16.2.0-hb0f4dca_2.conda
-  sha256: de6ecbbe58d5ce6f4fa5f3006c965905cf8b4f72e5d25af3cff30ef0ca894ccf
-  md5: f4a7b35e24e0e1e8b36eb055b3c4cedb
+  size: 140060091
+  timestamp: 1797304166554
+- conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-libstdcxx-17.0.0.dev20261213-hb0f4dca_1.conda
+  sha256: fa52c8d7a1e8ef00c70dba1c151674aef6ac113565b25652bea34191c63bff10
+  md5: e80016dad142f99fb915836abc214535
   depends:
-  - riscv64-unknown-elf-gcc ==16.2.0
+  - riscv64-unknown-elf-gcc ==17.0.0.dev20261213
   license: GPL-3.0-or-later WITH GCC-exception-3.1
   run_exports: {}
-  size: 468580
-  timestamp: 1795519281364
+  size: 547727
+  timestamp: 1797313776309

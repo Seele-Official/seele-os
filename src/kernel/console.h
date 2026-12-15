@@ -26,6 +26,7 @@
 #include <string_view>
 
 #include "console_sink.h"
+#include "util/enum.h"
 #include "util/format.h"
 
 // The unchecked layer: the caller guarantees that fmt is well formed and that
@@ -56,10 +57,10 @@ namespace console {
 #endif
 
 enum class Level : uint8_t {
-    Debug = 0,
-    Info = 1,
-    Warn = 2,
-    Err = 3,
+    Debug[[= enum_label{"[DEBUG] "}]] = 0,
+    Info[[= enum_label{"[INFO] "}]] = 1,
+    Warn[[= enum_label{"[WARN] "}]] = 2,
+    Err[[= enum_label{"[ERROR] "}]] = 3,
 };
 
 constexpr uint8_t LOG_LEVEL_DEBUG = static_cast<uint8_t>(Level::Debug);

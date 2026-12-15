@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <source_location>
+#include <string_view>
 
 #include "hart.h"
 #include "panic.h"
@@ -13,6 +14,7 @@
 #include "proc/context.h"
 #include "proc/process.h"
 #include "sched/switch.h"
+#include "util/enum.h"
 
 namespace sched {
 using namespace riscv;
@@ -24,20 +26,8 @@ using proc::UNBOUND_HART;
 using proc::to_blocked_state;
 using proc::to_blocking_state;
 
-[[nodiscard]] constexpr const char* thread_state_name(ThreadState state) noexcept {
-    switch(state) {
-        case ThreadState::Created: return "created";
-        case ThreadState::Ready: return "ready";
-        case ThreadState::Running: return "running";
-        case ThreadState::Blocking: return "blocking";
-        case ThreadState::BlockingKillable: return "blocking(killable)";
-        case ThreadState::BlockingInterruptible: return "blocking(interruptible)";
-        case ThreadState::Blocked: return "blocked";
-        case ThreadState::BlockedKillable: return "blocked(killable)";
-        case ThreadState::BlockedInterruptible: return "blocked(interruptible)";
-        case ThreadState::Exiting: return "exiting";
-    }
-    return "unknown";
+[[nodiscard]] constexpr std::string_view thread_state_name(ThreadState state) noexcept {
+    return enum_name(state, "unknown");
 }
 
 [[nodiscard]] constexpr uint32_t interrupt_bit(InterruptKind kind) noexcept {

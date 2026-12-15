@@ -16,6 +16,8 @@
 #include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
+#include "uapi/syscall_table.h"
+#include "util/enum.h"
 
 namespace {
 
@@ -424,6 +426,20 @@ KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
         KTEST_EXPECT(!proc::find(g_smp_pid));
     }
     ktest::barrier();
+}
+
+KTEST_CASE(proc, reflection_metadata) {
+    KTEST_EXPECT_EQ(enum_name(proc::ThreadState::Created, "unknown"), "created");
+    KTEST_EXPECT_EQ(enum_name(proc::ThreadState::BlockingKillable, "unknown"),
+                    "blocking(killable)");
+    KTEST_EXPECT_EQ(enum_name(proc::ThreadState::BlockedInterruptible, "unknown"),
+                    "blocked(interruptible)");
+    KTEST_EXPECT_EQ(enum_name(static_cast<proc::ThreadState>(999u), "unknown"), "unknown");
+
+    KTEST_EXPECT_EQ(uapi::SYSCALL_COUNT, size_t{15});
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::READ).value_or(""), "sys_read");
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::SPAWN).value_or(""), "sys_spawn");
+    KTEST_EXPECT(!uapi::syscall_name(999999).has_value());
 }
 
 }  // namespace

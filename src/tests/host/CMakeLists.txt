@@ -15,6 +15,7 @@ add_executable(seele_host_tests
     interface_test.cc
     list_test.cc
     ref_ptr_test.cc
+    reflection_test.cc
 )
 set_target_properties(seele_host_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -31,6 +32,7 @@ target_compile_definitions(seele_host_tests PRIVATE
     SEELE_LOG_LEVEL=0
 )
 target_compile_options(seele_host_tests PRIVATE
+    -freflection
     -O1
     -g
     -fno-omit-frame-pointer

@@ -50,7 +50,7 @@ template <typename T>
 
 template <typename T>
 [[nodiscard]] constexpr T de(uint64_t raw) noexcept {
-    if constexpr(uapi::detail::is_user_ptr_v<T>) {
+    if constexpr(uapi::is_user_ptr_type(^^T)) {
         return T{static_cast<uintptr_t>(raw)};
     } else {
         return static_cast<T>(raw);
@@ -69,26 +69,27 @@ constexpr uint64_t trap::trap_frame::* SYSCALL_ARG_REGS[] = {
     &trap::trap_frame::a5,
 };
 
-// Decode `Entry::ARITY` argument registers into the handler's parameter types
-// and call it.
-template <typename Entry>
+// Decode `Entry.arity` argument registers into the reflected parameter types
+// and invoke `Entry.fn`.
+template <uapi::syscall_desc Entry>
 uint64_t invoke_syscall([[maybe_unused]] const trap::trap_frame* frame) noexcept {
-    using traits = typename Entry::traits;
-    static_assert(Entry::ARITY <= std::extent_v<decltype(SYSCALL_ARG_REGS)>,
+    static_assert(Entry.arity <= std::extent_v<decltype(SYSCALL_ARG_REGS)>,
                   "syscall: more arguments than argument registers");
 
     // Zero-argument handlers bind an empty pack and never read `frame`.
-    [[maybe_unused]] constexpr auto [... I] = std::make_index_sequence<Entry::ARITY>{};
-    if constexpr(std::is_void_v<typename Entry::traits::return_type>) {
-        Entry::FN(de<typename traits::template arg_type<I>>(frame->*SYSCALL_ARG_REGS[I])...);
+    [[maybe_unused]] constexpr auto [... I] = std::make_index_sequence<Entry.arity>{};
+    if constexpr(std::meta::is_void_type(Entry.return_type)) {
+        [:Entry.fn:](de<typename[:Entry.param_types[I]:]>(frame->*SYSCALL_ARG_REGS[I])...);
         return 0;
     } else {
-        return static_cast<uint64_t>(
-            Entry::FN(de<typename traits::template arg_type<I>>(frame->*SYSCALL_ARG_REGS[I])...));
+        return static_cast<uint64_t>([:Entry.fn:](
+            de<typename[:Entry.param_types[I]:]>(frame->*SYSCALL_ARG_REGS[I])...));
     }
 }
 
 }  // namespace
+
+namespace uapi::abi {
 
 extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) noexcept {
     if(fd != uapi::STDIN_FD) {
@@ -381,15 +382,16 @@ extern "C" int64_t sys_proc_list(uapi::UserPtr<uapi::proc_info> buf, size_t capa
     return static_cast<int64_t>(count);
 }
 
+}  // namespace uapi::abi
+
 namespace syscall {
 
 void dispatch(trap::trap_frame* frame) noexcept {
     SEELE_ASSERT(frame != nullptr, "syscall::dispatch(nullptr)");
 
-    template for(constexpr auto entry: uapi::SYSCALL_TABLE) {
-        if(frame->a7 == entry.NUMBER) {
-            using entry_type = decltype(entry);
-            frame->a0 = invoke_syscall<entry_type>(frame);
+    template for(constexpr uapi::syscall_desc entry: uapi::SYSCALL_TABLE) {
+        if(frame->a7 == entry.number) {
+            frame->a0 = invoke_syscall<entry>(frame);
             return;
         }
     }

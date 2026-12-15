@@ -58,6 +58,7 @@ target_compile_options(seele_freestanding_options INTERFACE
     -march=${SEELE_RISCV_ARCH}
     -mabi=${SEELE_RISCV_ABI}
     -mcmodel=${SEELE_RISCV_CMODEL}
+    -freflection
     -ffreestanding
     -fno-exceptions
     -fno-rtti

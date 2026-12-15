@@ -14,7 +14,7 @@ pixi install
 远程工具链 channel 发布新版本时，仅刷新交叉工具链包并核对 `pixi.lock`：
 
 ```bash
-pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx
+pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx host-gcc host-gcc-specs libgcc libgcc-ng libstdcxx libstdcxx-ng libsanitizer
 pixi install
 ```
 
@@ -63,12 +63,12 @@ pixi run build build-custom
 
 ### 两套测试的定位
 
-- **宿主机单测（`test-host`）**：基于 GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件 CSR 解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过 [panic_stub.cc](../src/tests/host/panic_stub.cc) 将 `panic` 转为 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
+- **宿主机单测（`test-host`）**：使用工具链 channel 提供的宿主机编译器 `host-gcc`（`host-g++`，见 [CMakePresets.json](../CMakePresets.json)，配套 GCC 17 运行库 `libgcc`/`libstdcxx`/`libsanitizer` 安装在标准 `$PREFIX/lib`），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件 CSR 解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过 [panic_stub.cc](../src/tests/host/panic_stub.cc) 将 `panic` 转为 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
 - **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），与默认 Release 构建的优化级别和日志阈值不同。`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线
 
-- **硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic；局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象，`std::atomic` 限于目标原生 lock-free 宽度。
+- **硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic；工具链 freestanding 头文件额外包含仅限编译期（`consteval`）使用的 `<meta>` 反射支持，局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象，`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
     - 共享 C 字符串库（`-fno-builtin`）：[src/libc/](../src/libc/)（内核 `seele_libc` 与用户 `seele_user_crt` 共用 `seele_string`）。
     - 内核 C++ 运行时与 `operator new/delete`：[src/kernel/cxx/](../src/kernel/cxx/)（失败统一转入 `panic`）。

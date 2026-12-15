@@ -28,55 +28,55 @@ static_assert(sizeof(thread_start_frame) == 16);
 }  // namespace detail
 
 [[nodiscard]] inline int64_t read(uint64_t fd, void* buf, size_t count) noexcept {
-    return ::sys_read(fd, buf, count);
+    return uapi::abi::sys_read(fd, buf, count);
 }
 
 [[nodiscard]] inline int64_t write(uint64_t fd, const void* buf, size_t count) noexcept {
-    return ::sys_write(fd, buf, count);
+    return uapi::abi::sys_write(fd, buf, count);
 }
 
 [[noreturn]] inline void thread_exit() noexcept {
-    ::sys_exit();
+    uapi::abi::sys_exit();
 }
 
 [[noreturn]] inline void exit(int64_t status) noexcept {
-    ::sys_exit_group(status);
+    uapi::abi::sys_exit_group(status);
 }
 
 inline void yield() noexcept {
-    ::sys_sched_yield();
+    uapi::abi::sys_sched_yield();
 }
 
 [[nodiscard]] inline uint64_t getpid() noexcept {
-    return ::sys_getpid();
+    return uapi::abi::sys_getpid();
 }
 
 [[nodiscard]] inline uint64_t gettid() noexcept {
-    return ::sys_gettid();
+    return uapi::abi::sys_gettid();
 }
 
 [[nodiscard]] inline int64_t shutdown(uint16_t code = 0) noexcept {
-    return ::sys_shutdown(code);
+    return uapi::abi::sys_shutdown(code);
 }
 
 [[nodiscard]] inline int64_t close(uint64_t handle) noexcept {
-    return ::sys_close(handle);
+    return uapi::abi::sys_close(handle);
 }
 
 [[nodiscard]] inline int64_t spawn(std::string_view name, uint64_t* pid_out = nullptr) noexcept {
-    return ::sys_spawn(name.data(), name.size(), pid_out);
+    return uapi::abi::sys_spawn(name.data(), name.size(), pid_out);
 }
 
 [[nodiscard]] inline int64_t open_process(uint64_t pid) noexcept {
-    return ::sys_open_process(pid);
+    return uapi::abi::sys_open_process(pid);
 }
 
 [[nodiscard]] inline int64_t wait(uint64_t handle, uapi::wait_status* status = nullptr) noexcept {
-    return ::sys_wait(handle, status);
+    return uapi::abi::sys_wait(handle, status);
 }
 
 [[nodiscard]] inline int64_t kill(uint64_t handle, int64_t exit_code = -9) noexcept {
-    return ::sys_kill(handle, exit_code);
+    return uapi::abi::sys_kill(handle, exit_code);
 }
 
 // Spawn a new thread in the current process on `[..., stack_top)`. Stashes
@@ -94,13 +94,13 @@ inline void yield() noexcept {
         reinterpret_cast<detail::thread_start_frame*>(sp - sizeof(detail::thread_start_frame));
     *frame = detail::thread_start_frame{entry, arg};
 
-    return ::sys_thread_create(reinterpret_cast<uintptr_t>(&__user_thread_start),
-                               reinterpret_cast<uintptr_t>(frame),
-                               reinterpret_cast<uintptr_t>(frame));
+    return uapi::abi::sys_thread_create(reinterpret_cast<uintptr_t>(&__user_thread_start),
+                                        reinterpret_cast<uintptr_t>(frame),
+                                        reinterpret_cast<uintptr_t>(frame));
 }
 
 [[nodiscard]] inline int64_t proc_list(uapi::proc_info* buf, size_t capacity) noexcept {
-    return ::sys_proc_list(buf, capacity);
+    return uapi::abi::sys_proc_list(buf, capacity);
 }
 
 }  // namespace user::sys

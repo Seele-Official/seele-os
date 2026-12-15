@@ -16,6 +16,7 @@
 #include "mm/addr.h"
 #include "proc/context.h"
 #include "sched/sleep_mode.h"
+#include "util/enum.h"
 #include "util/list.h"
 #include "util/ref_ptr.h"
 
@@ -102,16 +103,23 @@ inline constexpr uint64_t UNBOUND_HART = ~uint64_t{0};
 // returns immediately without losing the wake. Stored as uint32_t so RV64A word
 // atomics operate natively without sub-word masking loops.
 enum class ThreadState : uint32_t {
-    Created,                // newly allocated; attached to process, not yet enqueued
-    Ready,                  // runnable on its bound hart (in `ready`, or parked idle)
-    Running,                // executing on its bound hart (`sched::current() == this`)
-    Blocking,               // preparing uninterruptible sleep with local interrupts disabled
-    BlockingKillable,       // preparing killable sleep with local interrupts disabled
-    BlockingInterruptible,  // preparing interruptible sleep with local interrupts disabled
-    Blocked,                // parked in `sleeping` until woken by resource
-    BlockedKillable,        // parked in `sleeping` until woken by resource or Kill
-    BlockedInterruptible,   // parked in `sleeping` until woken by resource, Signal, or Kill
-    Exiting,                // retired or cancelled; awaiting immediate destruction
+    Created[[= enum_label{"created"}]],  // newly allocated; attached to process, not yet enqueued
+    Ready[[= enum_label{"ready"}]],      // runnable on its bound hart (in `ready`, or parked idle)
+    Running[[= enum_label{"running"}]],  // executing on its bound hart (`sched::current() == this`)
+    Blocking[[= enum_label{"blocking"}]],  // preparing uninterruptible sleep with local interrupts
+                                           // disabled
+    BlockingKillable[[= enum_label{"blocking(killable)"}]],  // preparing killable sleep with local
+                                                             // interrupts disabled
+    BlockingInterruptible[
+        [= enum_label{"blocking(interruptible)"}]],  // preparing interruptible sleep with local
+                                                     // interrupts disabled
+    Blocked[[= enum_label{"blocked"}]],              // parked in `sleeping` until woken by resource
+    BlockedKillable[[= enum_label{"blocked(killable)"}]],  // parked in `sleeping` until woken by
+                                                           // resource or Kill
+    BlockedInterruptible[
+        [= enum_label{"blocked(interruptible)"}]],  // parked in `sleeping` until woken by resource,
+                                                    // Signal, or Kill
+    Exiting[[= enum_label{"exiting"}]],  // retired or cancelled; awaiting immediate destruction
 };
 
 inline constexpr uint32_t INTERRUPT_SIGNAL = 1u << 0;

@@ -11,6 +11,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "util/enum.h"
+
 namespace uapi {
 
 namespace sys {
@@ -49,9 +51,9 @@ inline constexpr size_t PROC_NAME_MAX = 24;
 
 // Wire-format process lifecycle state reported by `PROC_LIST`.
 enum class ProcState : uint32_t {
-    Alive = 0,
-    Exiting = 1,
-    Exited = 2,
+    Alive[[= enum_label{"alive"}]] = 0,
+    Exiting[[= enum_label{"exiting"}]] = 1,
+    Exited[[= enum_label{"exited"}]] = 2,
 };
 
 // Final process termination status returned by `WAIT`.

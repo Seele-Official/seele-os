@@ -17,10 +17,17 @@ typescript = "==6.0.2"
 pnpm = "==12.18.0"
 pre-commit = "==4.7.0"
 qemu = "==8.2.0"
-# Both toolchain packages are served by https://prefix.dev/seele-official/seele-os-toolchain
+# Toolchain packages are served by https://prefix.dev/seele-official/seele-os-toolchain
 # (built from the separate seele-toolchain repo).
-riscv64-unknown-elf-gcc = "==16.2.0"
-riscv64-unknown-elf-libstdcxx = "==16.2.0"
+riscv64-unknown-elf-gcc = "==17.0.0.dev20261213"
+riscv64-unknown-elf-libstdcxx = { version = "==17.0.0.dev20261213", build = "*_1" }
+host-gcc = { version = "==17.0.0.dev20261213", build = "*_1" }
+host-gcc-specs = { version = "==17.0.0.dev20261213", build = "*_1" }
+libgcc = { version = "==17.0.0.dev20261213", channel = "https://prefix.dev/seele-official/seele-os-toolchain" }
+libgcc-ng = { version = "==17.0.0.dev20261213", channel = "https://prefix.dev/seele-official/seele-os-toolchain" }
+libstdcxx = { version = "==17.0.0.dev20261213", channel = "https://prefix.dev/seele-official/seele-os-toolchain" }
+libstdcxx-ng = { version = "==17.0.0.dev20261213", channel = "https://prefix.dev/seele-official/seele-os-toolchain" }
+libsanitizer = { version = "==17.0.0.dev20261213", channel = "https://prefix.dev/seele-official/seele-os-toolchain" }
 gtest = ">=1.18.0,<2"
 libfdt = ">=1.7.2,<2"
 

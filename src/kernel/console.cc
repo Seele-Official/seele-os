@@ -75,13 +75,7 @@ private:
 };
 
 [[nodiscard]] constexpr std::string_view level_tag(console::Level level) noexcept {
-    switch(level) {
-        case console::Level::Debug: return "[DEBUG] ";
-        case console::Level::Info: return "[INFO] ";
-        case console::Level::Warn: return "[WARN] ";
-        case console::Level::Err: return "[ERROR] ";
-    }
-    return "[UNKNOWN] ";
+    return enum_name(level, "[UNKNOWN] ");
 }
 
 // What a log line adds to its message: the level tag and the position the call

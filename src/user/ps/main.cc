@@ -2,21 +2,21 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 #include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
+#include "util/enum.h"
 
 namespace {
 
 constexpr size_t MAX_ENTRIES = 64;
 
 [[nodiscard]] std::string_view state_name(uint32_t state) noexcept {
-    switch(static_cast<uapi::ProcState>(state)) {
-        case uapi::ProcState::Alive: return "alive";
-        case uapi::ProcState::Exiting: return "exiting";
-        case uapi::ProcState::Exited: return "exited";
+    if(const std::optional<uapi::ProcState> parsed = enum_cast<uapi::ProcState>(state)) {
+        return enum_name(*parsed, "unknown");
     }
     return "unknown";
 }

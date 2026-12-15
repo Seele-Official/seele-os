@@ -1,122 +1,218 @@
 #pragma once
 
-// Heterogeneous compile-time association table binding each `extern "C"`
-// syscall declaration (`src/uapi/syscall_decl.h`) to its syscall number
+// Reflection-generated syscall table built directly from the
+// `[[= uapi::syscall_nr{...}]]`-annotated declarations in `uapi::abi`
+// (`src/uapi/syscall_decl.h`) and validated against `uapi::sys`
 // (`src/uapi/syscall.h`).
 //
-// Consumers expand `uapi::SYSCALL_TABLE` via C++26 `template for`:
+// All ABI inspection, validation, and metadata extraction use C++26 reflection
+// (`<meta>`) directly without template traits or hand-maintained tables:
 //   - `src/kernel/proc/syscall.cc` dispatches `frame->a7` and unpacks `a0..a5`
-//     strictly according to each declaration's C signature.
+//     by splicing each entry's reflected parameter types and function.
 //   - `src/user/crt/syscall.cc` emits the matching RV64 U-mode `ecall` stubs.
 
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <tuple>
-#include <type_traits>
+#include <meta>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
 
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
 
 namespace uapi {
 
-namespace detail {
+// Maximum number of RV64 register arguments (`a0..a5`) in the syscall ABI.
+inline constexpr size_t MAX_SYSCALL_ARGS = 6;
 
-template <typename T>
-struct is_user_ptr : std::false_type {};
-
+// True when `type` is a `uapi::UserPtr<T>` specialization (kernel builds only).
+consteval bool is_user_ptr_type(std::meta::info type) {
 #ifdef SEELE_KERNEL
-template <typename T>
-struct is_user_ptr<UserPtr<T>> : std::true_type {};
+    const std::meta::info base = std::meta::remove_cv(type);
+    return std::meta::has_template_arguments(base) && std::meta::template_of(base) == ^^UserPtr;
+#else
+    (void)type;
+    return false;
 #endif
+}
 
-template <typename T>
-inline constexpr bool is_user_ptr_v = is_user_ptr<T>::value;
+// Structural reflected metadata for one syscall declaration in `uapi::abi`.
+// All fields are public structural values (no non-structural wrappers such as
+// `std::string_view` or `std::span`) so `std::define_static_array` can promote
+// the table to static storage and entries can be passed as template arguments.
+struct syscall_desc {
+    std::meta::info fn{};
+    uint64_t number = 0;
+    const char* name_data = nullptr;
+    size_t name_len = 0;
+    std::meta::info return_type{};
+    std::meta::info param_types[MAX_SYSCALL_ARGS]{};
+    size_t arity = 0;
+
+    [[nodiscard]] consteval std::string_view name() const noexcept {
+        return std::string_view{this->name_data, this->name_len};
+    }
+};
+
+namespace detail {
 
 // A valid syscall register argument fits in one RV64 general-purpose register
 // (`a0..a5`) with no floating-point or aggregate ABI conventions. `bool` is
 // excluded to keep wire representations explicit integers.
-template <typename T>
-concept syscall_reg_arg = !std::same_as<std::remove_cv_t<T>, bool> &&
-                          (std::is_integral_v<T> || std::is_enum_v<T> || std::is_pointer_v<T> ||
-                           is_user_ptr_v<std::remove_cv_t<T>>) &&
-                          sizeof(T) <= sizeof(uint64_t);
+consteval bool is_reg_arg_type(std::meta::info type) {
+    const std::meta::info base = std::meta::remove_cv(type);
+    if(base == ^^bool) {
+        return false;
+    }
+    const bool scalar_or_ptr = std::meta::is_integral_type(base) || std::meta::is_enum_type(base) ||
+                               std::meta::is_pointer_type(base) || is_user_ptr_type(base);
+    return scalar_or_ptr && std::meta::size_of(base) <= sizeof(uint64_t);
+}
 
-template <typename T>
-concept syscall_reg_ret = std::same_as<T, void> || syscall_reg_arg<T>;
+consteval bool is_reg_ret_type(std::meta::info type) {
+    return std::meta::is_void_type(type) || is_reg_arg_type(type);
+}
 
-template <typename FnPtr>
-struct syscall_traits {
-    static constexpr bool valid = false;
-};
+consteval bool is_valid_syscall_abi(std::meta::info fn) {
+    if(!std::meta::is_function(fn) || !std::meta::is_noexcept(fn)) {
+        return false;
+    }
+    if(!is_reg_ret_type(std::meta::return_type_of(fn))) {
+        return false;
+    }
+    const std::vector<std::meta::info> params = std::meta::parameters_of(fn);
+    if(params.size() > MAX_SYSCALL_ARGS) {
+        return false;
+    }
+    for(std::meta::info param: params) {
+        if(!is_reg_arg_type(std::meta::type_of(param))) {
+            return false;
+        }
+    }
+    return true;
+}
 
-template <typename Ret, typename... Args>
-struct syscall_traits<Ret (*)(Args...) noexcept> {
-    template <size_t I>
-    using arg_type = std::tuple_element_t<I, std::tuple<Args...>>;
-    using return_type = Ret;
-    static constexpr size_t arity = sizeof...(Args);
-    static constexpr bool valid =
-        (arity <= 6) && syscall_reg_ret<Ret> && (syscall_reg_arg<Args> && ...);
-};
+consteval std::vector<std::meta::info> collect_abi_functions() {
+    std::vector<std::meta::info> fns;
+    for(std::meta::info member:
+        std::meta::members_of(^^uapi::abi, std::meta::access_context::current())) {
+        if(std::meta::is_function(member)) {
+            fns.push_back(member);
+        }
+    }
+    return fns;
+}
 
-template <auto A, auto B>
-struct same_nttp : std::false_type {};
+consteval bool all_abi_functions_annotated() {
+    for(std::meta::info fn: collect_abi_functions()) {
+        if(std::meta::annotations_of_with_type(fn, ^^syscall_nr).size() != 1) {
+            return false;
+        }
+    }
+    return true;
+}
 
-template <auto A>
-struct same_nttp<A, A> : std::true_type {};
+consteval bool all_abi_functions_valid() {
+    for(std::meta::info fn: collect_abi_functions()) {
+        if(!is_valid_syscall_abi(fn)) {
+            return false;
+        }
+    }
+    return true;
+}
 
-template <auto A, auto B>
-inline constexpr bool same_fn_v = same_nttp<A, B>::value;
+consteval std::vector<syscall_desc> build_syscall_table() {
+    std::vector<syscall_desc> table;
+    for(std::meta::info fn: collect_abi_functions()) {
+        const auto anns = std::meta::annotations_of_with_type(fn, ^^syscall_nr);
+        const uint64_t nr = std::meta::extract<syscall_nr>(anns[0]).value;
+        const std::string_view id = std::meta::identifier_of(fn);
+        const std::vector<std::meta::info> params = std::meta::parameters_of(fn);
 
-template <typename... Entries>
-inline constexpr bool has_unique_entries_v = true;
+        syscall_desc desc{};
+        desc.fn = fn;
+        desc.number = nr;
+        desc.name_data = std::define_static_string(id);
+        desc.name_len = id.size();
+        desc.return_type = std::meta::return_type_of(fn);
+        desc.arity = params.size();
+        for(size_t i = 0; i < params.size(); ++i) {
+            desc.param_types[i] = std::meta::type_of(params[i]);
+        }
+        table.push_back(desc);
+    }
+    return table;
+}
 
-template <typename Head, typename... Tail>
-inline constexpr bool has_unique_entries_v<Head, Tail...> =
-    ((!same_fn_v<Head::FN, Tail::FN> && Head::NUMBER != Tail::NUMBER) && ...) &&
-    has_unique_entries_v<Tail...>;
+consteval bool has_unique_syscall_numbers(std::span<const syscall_desc> table) {
+    for(size_t i = 0; i < table.size(); ++i) {
+        for(size_t j = i + 1; j < table.size(); ++j) {
+            if(table[i].number == table[j].number) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
-template <typename... Entries>
-constexpr bool has_unique_entries(const std::tuple<Entries...>&) noexcept {
-    return has_unique_entries_v<Entries...>;
+consteval bool covers_all_sys_constants(std::span<const syscall_desc> table) {
+    std::vector<uint64_t> defined;
+    for(std::meta::info member:
+        std::meta::members_of(^^uapi::sys, std::meta::access_context::current())) {
+        if(std::meta::is_variable(member)) {
+            defined.push_back(std::meta::extract<uint64_t>(member));
+        }
+    }
+    for(size_t i = 0; i < defined.size(); ++i) {
+        for(size_t j = i + 1; j < defined.size(); ++j) {
+            if(defined[i] == defined[j]) {
+                return false;
+            }
+        }
+        bool found = false;
+        for(const syscall_desc& entry: table) {
+            if(entry.number == defined[i]) {
+                found = true;
+                break;
+            }
+        }
+        if(!found) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace detail
 
-template <uint64_t Number, auto Fn>
-struct syscall_entry {
-    using fn_type = decltype(Fn);
-    using traits = detail::syscall_traits<fn_type>;
+static_assert(detail::all_abi_functions_annotated(),
+              "uapi::abi: every function must carry exactly one uapi::syscall_nr annotation");
+static_assert(
+    detail::all_abi_functions_valid(),
+    "uapi::abi: every syscall must be noexcept, take <= 6 register-width scalar/pointer args, and return void or a register-width scalar/pointer");
 
-    static_assert(
-        traits::valid,
-        "syscall_entry: function must be noexcept, take <= 6 register-width " "scalar/pointer args, and return void or a register-width scalar/pointer");
+// Compile-time reflected syscall table built from `uapi::abi`.
+inline constexpr std::span<const syscall_desc> SYSCALL_TABLE =
+    std::define_static_array(detail::build_syscall_table());
+inline constexpr size_t SYSCALL_COUNT = SYSCALL_TABLE.size();
 
-    static constexpr uint64_t NUMBER = Number;
-    static constexpr auto FN = Fn;
-    static constexpr size_t ARITY = traits::arity;
-};
+static_assert(SYSCALL_COUNT > 0, "uapi::abi: no syscall declarations discovered");
+static_assert(detail::has_unique_syscall_numbers(SYSCALL_TABLE),
+              "uapi::abi: duplicate syscall number annotation");
+static_assert(detail::covers_all_sys_constants(SYSCALL_TABLE),
+              "uapi::sys: every syscall number constant must be declared in uapi::abi");
 
-inline constexpr auto SYSCALL_TABLE = std::tuple{
-    syscall_entry<sys::READ, &sys_read>{},
-    syscall_entry<sys::WRITE, &sys_write>{},
-    syscall_entry<sys::EXIT, &sys_exit>{},
-    syscall_entry<sys::EXIT_GROUP, &sys_exit_group>{},
-    syscall_entry<sys::SCHED_YIELD, &sys_sched_yield>{},
-    syscall_entry<sys::GETPID, &sys_getpid>{},
-    syscall_entry<sys::GETTID, &sys_gettid>{},
-    syscall_entry<sys::SHUTDOWN, &sys_shutdown>{},
-    syscall_entry<sys::CLOSE, &sys_close>{},
-    syscall_entry<sys::SPAWN, &sys_spawn>{},
-    syscall_entry<sys::OPEN_PROCESS, &sys_open_process>{},
-    syscall_entry<sys::WAIT, &sys_wait>{},
-    syscall_entry<sys::KILL, &sys_kill>{},
-    syscall_entry<sys::THREAD_CREATE, &sys_thread_create>{},
-    syscall_entry<sys::PROC_LIST, &sys_proc_list>{},
-};
-
-static_assert(detail::has_unique_entries(SYSCALL_TABLE),
-              "SYSCALL_TABLE: duplicate syscall number or function entry");
+// Look up a syscall's reflected C symbol name (e.g. `"sys_read"`) by number,
+// or `std::nullopt` when `number` is not registered in `uapi::abi`.
+[[nodiscard]] constexpr std::optional<std::string_view> syscall_name(uint64_t number) noexcept {
+    template for(constexpr syscall_desc entry: SYSCALL_TABLE) {
+        if(number == entry.number) {
+            return entry.name();
+        }
+    }
+    return std::nullopt;
+}
 
 }  // namespace uapi
