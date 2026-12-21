@@ -334,6 +334,7 @@ constexpr void scan_format(std::string_view fmt, Handler&& handler) noexcept {
 [[noreturn]] void error_invalid_format_specifier();
 [[noreturn]] void error_wrong_number_of_placeholders();
 [[noreturn]] void error_incompatible_format_specifier();
+[[noreturn]] void error_non_null_pointer_in_consteval();
 
 template <typename T>
 using bare_t = std::remove_cvref_t<T>;
@@ -568,15 +569,15 @@ using format_string = basic_format_string<std::type_identity_t<Args>...>;
 // for the duration of a single formatting call.
 class FormatSink {
 public:
-    virtual void write(std::string_view text) noexcept = 0;
+    constexpr virtual void write(std::string_view text) noexcept = 0;
 
-    void putc(char c) noexcept {
+    constexpr void putc(char c) noexcept {
         write(std::string_view{&c, 1});
     }
 
 protected:
-    FormatSink() noexcept = default;
-    ~FormatSink() = default;
+    constexpr FormatSink() noexcept = default;
+    constexpr ~FormatSink() = default;
 
     FormatSink(const FormatSink&) = delete;
     FormatSink& operator= (const FormatSink&) = delete;
@@ -589,28 +590,30 @@ protected:
 // placeholder bodies are emitted literally; extra placeholders beyond
 // `args.size()` produce no output. Returns the total number of bytes emitted to
 // `sink`.
-size_t vformat_to(FormatSink& sink, std::string_view fmt, format_args args) noexcept;
+constexpr size_t vformat_to(FormatSink& sink, std::string_view fmt, format_args args) noexcept;
 
 // Compile-time checked formatting into `sink`. Returns the total number of
 // bytes emitted to `sink`.
 template <typename... Args>
-size_t format_to(FormatSink& sink, format_string<Args...> fmt, Args&&... args) noexcept {
+constexpr size_t format_to(FormatSink& sink, format_string<Args...> fmt, Args&&... args) noexcept {
     return ::vformat_to(sink, fmt.get(), ::make_format_args(args...));
 }
 
 // Format `fmt` with `args` into the bounded buffer `out`. Writes at most
 // `out.size()` bytes (silently truncating overflow) and does not append a NUL
 // terminator. Returns the number of bytes actually written into `out`.
-[[nodiscard]] size_t vformat_to(std::span<char> out,
-                                std::string_view fmt,
-                                format_args args) noexcept;
+[[nodiscard]] constexpr size_t vformat_to(std::span<char> out,
+                                          std::string_view fmt,
+                                          format_args args) noexcept;
 
 // Compile-time checked formatting into the bounded buffer `out`. Writes at most
 // `out.size()` bytes without NUL termination and returns the number of bytes
 // actually written into `out`.
 template <typename... Args>
-[[nodiscard]] size_t format_to(std::span<char> out,
-                               format_string<Args...> fmt,
-                               Args&&... args) noexcept {
+[[nodiscard]] constexpr size_t format_to(std::span<char> out,
+                                         format_string<Args...> fmt,
+                                         Args&&... args) noexcept {
     return ::vformat_to(out, fmt.get(), ::make_format_args(args...));
 }
+
+#include "util/format.tcc"

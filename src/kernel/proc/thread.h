@@ -266,8 +266,8 @@ private:
     IntrusiveLink<Thread> m_proc_link{};
 
 public:
-    using SchedList = MemberIntrusiveList<Thread, &Thread::m_sched_link>;
-    using ProcList = MemberIntrusiveList<Thread, &Thread::m_proc_link>;
+    using SchedList = IntrusiveList<Thread, &Thread::m_sched_link>;
+    using ProcList = IntrusiveList<Thread, &Thread::m_proc_link>;
 };
 
 static_assert(std::atomic<ThreadState>::is_always_lock_free,

@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 #include "console.h"
 #include "util/format.h"
@@ -130,23 +131,77 @@ TEST(FormatTest, PlaceholderGrammar) {
     EXPECT_FALSE(parse_placeholder(":q").has_value());
 }
 
+template <StaticString Value>
+struct StaticStringTag {
+    static constexpr StaticString value = Value;
+};
+
 TEST(FormatTest, StaticStringAndBasename) {
+    // Structural view backed by canonicalized static NUL-terminated storage.
+    constexpr StaticString empty{};
+    static_assert(empty.empty());
+    static_assert(empty.size() == 0);
+    static_assert(empty.data()[0] == '\0');
+    static_assert(empty == "");
+    static_assert("" == empty);
+    static_assert(empty == StaticString{""});
+
+    constexpr StaticString csr{"sstatus"};
+    static_assert(csr.size() == 7);
+    static_assert(!csr.empty());
+    static_assert(csr.view() == "sstatus");
+    static_assert(csr.c_str() == csr.data());
+    static_assert(csr.data()[csr.size()] == '\0');
+    static_assert(csr[0] == 's' && csr[6] == 's');
+    static_assert(csr == StaticString{"sstatus"});
+    static_assert(csr != StaticString{"mstatus"});
+    static_assert(csr == std::string_view{"sstatus"});
+    static_assert(std::string_view{"sstatus"} == csr);
+    static_assert(csr == "sstatus");
+    static_assert("sstatus" == csr);
+    static_assert(csr != "mstatus");
+
+    // NTTP usage and pointer canonicalization via std::define_static_string.
+    constexpr auto joined = StaticString{"csrr "} + StaticString{"%0, "} + "sstatus";
+    static_assert(joined == "csrr %0, sstatus");
+    static_assert(joined.data()[joined.size()] == '\0');
+    EXPECT_EQ(joined.view(), "csrr %0, sstatus");
+
+    constexpr auto prefixed = "csrr " + StaticString{"%0, sstatus"};
+    static_assert(prefixed == joined);
+    static_assert(std::is_same_v<StaticStringTag<StaticString{"sstatus"}>,
+                                 StaticStringTag<StaticString{"ssta"} + "tus">>);
+
+    // format_staticstr reuses util/format.h grammar, validation, and engine.
     constexpr auto built =
         format_staticstr("csrrs %0, {}, {}", StaticString{"sstatus"}, StaticString{"a0"});
-    static_assert(std::string_view{built} == "csrrs %0, sstatus, a0");
+    static_assert(built == "csrrs %0, sstatus, a0");
+    static_assert(built.data()[built.size()] == '\0');
     EXPECT_EQ(std::string_view{built}, "csrrs %0, sstatus, a0");
 
     constexpr auto plain = format_staticstr("nop");
-    static_assert(std::string_view{plain} == "nop");
+    static_assert(plain == "nop");
     EXPECT_EQ(std::string_view{plain}, "nop");
 
     constexpr auto with_empty = format_staticstr("a{}b", StaticString{""});
-    static_assert(std::string_view{with_empty} == "ab");
+    static_assert(with_empty == "ab");
     EXPECT_EQ(std::string_view{with_empty}, "ab");
 
-    constexpr auto joined = StaticString{"csrr "} + StaticString{"%0, "} + "sstatus";
-    static_assert(std::string_view{joined} == "csrr %0, sstatus");
-    EXPECT_EQ(std::string_view{joined}, "csrr %0, sstatus");
+    constexpr auto formatted = format_staticstr("{{{}|{}|{}|{:#06x}|{:*>6}|{}|{}|{:p}}}",
+                                                std::string_view{"ok"},
+                                                -7,
+                                                42u,
+                                                0x1fu,
+                                                "hi",
+                                                true,
+                                                'Z',
+                                                nullptr);
+    static_assert(formatted == "{ok|-7|42|0x001f|****hi|true|Z|0x0}");
+    EXPECT_EQ(formatted.view(), "{ok|-7|42|0x001f|****hi|true|Z|0x0}");
+
+    constexpr auto fmt_empty = format_staticstr("");
+    static_assert(fmt_empty.empty());
+    static_assert(fmt_empty.data()[0] == '\0');
 
     EXPECT_EQ(console::file_basename("src/kernel/mm/vm.cc"), "vm.cc");
     EXPECT_EQ(console::file_basename("vm.cc"), "vm.cc");

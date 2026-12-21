@@ -1,4 +1,4 @@
-#include "util/format.h"
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -8,9 +8,9 @@
 #include <type_traits>
 #include <variant>
 
-namespace {
+#include "util/format.h"
 
-using format_detail::format_spec;
+namespace format_detail {
 
 // The longest digit string a uint64_t can produce: 64 binary digits. Width
 // padding is emitted separately, so the stack buffer never has to hold it.
@@ -22,9 +22,9 @@ constexpr size_t PAD_CHUNK = 32;
 // Wraps a FormatSink to count every byte emitted during one vformat_to() call.
 class CountingSink {
 public:
-    explicit CountingSink(FormatSink& sink) noexcept : m_sink(sink) {}
+    constexpr explicit CountingSink(FormatSink& sink) noexcept : m_sink(sink) {}
 
-    void write(std::string_view text) noexcept {
+    constexpr void write(std::string_view text) noexcept {
         if(text.empty()) {
             return;
         }
@@ -32,12 +32,12 @@ public:
         m_count += text.size();
     }
 
-    void putc(char c) noexcept {
+    constexpr void putc(char c) noexcept {
         m_sink.write(std::string_view{&c, 1});
         ++m_count;
     }
 
-    [[nodiscard]] size_t count() const noexcept {
+    [[nodiscard]] constexpr size_t count() const noexcept {
         return m_count;
     }
 
@@ -50,9 +50,9 @@ private:
 // `m_out.size()` bytes without NUL termination and drops any overflow.
 class BufferSink final : public FormatSink {
 public:
-    explicit BufferSink(std::span<char> out) noexcept : m_out(out) {}
+    constexpr explicit BufferSink(std::span<char> out) noexcept : m_out(out) {}
 
-    void write(std::string_view text) noexcept override {
+    constexpr void write(std::string_view text) noexcept override {
         const size_t remaining = m_out.size() - m_written;
         const size_t to_copy = text.size() < remaining ? text.size() : remaining;
         for(size_t i = 0; i < to_copy; ++i) {
@@ -61,7 +61,7 @@ public:
         m_written += to_copy;
     }
 
-    [[nodiscard]] size_t written() const noexcept {
+    [[nodiscard]] constexpr size_t written() const noexcept {
         return m_written;
     }
 
@@ -70,11 +70,11 @@ private:
     size_t m_written = 0;
 };
 
-void write_repeat(CountingSink& out, char fill, size_t count) noexcept {
+inline constexpr void write_repeat(CountingSink& out, char fill, size_t count) noexcept {
     if(count == 0) {
         return;
     }
-    char block[PAD_CHUNK];
+    char block[PAD_CHUNK]{};
     const size_t block_size = count < PAD_CHUNK ? count : PAD_CHUNK;
     for(size_t i = 0; i < block_size; ++i) {
         block[i] = fill;
@@ -89,11 +89,11 @@ void write_repeat(CountingSink& out, char fill, size_t count) noexcept {
 // Emit a formatted payload of `content_size` bytes with `spec`'s alignment,
 // fill, and width, falling back to `default_align` when `spec.align` is None.
 template <typename EmitFn>
-void write_aligned(CountingSink& out,
-                   const format_spec& spec,
-                   format_spec::Align default_align,
-                   size_t content_size,
-                   EmitFn&& emit_content) noexcept {
+constexpr void write_aligned(CountingSink& out,
+                             const format_spec& spec,
+                             format_spec::Align default_align,
+                             size_t content_size,
+                             EmitFn&& emit_content) noexcept {
     const size_t padding = spec.width > content_size ? spec.width - content_size : 0;
     if(padding == 0) {
         emit_content();
@@ -122,25 +122,26 @@ void write_aligned(CountingSink& out,
     }
 }
 
-void write_text(std::string_view text, const format_spec& spec, CountingSink& out) noexcept {
+inline constexpr void
+    write_text(std::string_view text, const format_spec& spec, CountingSink& out) noexcept {
     write_aligned(out, spec, format_spec::Align::Left, text.size(), [&] { out.write(text); });
 }
 
 // Write `magnitude` with the base, sign, prefix, alignment and padding the spec
 // asks for. Width counts both sign and base prefix, matching std::format:
 // "{:#06x}" on 0x1f writes "0x001f" (6 columns).
-void write_integer(uint64_t magnitude,
-                   bool negative,
-                   const format_spec& spec,
-                   bool is_pointer,
-                   CountingSink& out) noexcept {
+inline constexpr void write_integer(uint64_t magnitude,
+                                    bool negative,
+                                    const format_spec& spec,
+                                    bool is_pointer,
+                                    CountingSink& out) noexcept {
     constexpr char LOWER_DIGITS[] = "0123456789abcdef";
     constexpr char UPPER_DIGITS[] = "0123456789ABCDEF";
-    const char* digits = format_detail::spec_uppercase(spec) ? UPPER_DIGITS : LOWER_DIGITS;
-    const unsigned base = format_detail::spec_base(spec);
+    const char* digits = spec_uppercase(spec) ? UPPER_DIGITS : LOWER_DIGITS;
+    const unsigned base = spec_base(spec);
     const uint64_t original_magnitude = magnitude;
 
-    char text[MAX_DIGITS];
+    char text[MAX_DIGITS]{};
     size_t pos = MAX_DIGITS;
     do {
         text[--pos] = digits[magnitude % base];
@@ -161,10 +162,10 @@ void write_integer(uint64_t magnitude,
 
     std::string_view alt_str{};
     if(is_pointer) {
-        alt_str = format_detail::spec_prefix(spec);
+        alt_str = spec_prefix(spec);
     } else if(spec.alternate) {
         if(spec.type != format_spec::Type::Octal || original_magnitude != 0) {
-            alt_str = format_detail::spec_prefix(spec);
+            alt_str = spec_prefix(spec);
         }
     }
 
@@ -189,7 +190,8 @@ void write_integer(uint64_t magnitude,
     out.write(digit_view);
 }
 
-void write_signed(int64_t value, const format_spec& spec, CountingSink& out) noexcept {
+inline constexpr void
+    write_signed(int64_t value, const format_spec& spec, CountingSink& out) noexcept {
     // Negating INT64_MIN overflows, so compute magnitude via unsigned two's complement.
     const uint64_t magnitude =
         value < 0 ? ~static_cast<uint64_t>(value) + 1 : static_cast<uint64_t>(value);
@@ -197,7 +199,8 @@ void write_signed(int64_t value, const format_spec& spec, CountingSink& out) noe
 }
 
 // Format one captured argument according to the parsed placeholder spec.
-void write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out) noexcept {
+inline constexpr void
+    write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out) noexcept {
     std::visit(
         [&spec, &out](const auto& value) {
             using value_type = std::remove_cvref_t<decltype(value)>;
@@ -206,7 +209,7 @@ void write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out
             } else if constexpr(std::is_same_v<value_type, bool>) {
                 write_text(value ? "true" : "false", spec, out);
             } else if constexpr(std::is_same_v<value_type, char>) {
-                if(format_detail::is_integer_type(spec.type)) {
+                if(is_integer_type(spec.type)) {
                     if constexpr(std::is_signed_v<char>) {
                         write_signed(static_cast<int64_t>(value), spec, out);
                     } else {
@@ -220,7 +223,15 @@ void write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out
                 if(ptr_spec.type != format_spec::Type::UpperPointer) {
                     ptr_spec.type = format_spec::Type::Pointer;
                 }
-                write_integer(reinterpret_cast<uintptr_t>(value), false, ptr_spec, true, out);
+                if consteval {
+                    if(value == nullptr) {
+                        write_integer(0, false, ptr_spec, true, out);
+                    } else {
+                        error_non_null_pointer_in_consteval();
+                    }
+                } else {
+                    write_integer(reinterpret_cast<uintptr_t>(value), false, ptr_spec, true, out);
+                }
             } else if constexpr(std::is_same_v<value_type, int64_t>) {
                 write_signed(value, spec, out);
             } else {
@@ -230,36 +241,38 @@ void write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out
         arg);
 }
 
-}  // namespace
+}  // namespace format_detail
 
-size_t vformat_to(FormatSink& sink, std::string_view fmt, format_args args) noexcept {
-    CountingSink out{sink};
+inline constexpr size_t
+    vformat_to(FormatSink& sink, std::string_view fmt, format_args args) noexcept {
+    format_detail::CountingSink out{sink};
 
     struct RenderHandler {
-        CountingSink& out;
+        format_detail::CountingSink& out;
         format_args args;
         size_t next = 0;
 
-        void on_text(std::string_view text) noexcept {
+        constexpr void on_text(std::string_view text) noexcept {
             out.write(text);
         }
 
-        void on_unmatched_left() noexcept {
+        constexpr void on_unmatched_left() noexcept {
             out.putc('{');
         }
 
-        void on_unmatched_right() noexcept {
+        constexpr void on_unmatched_right() noexcept {
             out.putc('}');
         }
 
-        void on_placeholder(std::string_view raw, std::string_view body) noexcept {
-            const std::optional<format_spec> spec = format_detail::parse_placeholder(body);
+        constexpr void on_placeholder(std::string_view raw, std::string_view body) noexcept {
+            const std::optional<format_detail::format_spec> spec =
+                format_detail::parse_placeholder(body);
             if(!spec.has_value()) {
                 // Keep text rejected by the grammar so a malformed runtime
                 // format string stays readable even when no arguments remain.
                 out.write(raw);
             } else if(next < args.size()) {
-                write_arg(args[next], *spec, out);
+                format_detail::write_arg(args[next], *spec, out);
             }
             ++next;
         }
@@ -270,8 +283,9 @@ size_t vformat_to(FormatSink& sink, std::string_view fmt, format_args args) noex
     return out.count();
 }
 
-size_t vformat_to(std::span<char> out, std::string_view fmt, format_args args) noexcept {
-    BufferSink sink{out};
+inline constexpr size_t
+    vformat_to(std::span<char> out, std::string_view fmt, format_args args) noexcept {
+    format_detail::BufferSink sink{out};
     (void)vformat_to(sink, fmt, args);
     return sink.written();
 }

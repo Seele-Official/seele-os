@@ -7,10 +7,11 @@
 namespace {
 
 struct item {
-    item* next = nullptr;
-    item* prev = nullptr;
+    IntrusiveLink<item> node{};
     int id = 0;
 };
+
+static_assert(intrusive_node<item>);
 
 TEST(ListTest, IntrusiveOperationsAndIterators) {
     IntrusiveList<item> list;
@@ -51,14 +52,15 @@ TEST(ListTest, IntrusiveOperationsAndIterators) {
 
     list.erase(&a);
     EXPECT_EQ(list.front(), &b);
-    EXPECT_EQ(a.next, nullptr);
-    EXPECT_EQ(a.prev, nullptr);
+    EXPECT_FALSE(a.node.is_linked());
+    EXPECT_EQ(a.node.next, nullptr);
+    EXPECT_EQ(a.node.prev, nullptr);
 
     EXPECT_EQ(list.pop_back(), &d);
     list.clear();
     EXPECT_TRUE(list.empty());
-    EXPECT_EQ(b.next, nullptr);
-    EXPECT_EQ(c.next, nullptr);
+    EXPECT_EQ(b.node.next, nullptr);
+    EXPECT_EQ(c.node.next, nullptr);
 }
 
 class DualNode {
@@ -83,14 +85,14 @@ private:
     IntrusiveLink<DualNode> m_secondary{};
 
 public:
-    using PrimaryList = MemberIntrusiveList<DualNode, &DualNode::m_primary>;
-    using SecondaryList = MemberIntrusiveList<DualNode, &DualNode::m_secondary>;
+    using PrimaryList = IntrusiveList<DualNode, &DualNode::m_primary>;
+    using SecondaryList = IntrusiveList<DualNode, &DualNode::m_secondary>;
 };
 
 static_assert(std::is_trivially_destructible_v<DualNode::PrimaryList>);
 static_assert(std::is_trivially_destructible_v<DualNode::SecondaryList>);
 
-TEST(ListTest, MemberIntrusiveListDualMembership) {
+TEST(ListTest, ExplicitMemberDualMembership) {
     DualNode::PrimaryList primary;
     DualNode::SecondaryList secondary;
 

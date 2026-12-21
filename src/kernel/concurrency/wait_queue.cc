@@ -47,12 +47,12 @@ void WaitQueue::wake_all() noexcept {
 
 bool WaitQueue::finish_wait(waiter& entry) noexcept {
     if(entry.woken) {
-        SEELE_ASSERT(entry.next == nullptr && entry.prev == nullptr,
+        SEELE_ASSERT(entry.node.next == nullptr && entry.node.prev == nullptr,
                      "WaitQueue::finish_wait(): woken waiter still linked");
         return true;
     }
 
-    SEELE_ASSERT(entry.next != nullptr && entry.prev != nullptr,
+    SEELE_ASSERT(entry.node.next != nullptr && entry.node.prev != nullptr,
                  "WaitQueue::finish_wait(): un-woken waiter is not linked");
     m_waiters.erase(&entry);
     entry.thread = nullptr;

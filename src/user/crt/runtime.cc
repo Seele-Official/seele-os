@@ -2,9 +2,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <source_location>
+#include <string_view>
 
+#include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
+#include "util/assert.h"
+#include "util/format.h"
 
 extern "C" {
 
@@ -49,3 +54,23 @@ extern "C" {
     }
 
 }  // extern "C"
+
+void debug::vassert_fail(std::source_location location,
+                         const char* condition,
+                         std::string_view fmt,
+                         format_args args) noexcept {
+    user::FdSink sink{uapi::STDERR_FD};
+    ::format_to(sink,
+                "user: assertion failed at {}:{}: {}",
+                location.file_name(),
+                location.line(),
+                condition != nullptr ? condition : "(null)");
+    if(!fmt.empty()) {
+        sink.write(": ");
+        ::vformat_to(sink, fmt, args);
+    }
+    sink.putc('\n');
+    // user::sys::exit() is [[noreturn]] and does not unwind local destructors.
+    sink.flush();
+    user::sys::exit(134);
+}

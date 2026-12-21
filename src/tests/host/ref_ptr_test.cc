@@ -134,4 +134,10 @@ TEST(RefPtrTest, TryRetainAndCustomZeroRefsHook) {
     EXPECT_TRUE(hook_called);
 }
 
+TEST(RefPtrTest, HostAssertFormattingAndNullDereference) {
+    const RefPtr<Tracked> empty;
+    EXPECT_DEATH((void)*empty, "dereferencing null");
+    EXPECT_DEATH(SEELE_ASSERT(false, "code={} hex={:#x}", 42, 0x1au), "code=42 hex=0x1a");
+}
+
 }  // namespace

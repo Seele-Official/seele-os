@@ -6,8 +6,6 @@ include(GoogleTest)
 add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/proc/elf_format.cc"
-    "${PROJECT_SOURCE_DIR}/src/util/format.cc"
-    panic_stub.cc
     addr_test.cc
     elf_test.cc
     fdt_test.cc
@@ -28,6 +26,7 @@ target_include_directories(seele_host_tests SYSTEM PRIVATE
     "${LIBFDT_INCLUDE_DIR}"
 )
 target_compile_definitions(seele_host_tests PRIVATE
+    SEELE_HOST=1
     SEELE_FDT_MAX_DEPTH=32
     SEELE_LOG_LEVEL=0
 )

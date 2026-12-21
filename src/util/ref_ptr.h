@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "panic.h"
+#include "util/assert.h"
 
 template <typename Derived>
 class RefCounted {

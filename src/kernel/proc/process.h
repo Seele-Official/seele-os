@@ -280,7 +280,7 @@ private:
     IntrusiveLink<Process> m_manager_link{};
 
 public:
-    using ManagerList = MemberIntrusiveList<Process, &Process::m_manager_link>;
+    using ManagerList = IntrusiveList<Process, &Process::m_manager_link>;
 };
 
 // Terminate only the calling user thread. If this is the last attached thread

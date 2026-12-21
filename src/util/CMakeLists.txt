@@ -1,13 +1,5 @@
-# Freestanding utilities shared by both the kernel and user programs.
-add_library(seele_util STATIC
-    format.cc
-)
-target_include_directories(seele_util PUBLIC
+# Header-only freestanding utilities shared by both the kernel and user programs.
+add_library(seele_util INTERFACE)
+target_include_directories(seele_util INTERFACE
     "${PROJECT_SOURCE_DIR}/src"
-)
-target_compile_definitions(seele_util PRIVATE
-    $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
-)
-target_link_libraries(seele_util PRIVATE
-    seele_freestanding_options
 )

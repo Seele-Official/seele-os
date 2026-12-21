@@ -1,141 +1,110 @@
 #pragma once
 
 #include <cstddef>
+#include <meta>
+#include <string>
 #include <string_view>
 
-// Compile-time string used to build CSR instruction templates.
-//
-// N counts the terminating '\0', so size() is N - 1. The type is structural
-// (all members public, nothing but a char array), which is what lets GCC
-// accept a constexpr StaticString as the template of an extended `asm`
-// statement: the operand must be a string literal or a constexpr object with
-// `size` and `data` members.
-template <size_t N>
-struct StaticString {
-    static_assert(N > 0, "StaticString must be non-empty");
-    char m_data[N]{};
+#include "util/format.h"
 
-    // Zero-initialised: the result of a concatenation must stay NUL
-    // terminated even if a caller forgets to write the terminator.
+// Compile-time string view backed by static NUL-terminated storage promoted
+// with C++26 `std::define_static_string`.
+//
+// Stores public `m_data` and `m_size` rather than a `std::string_view` member
+// because `std::string_view` is non-structural (private fields), whereas a
+// structural `StaticString` can be used as a non-type template parameter (e.g.
+// `csr_register<StaticString{"sstatus"}>`) and as the template operand of an
+// extended `asm` statement via `size()` and `data()`.
+struct StaticString {
+    const char* m_data = "";
+    size_t m_size = 0;
+
     constexpr StaticString() noexcept = default;
 
-    consteval StaticString(const char (&str)[N]) noexcept {
-        for(size_t i = 0; i < N; ++i) {
-            m_data[i] = str[i];
-        }
-    }
+    consteval StaticString(std::string_view sv) noexcept :
+        m_data(std::define_static_string(sv)), m_size(sv.size()) {}
 
-    constexpr const char* data() const noexcept {
+    [[nodiscard]] constexpr const char* data() const noexcept {
         return m_data;
     }
 
-    constexpr char* data() noexcept {
+    [[nodiscard]] constexpr const char* c_str() const noexcept {
         return m_data;
     }
 
-    constexpr size_t size() const noexcept {
-        return N - 1;
+    [[nodiscard]] constexpr size_t size() const noexcept {
+        return m_size;
     }
 
-    constexpr char& operator[] (size_t i) noexcept {
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return m_size == 0;
+    }
+
+    [[nodiscard]] constexpr char operator[] (size_t i) const noexcept {
         return m_data[i];
     }
 
-    constexpr const char& operator[] (size_t i) const noexcept {
-        return m_data[i];
+    [[nodiscard]] constexpr std::string_view view() const noexcept {
+        return std::string_view{m_data, m_size};
     }
 
     constexpr operator std::string_view() const noexcept {
-        return std::string_view(m_data, N - 1);
+        return view();
     }
 
-    template <size_t M>
-    consteval StaticString<N + M - 1> operator+ (const StaticString<M>& other) const noexcept {
-        StaticString<N + M - 1> result;
-        for(size_t i = 0; i < N - 1; ++i) {
-            result[i] = m_data[i];
-        }
-        for(size_t i = 0; i < M; ++i) {
-            result[N - 1 + i] = other.m_data[i];
-        }
-        return result;
+    [[nodiscard]] friend constexpr bool operator== (StaticString lhs, StaticString rhs) noexcept {
+        return lhs.view() == rhs.view();
     }
 
-    template <size_t M>
-    consteval StaticString<N + M - 1> operator+ (const char (&str)[M]) const noexcept {
-        return *this + StaticString<M>{str};
+    [[nodiscard]] friend constexpr bool operator== (StaticString lhs,
+                                                    std::string_view rhs) noexcept {
+        return lhs.view() == rhs;
     }
+
+    friend consteval StaticString operator+ (StaticString lhs, StaticString rhs) noexcept;
+    friend consteval StaticString operator+ (StaticString lhs, std::string_view rhs) noexcept;
+    friend consteval StaticString operator+ (std::string_view lhs, StaticString rhs) noexcept;
 };
 
 namespace static_str_detail {
 
-// Compile-time diagnostic hooks: declared but intentionally undefined so any
-// call inside a consteval context fails compilation naming the broken rule.
-[[noreturn]] void error_unmatched_left_brace();
-[[noreturn]] void error_unmatched_right_brace();
-[[noreturn]] void error_unsupported_specifier();
-[[noreturn]] void error_wrong_number_of_placeholders();
-
-// Clamp the literal remainder to >= 1 so an invalid call with too many
-// arguments still instantiates `StaticString` and reports the placeholder-count
-// error cleanly instead of failing the N > 0 static_assert.
-template <size_t N, size_t... Ns>
-constexpr size_t FORMATTED_CAPACITY =
-    (N > 2 * sizeof...(Ns) ? N - 2 * sizeof...(Ns) : 1) + (0 + ... + (Ns - 1));
+[[nodiscard]] consteval StaticString concat(std::string_view lhs, std::string_view rhs) noexcept {
+    return {std::string{lhs} + std::string{rhs}};
+}
 
 }  // namespace static_str_detail
 
-// Compile-time formatting: each plain "{}" is replaced by the next argument
-// string, left to right (no format specifiers and no brace escapes). Validation
-// and substitution happen in a single consteval pass, returning an exactly
-// sized StaticString.
-template <size_t N, size_t... Ns>
-consteval auto format_staticstr(const char (&fmt)[N], const StaticString<Ns>&... args) noexcept {
-    StaticString<static_str_detail::FORMATTED_CAPACITY<N, Ns...>> result;
-    const std::string_view values[] = {std::string_view(args)..., std::string_view{}};
-    size_t argument = 0;
-    size_t out = 0;
+[[nodiscard]] consteval StaticString operator+ (StaticString lhs, StaticString rhs) noexcept {
+    return static_str_detail::concat(lhs.view(), rhs.view());
+}
 
-    for(size_t i = 0; i < N - 1;) {
-        if(fmt[i] == '{') {
-            if(i + 1 >= N - 1) {
-                static_str_detail::error_unmatched_left_brace();
+[[nodiscard]] consteval StaticString operator+ (StaticString lhs, std::string_view rhs) noexcept {
+    return static_str_detail::concat(lhs.view(), rhs);
+}
+
+[[nodiscard]] consteval StaticString operator+ (std::string_view lhs, StaticString rhs) noexcept {
+    return static_str_detail::concat(lhs, rhs.view());
+}
+
+// Compile-time formatting reusing the `util/format.h` grammar, validation, and
+// engine. Returns a `StaticString` backed by static NUL-terminated storage.
+template <typename... Args>
+[[nodiscard]] consteval StaticString format_staticstr(format_string<Args...> fmt,
+                                                      Args&&... args) noexcept {
+    struct StringSink final : public FormatSink {
+        std::string out;
+
+        constexpr void write(std::string_view text) noexcept override {
+            // Append byte-by-byte: libstdc++'s basic_string::_M_mutate tests
+            // `__s != nullptr`, which GCC 16 rejects in constant evaluation
+            // for pointers returned by std::define_static_string.
+            for(char c: text) {
+                out.push_back(c);
             }
-            if(fmt[i + 1] != '}') {
-                size_t end = i + 1;
-                while(end < N - 1 && fmt[end] != '}' && fmt[end] != '{') {
-                    ++end;
-                }
-                if(end < N - 1 && fmt[end] == '}') {
-                    static_str_detail::error_unsupported_specifier();
-                }
-                static_str_detail::error_unmatched_left_brace();
-            }
-            if(argument >= sizeof...(Ns)) {
-                static_str_detail::error_wrong_number_of_placeholders();
-            }
-            for(char value: values[argument]) {
-                if(out < result.size()) {
-                    result[out] = value;
-                }
-                ++out;
-            }
-            ++argument;
-            i += 2;
-        } else if(fmt[i] == '}') {
-            static_str_detail::error_unmatched_right_brace();
-        } else {
-            if(out < result.size()) {
-                result[out] = fmt[i];
-            }
-            ++out;
-            ++i;
         }
-    }
+    };
 
-    if(argument != sizeof...(Ns)) {
-        static_str_detail::error_wrong_number_of_placeholders();
-    }
-
-    return result;
+    StringSink sink;
+    (void)::vformat_to(sink, fmt.get(), ::make_format_args(args...));
+    return StaticString{std::string_view{sink.out}};
 }

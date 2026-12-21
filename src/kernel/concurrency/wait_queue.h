@@ -36,8 +36,7 @@ class WaitQueue {
 private:
     // Stack-allocated intrusive link representing one blocked thread.
     struct waiter {
-        waiter* next = nullptr;
-        waiter* prev = nullptr;
+        IntrusiveLink<waiter> node{};
         proc::Thread* thread = nullptr;
         bool woken = false;
     };
