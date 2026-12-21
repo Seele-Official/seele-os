@@ -6,7 +6,7 @@
 // advanced past the 4-byte `ecall` instruction and S-mode interrupts have been
 // re-enabled (so blocking calls such as `read()` can sleep on UART input).
 
-#include "trap.h"
+#include "arch/trap.h"
 
 namespace syscall {
 

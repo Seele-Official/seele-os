@@ -9,6 +9,6 @@
 
 namespace drivers::irq {
 
-extern const driver::descriptor PLIC_DRIVER;
+extern const drivers::descriptor PLIC_DRIVER;
 
 }  // namespace drivers::irq

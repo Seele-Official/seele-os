@@ -2,12 +2,12 @@
 
 // The device model: firmware-described devices and their typed resources.
 //
-// `platform/device.cc` translates FDT nodes into `device::Device` with typed
+// `platform/device.cc` translates FDT nodes into `platform::Device` with typed
 // MMIO windows (`phys_range`) and interrupt lines (`irq_line`), so drivers
 // never include `fdt/fdt.h` or decode raw device-tree cells.
 //
 // Storage is entirely static: an array of devices plus flat typed pools for
-// MMIO ranges and IRQ lines. A device id is its index in `all()`.
+// MMIO ranges and IRQ lines. A device id is its index in `devices()`.
 
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +22,7 @@ namespace fdt {
 class Tree;
 }
 
-namespace device {
+namespace platform {
 
 struct irq_line {
     uint32_t controller;  // device id of the interrupt controller, or UINT32_MAX if unknown
@@ -41,14 +41,6 @@ struct irq_line {
 constexpr size_t MAX_DEVICES = SEELE_MAX_DEVICES;
 constexpr size_t MAX_RESOURCES = SEELE_MAX_RESOURCES;
 
-// Probe state, owned by the driver core. Every matched device is probed at most
-// once.
-enum class Status : uint8_t {
-    Unbound,
-    Bound,
-    Failed,
-};
-
 // One device discovered from firmware.
 //
 // Stores only its structure-block byte offset (`m_fdt_offset`) into the
@@ -56,6 +48,14 @@ enum class Status : uint8_t {
 // `fdt/fdt.h` completely out of driver headers.
 class Device {
 public:
+    // Probe state, owned by the driver core. Every matched device is probed at
+    // most once.
+    enum class Status : uint8_t {
+        Unbound,
+        Bound,
+        Failed,
+    };
+
     Device() noexcept = default;
 
     // Node name as written in firmware, e.g. "serial@10000000".
@@ -97,7 +97,7 @@ public:
     }
 
 private:
-    friend void enumerate(const fdt::Tree& tree) noexcept;
+    friend void enumerate_devices(const fdt::Tree& tree) noexcept;
 
     uint32_t m_fdt_offset = 0;
     uint16_t m_mmio_begin = 0;
@@ -109,13 +109,13 @@ private:
 };
 
 // Every enumerated device, in depth-first tree order.
-[[nodiscard]] std::span<Device> all() noexcept;
+[[nodiscard]] std::span<Device> devices() noexcept;
 
 // Device with the given id, or nullptr when out of range.
-[[nodiscard]] Device* by_id(uint32_t id) noexcept;
+[[nodiscard]] Device* device_by_id(uint32_t id) noexcept;
 
 // Walk `tree` and populate the static device and resource pools. `tree` must
 // remain alive for the entire kernel lifetime.
-void enumerate(const fdt::Tree& tree) noexcept;
+void enumerate_devices(const fdt::Tree& tree) noexcept;
 
-}  // namespace device
+}  // namespace platform

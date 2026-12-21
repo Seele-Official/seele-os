@@ -2,7 +2,7 @@
 
 #include <source_location>
 
-#include "panic.h"
+#include "diag/panic.h"
 #include "proc/thread.h"
 #include "sched/sleep_mode.h"
 

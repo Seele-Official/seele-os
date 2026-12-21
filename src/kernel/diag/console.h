@@ -8,24 +8,25 @@
 //   string_views with the same grammar via vformat_to().
 // - Log / normal output (Path 2): serialized per call under the console
 //   spinlock and transmitted synchronously in chunks via
-//   ConsoleSink::write_sync() without scheduling (safe in early boot, normal
+//   console::Sink::write_sync() without scheduling (safe in early boot, normal
 //   threads, traps, and non-reentrant interrupts). Dropped once panic mode is
-//   latched so surviving harts do not clutter crash output. `LOG_*` and
-//   `console::log()`/`vlog()` are filtered against `-DSEELE_LOG_LEVEL`;
-//   `print()`/`println()` and emergency output are never filtered.
+//   latched so surviving harts do not clutter or contend with crash output.
+//   `LOG_*` and `console::log()`/`vlog()` are filtered against
+//   `-DSEELE_LOG_LEVEL`; `print()`/`println()` and emergency output are never
+//   filtered.
 // - Emergency output (Path 1): print_emergency()/println_emergency()/
 //   vprint_emergency() always bypass locks and write straight to
-//   ConsoleSink::write_emergency(), so panic() and stacktrace::print() cannot
-//   deadlock on console or device locks.
+//   console::Sink::write_emergency(), so panic() and debug::print_stacktrace()
+//   cannot deadlock on console or device locks.
 // - Interactive syscall I/O (Path 3) is separate and runs directly against the
-//   schedulable `CharDevice` interface (char_device.h).
+//   schedulable `dev::CharDevice` interface (dev/char_device.h).
 
 #include <cstddef>
 #include <cstdint>
 #include <source_location>
 #include <string_view>
 
-#include "console_sink.h"
+#include "diag/console_sink.h"
 #include "util/enum.h"
 #include "util/format.h"
 
@@ -89,22 +90,23 @@ constexpr uint8_t MIN_LOG_LEVEL = static_cast<uint8_t>(SEELE_LOG_LEVEL);
 }
 
 // Install `sink` as the active synchronous console output backend. Called by
-// the driver core when a probed object exposes `ConsoleSink` through
+// the driver core when a probed object exposes `console::Sink` through
 // `interface_cast`. Flushes any previous sink under the console lock before
 // handing over so early-to-driver transition preserves output order.
-void attach(ConsoleSink& sink) noexcept;
+void attach(Sink& sink) noexcept;
 
 // Lockless boot-time output attachment for the early platform console
-// (platform/early_console.h). Installs a polled `ConsoleSink` before locks,
+// (platform/early_console.h). Installs a polled `console::Sink` before locks,
 // interrupts, or other harts exist.
-void attach_boot(ConsoleSink& sink) noexcept;
+void attach_boot(Sink& sink) noexcept;
 
 // Whether an output sink (early or full driver) is attached.
 [[nodiscard]] bool attached() noexcept;
 
-// Drain all pending output on the attached ConsoleSink (including any buffered
-// async CharDevice TX on a shared UART) and wait until hardware is quiet.
-// Takes console + device locks (never schedules). No-op once panic is latched.
+// Drain all pending output on the attached console::Sink (including any
+// buffered async dev::CharDevice TX on a shared UART) and wait until hardware
+// is quiet. Takes console + device locks (never schedules). No-op once panic is
+// latched.
 void flush() noexcept;
 
 // Latch panic mode and silence the attached sink's interrupts without taking
@@ -112,9 +114,9 @@ void flush() noexcept;
 // through the dedicated emergency functions below.
 void enter_panic() noexcept;
 
-// Lock-free emergency output for panic() and stacktrace::print(). Always writes
-// directly via ConsoleSink::write_emergency() without touching console or
-// device locks.
+// Lock-free emergency output for panic() and debug::print_stacktrace(). Always
+// writes directly via console::Sink::write_emergency() without touching console
+// or device locks.
 void vprint_emergency(std::string_view fmt, format_args args) noexcept;
 void vprintln_emergency(std::string_view fmt, format_args args) noexcept;
 

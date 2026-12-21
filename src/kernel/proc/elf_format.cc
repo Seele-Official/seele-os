@@ -5,7 +5,7 @@
 #include <span>
 #include <string.h>
 
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "mm/addr.h"
 
 namespace elf {

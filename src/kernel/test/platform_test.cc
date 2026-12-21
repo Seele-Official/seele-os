@@ -3,12 +3,12 @@
 #include <span>
 #include <string.h>
 
-#include "char_device.h"
-#include "console.h"
-#include "console_sink.h"
-#include "hart.h"
-#include "power.h"
-#include "trap.h"
+#include "arch/hart.h"
+#include "arch/trap.h"
+#include "dev/char_device.h"
+#include "dev/power.h"
+#include "diag/console.h"
+#include "diag/console_sink.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "proc/thread.h"
@@ -26,32 +26,32 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     KTEST_EXPECT(!info.harts().empty());
     KTEST_EXPECT(info.timebase_frequency() > 0);
     KTEST_EXPECT(console::attached());
-    KTEST_EXPECT(char_device::active() != nullptr);
-    KTEST_EXPECT(power::can_poweroff());
+    KTEST_EXPECT(dev::active_char() != nullptr);
+    KTEST_EXPECT(dev::can_poweroff());
 
     bool found_irq_controller = false;
     bool found_console_sink = false;
     bool found_char_device = false;
     bool found_power_device = false;
 
-    for(const device::Device& dev: device::all()) {
-        if(dev.status() != device::Status::Bound || dev.object() == nullptr) {
+    for(const platform::Device& item: platform::devices()) {
+        if(item.status() != platform::Device::Status::Bound || item.object() == nullptr) {
             continue;
         }
-        if(interface_cast<trap::ExternalController>(dev.object()) != nullptr) {
+        if(interface_cast<trap::ExternalController>(item.object()) != nullptr) {
             found_irq_controller = true;
-            KTEST_EXPECT_EQ(interface_cast<PowerDevice>(dev.object()), nullptr);
+            KTEST_EXPECT_EQ(interface_cast<dev::PowerDevice>(item.object()), nullptr);
         }
-        if(interface_cast<ConsoleSink>(dev.object()) != nullptr) {
+        if(interface_cast<console::Sink>(item.object()) != nullptr) {
             found_console_sink = true;
         }
-        if(interface_cast<CharDevice>(dev.object()) != nullptr) {
+        if(interface_cast<dev::CharDevice>(item.object()) != nullptr) {
             found_char_device = true;
         }
-        if(interface_cast<PowerDevice>(dev.object()) != nullptr) {
+        if(interface_cast<dev::PowerDevice>(item.object()) != nullptr) {
             found_power_device = true;
-            KTEST_EXPECT_EQ(interface_cast<ConsoleSink>(dev.object()), nullptr);
-            KTEST_EXPECT_EQ(interface_cast<CharDevice>(dev.object()), nullptr);
+            KTEST_EXPECT_EQ(interface_cast<console::Sink>(item.object()), nullptr);
+            KTEST_EXPECT_EQ(interface_cast<dev::CharDevice>(item.object()), nullptr);
         }
     }
 
@@ -62,8 +62,8 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
 }
 
 KTEST_CASE(platform, char_device_blocking_write) {
-    CharDevice* const dev = char_device::active();
-    KTEST_ASSERT(dev != nullptr);
+    dev::CharDevice* const chr = dev::active_char();
+    KTEST_ASSERT(chr != nullptr);
 
     // Exceed Ns16550's 128-byte TX ring so this exercises the WaitQueue sleep
     // and UART TX-empty IRQ wakeup path end to end.
@@ -73,14 +73,14 @@ KTEST_CASE(platform, char_device_blocking_write) {
     memcpy(payload, "[ktest-char] ", 13);
     payload[PAYLOAD_SIZE - 1] = '\n';
 
-    const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+    const auto res = chr->write(std::span<const char>{payload, PAYLOAD_SIZE});
     KTEST_ASSERT(res.has_value());
     KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
 }
 
 KTEST_SMP_CASE(platform, smp_log_and_char_write) {
-    CharDevice* const dev = char_device::active();
-    KTEST_ASSERT(dev != nullptr);
+    dev::CharDevice* const chr = dev::active_char();
+    KTEST_ASSERT(chr != nullptr);
 
     ktest::barrier();
 
@@ -92,7 +92,7 @@ KTEST_SMP_CASE(platform, smp_log_and_char_write) {
         payload[PAYLOAD_SIZE - 1] = '\n';
 
         for(int round = 0; round < 3; ++round) {
-            const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+            const auto res = chr->write(std::span<const char>{payload, PAYLOAD_SIZE});
             KTEST_ASSERT(res.has_value());
             KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
         }
@@ -109,8 +109,8 @@ KTEST_SMP_CASE(platform, smp_log_and_char_write) {
 }
 
 KTEST_SMP_CASE(platform, smp_char_device_concurrent_write) {
-    CharDevice* const dev = char_device::active();
-    KTEST_ASSERT(dev != nullptr);
+    dev::CharDevice* const chr = dev::active_char();
+    KTEST_ASSERT(chr != nullptr);
 
     // Exceed Ns16550's 128-byte TX ring from every hart concurrently so
     // `m_tx_writer` (Mutex) serializes multi-chunk writers across harts.
@@ -123,7 +123,7 @@ KTEST_SMP_CASE(platform, smp_char_device_concurrent_write) {
 
     ktest::barrier();
     {
-        const auto res = dev->write(std::span<const char>{payload, PAYLOAD_SIZE});
+        const auto res = chr->write(std::span<const char>{payload, PAYLOAD_SIZE});
         KTEST_ASSERT(res.has_value());
         KTEST_EXPECT_EQ(*res, PAYLOAD_SIZE);
     }
@@ -155,15 +155,15 @@ KTEST_CASE(platform, char_device_read_interrupt_fast_path) {
     if(cpuid() != 0) {
         return;
     }
-    CharDevice* const dev = char_device::active();
-    KTEST_ASSERT(dev != nullptr);
+    dev::CharDevice* const chr = dev::active_char();
+    KTEST_ASSERT(chr != nullptr);
 
     proc::Thread* const self = sched::current();
     KTEST_ASSERT(self != nullptr);
     self->set_interrupt_flag(proc::INTERRUPT_SIGNAL);
 
     char rx[8]{};
-    const auto res = dev->read(std::span<char>{rx, sizeof(rx)});
+    const auto res = chr->read(std::span<char>{rx, sizeof(rx)});
     self->clear_interrupt_flags(proc::INTERRUPT_SIGNAL);
 
     KTEST_ASSERT(!res.has_value());

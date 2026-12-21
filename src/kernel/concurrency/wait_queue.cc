@@ -1,6 +1,6 @@
 #include "concurrency/wait_queue.h"
 
-#include "panic.h"
+#include "diag/panic.h"
 #include "sched/schedule.h"
 
 sched::SleepTicket WaitQueue::prepare_wait(waiter& entry, sched::SleepMode mode) noexcept {

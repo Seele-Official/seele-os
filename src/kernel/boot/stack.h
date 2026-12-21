@@ -44,7 +44,7 @@
 #ifdef __cplusplus
 #include <cstddef>
 
-#include "hart.h"
+#include "arch/hart.h"
 
 namespace boot {
 

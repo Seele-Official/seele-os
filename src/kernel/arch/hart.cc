@@ -1,7 +1,7 @@
-#include "hart.h"
+#include "arch/hart.h"
 
-#include "panic.h"
-#include "riscv.h"
+#include "arch/riscv.h"
+#include "diag/panic.h"
 
 using namespace riscv::registers;
 

@@ -3,15 +3,15 @@
 #include <cstdint>
 #include <string.h>
 
-#include "char_device.h"
-#include "console.h"
-#include "hart.h"
 #include "linker.h"
-#include "panic.h"
-#include "riscv.h"
-#include "trap.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
+#include "arch/trap.h"
 #include "boot/stack.h"
 #include "cxx/runtime.h"
+#include "dev/char_device.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "drivers/registry.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
@@ -112,7 +112,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // Build the single shared kernel root page table (direct map, heap
         // arenas, and shared kernel-stack window) and activate it on the boot
         // hart before touching the high-half heap or stack slots.
-        vm::k::init(plat.memory(), device::all());
+        vm::k::init(plat.memory(), platform::devices());
         vm::enable(vm::k::pagetable());
 
         // Initialize the process table and the single kernel-lifetime system
@@ -125,7 +125,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 
         // Probe controllers before devices so device IRQ registration can use
         // the installed external-interrupt controller.
-        driver::probe_all(device::all());
+        drivers::probe_all(platform::devices());
 
 #if SEELE_TESTS
         (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::runner_entry);
@@ -134,7 +134,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // character device is attached; an output-only early sink leaves this
         // hart running idle silently. Dropping the returned handle runs the
         // shell detached until its thread exits.
-        if(char_device::active() != nullptr) {
+        if(dev::active_char() != nullptr) {
             auto shell = proc::spawn_user_program("shell");
             if(!shell.has_value()) {
                 SEELE_PANIC("proc: failed to spawn embedded user shell (err={})", shell.error());

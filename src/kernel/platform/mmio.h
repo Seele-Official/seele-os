@@ -10,7 +10,7 @@
 #include <optional>
 #include <type_traits>
 
-#include "panic.h"
+#include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
 #include "platform/device.h"
@@ -82,7 +82,7 @@ private:
 }
 
 // Convenience overload: map the `index`-th MMIO window of `device`.
-[[nodiscard]] inline std::optional<Region> map(const device::Device& device,
+[[nodiscard]] inline std::optional<Region> map(const platform::Device& device,
                                                size_t index = 0) noexcept {
     const auto range = device.mmio(index);
     return range ? map(*range) : std::nullopt;

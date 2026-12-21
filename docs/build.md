@@ -95,7 +95,7 @@ pixi run riscv64-unknown-elf-nm -u build-debug/kernel.elf build-debug/user/*.elf
 
 ## 调试与诊断实操
 
-断言宏见 [src/util/assert.h](../src/util/assert.h)，panic 语义见 [panic.h](../src/kernel/panic.h)，日志与格式串检查见 [console.h](../src/kernel/console.h) 与 [src/util/format.h](../src/util/format.h)，帧指针栈回溯见 [stacktrace.cc](../src/kernel/stacktrace.cc)。
+断言宏见 [src/util/assert.h](../src/util/assert.h)，panic 语义见 [panic.h](../src/kernel/diag/panic.h)，日志与格式串检查见 [console.h](../src/kernel/diag/console.h) 与 [src/util/format.h](../src/util/format.h)，帧指针栈回溯见 [stacktrace.cc](../src/kernel/diag/stacktrace.cc)。
 
 ### 地址符号化
 

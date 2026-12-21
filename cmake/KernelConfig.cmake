@@ -17,7 +17,7 @@ set(SEELE_LINKER_SCRIPT
     "${PROJECT_SOURCE_DIR}/src/kernel/linker.ld"
     CACHE FILEPATH "Kernel linker script")
 
-# SEELE_MAX_HARTS is the one hart bound: it is MAX_HARTS in hart.h, it sizes
+# SEELE_MAX_HARTS is the one hart bound: it is MAX_HARTS in arch/hart.h, it sizes
 # platform::Info's harts, every PerHart<T> table and the boot stack pool (one
 # dense cpuid slot each). A hart whose dense cpuid does not fit is parked by
 # _entry instead of running. There is deliberately no second "how many boot
@@ -37,7 +37,7 @@ set(SEELE_MAX_DEVICES 48 CACHE STRING "Platform bus device capacity")
 set(SEELE_MAX_RESOURCES 128 CACHE STRING "Platform bus resource capacity")
 set(SEELE_MAX_DRIVERS 32 CACHE STRING "Driver probe order capacity")
 # One entry per interrupt source the kernel routes to a driver. This is trap's
-# linear external-handler table (trap.cc), not the controller's source count
+# linear external-handler table (arch/trap.cc), not the controller's source count
 # (riscv,ndev): only sources some driver registers need a slot, and a full
 # table is a refused registration, not a bound that has to cover every line on
 # the board.
@@ -123,7 +123,7 @@ if(SEELE_UART_BAUD GREATER 4000000)
     message(FATAL_ERROR "seele: SEELE_UART_BAUD (${SEELE_UART_BAUD}) is not programmable")
 endif()
 
-# Normalize SEELE_LOG_LEVEL into the numeric threshold expected by console.h
+# Normalize SEELE_LOG_LEVEL into the numeric threshold expected by diag/console.h
 # (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR, 4=OFF).
 string(TOUPPER "${SEELE_LOG_LEVEL}" _seele_log_level_upper)
 if(_seele_log_level_upper STREQUAL "DEBUG")

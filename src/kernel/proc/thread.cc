@@ -5,9 +5,9 @@
 #include <optional>
 #include <utility>
 
-#include "panic.h"
-#include "riscv.h"
-#include "trap.h"
+#include "arch/riscv.h"
+#include "arch/trap.h"
+#include "diag/panic.h"
 #include "mm/heap.h"
 #include "mm/vm.h"
 #include "proc/process.h"

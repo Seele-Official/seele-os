@@ -8,10 +8,10 @@
 #include <utility>
 #include <string.h>
 
-#include "console.h"
-#include "panic.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 
 namespace proc {
 

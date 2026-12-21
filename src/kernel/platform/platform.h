@@ -18,7 +18,7 @@
 #include <span>
 #include <string_view>
 
-#include "hart.h"
+#include "arch/hart.h"
 #include "mm/addr.h"
 
 namespace platform {

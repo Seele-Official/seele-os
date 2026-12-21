@@ -1,12 +1,12 @@
-#include "stacktrace.h"
+#include "diag/stacktrace.h"
 
 #include <cstddef>
 #include <cstdint>
 
-#include "console.h"
-#include "hart.h"
 #include "linker.h"
+#include "arch/hart.h"
 #include "boot/stack.h"
+#include "diag/console.h"
 #include "mm/addr.h"
 #include "sched/schedule.h"
 
@@ -78,13 +78,13 @@ struct link {
 
 }  // namespace
 
-void stacktrace::print() noexcept {
+void debug::print_stacktrace() noexcept {
     // This function's own frame pointer is the caller's sp, so the first link
     // read here already belongs to the caller: the walker's frame is skipped
     // without a separate "skip N frames" count.
     uintptr_t fp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
 
-    for(size_t depth = 0; depth < MAX_DEPTH; ++depth) {
+    for(size_t depth = 0; depth < STACKTRACE_MAX_DEPTH; ++depth) {
         if(!in_stack(fp)) {
             return;
         }
@@ -107,5 +107,5 @@ void stacktrace::print() noexcept {
         fp = frame.fp;
     }
 
-    console::println_emergency("  ... truncated at {} frames", MAX_DEPTH);
+    console::println_emergency("  ... truncated at {} frames", STACKTRACE_MAX_DEPTH);
 }

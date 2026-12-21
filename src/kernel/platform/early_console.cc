@@ -10,8 +10,8 @@
 #include <cstdint>
 #include <string_view>
 
-#include "console.h"
-#include "console_sink.h"
+#include "diag/console.h"
+#include "diag/console_sink.h"
 #include "platform/mmio.h"
 #include "platform/ns16550_hw.h"
 
@@ -19,9 +19,9 @@ namespace platform {
 namespace {
 
 // Minimal polled 16550 output sink. Future OpenSBI early logging can sit right
-// beside this class as an `SbiSink final : public ConsoleSink` backend tried
+// beside this class as an `SbiSink final : public console::Sink` backend tried
 // before falling back to an FDT-described UART.
-class EarlyUart16550 final : public ConsoleSink {
+class EarlyUart16550 final : public console::Sink {
 public:
     constexpr EarlyUart16550() noexcept = default;
 

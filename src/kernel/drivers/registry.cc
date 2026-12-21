@@ -10,15 +10,15 @@
 #include <cstdint>
 #include <span>
 
-#include "char_device.h"
-#include "console.h"
-#include "console_sink.h"
-#include "power.h"
-#include "trap.h"
+#include "arch/trap.h"
+#include "dev/char_device.h"
+#include "dev/power.h"
+#include "diag/console.h"
+#include "diag/console_sink.h"
 #include "platform/device.h"
 #include "util/interface.h"
 
-namespace driver {
+namespace drivers {
 namespace {
 
 // Capacity of the probe-order array below. A build parameter
@@ -76,18 +76,18 @@ void wire_device(Queryable& object) noexcept {
     if(auto* controller = interface_cast<trap::ExternalController>(&object)) {
         trap::set_external_controller(*controller);
     }
-    if(auto* sink = interface_cast<ConsoleSink>(&object)) {
+    if(auto* sink = interface_cast<console::Sink>(&object)) {
         console::attach(*sink);
     }
-    if(auto* chars = interface_cast<CharDevice>(&object)) {
-        char_device::attach(*chars);
+    if(auto* chars = interface_cast<dev::CharDevice>(&object)) {
+        dev::attach(*chars);
     }
-    if(auto* pwr = interface_cast<PowerDevice>(&object)) {
-        power::attach(*pwr);
+    if(auto* pwr = interface_cast<dev::PowerDevice>(&object)) {
+        dev::attach(*pwr);
     }
 }
 
-void log_probe(const descriptor& descriptor, const device::Device& device) noexcept {
+void log_probe(const descriptor& descriptor, const platform::Device& device) noexcept {
     // The console may not exist yet (a UART driver is what normally creates
     // it), and a log line must never be the thing that crashes early boot.
     if(!console::attached()) {
@@ -98,14 +98,14 @@ void log_probe(const descriptor& descriptor, const device::Device& device) noexc
 
 // Probe once. Only successful, fully wired objects are published on the node;
 // failed probes leave it without an object and never fall back to another driver.
-void run_probe(device::Device& device, const descriptor& descriptor, void* priv) noexcept {
+void run_probe(platform::Device& device, const descriptor& descriptor, void* priv) noexcept {
     Queryable* object = descriptor.probe != nullptr ? descriptor.probe(device, priv) : nullptr;
     if(object != nullptr) {
         wire_device(*object);
         device.set_object(object);
-        device.set_status(device::Status::Bound);
+        device.set_status(platform::Device::Status::Bound);
     } else {
-        device.set_status(device::Status::Failed);
+        device.set_status(platform::Device::Status::Failed);
     }
     log_probe(descriptor, device);
 }
@@ -139,7 +139,7 @@ void order_level(InitLevel level, const descriptor** order, size_t& order_count)
 
 }  // namespace
 
-const descriptor* match(const device::Device& device) noexcept {
+const descriptor* match(const platform::Device& device) noexcept {
     const descriptor* best = nullptr;
     for(const descriptor* entry: registered()) {
         if(entry == nullptr || entry->match == nullptr) {
@@ -165,15 +165,15 @@ const descriptor* match(const device::Device& device) noexcept {
     return best;
 }
 
-void probe(InitLevel level, std::span<device::Device> devices) noexcept {
+void probe(InitLevel level, std::span<platform::Device> devices) noexcept {
     const descriptor* order[MAX_DRIVERS];
     size_t order_count = 0;
     order_level(level, order, order_count);
 
     for(size_t i = 0; i < order_count; ++i) {
         const descriptor& descriptor = *order[i];
-        for(device::Device& device: devices) {
-            if(device.status() != device::Status::Unbound) {
+        for(platform::Device& device: devices) {
+            if(device.status() != platform::Device::Status::Unbound) {
                 continue;
             }
             // A device belongs to exactly one level: the one its highest
@@ -193,7 +193,7 @@ void probe(InitLevel level, std::span<device::Device> devices) noexcept {
                     // different driver to a device whose resources are already
                     // half-consumed.
                     LOG_WARN("driver: private arena exhausted, skipping {}", descriptor.name);
-                    device.set_status(device::Status::Failed);
+                    device.set_status(platform::Device::Status::Failed);
                     continue;
                 }
             }
@@ -202,10 +202,10 @@ void probe(InitLevel level, std::span<device::Device> devices) noexcept {
     }
 }
 
-void probe_all(std::span<device::Device> devices) noexcept {
+void probe_all(std::span<platform::Device> devices) noexcept {
     probe(InitLevel::Core, devices);
     probe(InitLevel::Device, devices);
     probe(InitLevel::Late, devices);
 }
 
-}  // namespace driver
+}  // namespace drivers

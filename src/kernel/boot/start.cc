@@ -12,8 +12,8 @@
 #include <cstdint>
 #include <utility>
 
-#include "hart.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
 #include "boot/stack.h"
 #include "mm/addr.h"
 

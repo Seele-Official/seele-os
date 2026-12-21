@@ -5,8 +5,8 @@
 #include <string>
 #include <string_view>
 
-#include "char_device.h"
-#include "console_sink.h"
+#include "dev/char_device.h"
+#include "diag/console_sink.h"
 #include "util/interface.h"
 #include <gtest/gtest.h>
 
@@ -90,7 +90,7 @@ TEST(InterfaceTest, MultipleInheritanceCastAndIdentity) {
     EXPECT_EQ(interface_cast<AlphaInterface>(static_cast<const Queryable*>(nullptr)), nullptr);
 }
 
-class SinkOnlyDevice final : public Implements<ConsoleSink> {
+class SinkOnlyDevice final : public Implements<console::Sink> {
 public:
     void write_sync(std::string_view data) noexcept override {
         sync_out.append(data.data(), data.size());
@@ -114,7 +114,7 @@ public:
     bool panicked = false;
 };
 
-class CharOnlyDevice final : public Implements<CharDevice> {
+class CharOnlyDevice final : public Implements<dev::CharDevice> {
 public:
     [[nodiscard]] std::expected<std::size_t, int64_t>
         read(std::span<char> buffer) noexcept override {
@@ -134,7 +134,7 @@ public:
     std::string stream_out;
 };
 
-class DualConsoleDevice final : public Implements<ConsoleSink, CharDevice> {
+class DualConsoleDevice final : public Implements<console::Sink, dev::CharDevice> {
 public:
     void write_sync(std::string_view data) noexcept override {
         sync_out.append(data.data(), data.size());
@@ -173,14 +173,14 @@ TEST(InterfaceTest, ConsoleSinkAndCharDeviceOrthogonal) {
     CharOnlyDevice char_only{};
     DualConsoleDevice dual{};
 
-    EXPECT_NE(interface_cast<ConsoleSink>(&sink_only), nullptr);
-    EXPECT_EQ(interface_cast<CharDevice>(&sink_only), nullptr);
+    EXPECT_NE(interface_cast<console::Sink>(&sink_only), nullptr);
+    EXPECT_EQ(interface_cast<dev::CharDevice>(&sink_only), nullptr);
 
-    EXPECT_EQ(interface_cast<ConsoleSink>(&char_only), nullptr);
-    EXPECT_NE(interface_cast<CharDevice>(&char_only), nullptr);
+    EXPECT_EQ(interface_cast<console::Sink>(&char_only), nullptr);
+    EXPECT_NE(interface_cast<dev::CharDevice>(&char_only), nullptr);
 
-    auto* sink = interface_cast<ConsoleSink>(&dual);
-    auto* chars = interface_cast<CharDevice>(&dual);
+    auto* sink = interface_cast<console::Sink>(&dual);
+    auto* chars = interface_cast<dev::CharDevice>(&dual);
     ASSERT_NE(sink, nullptr);
     ASSERT_NE(chars, nullptr);
     EXPECT_NE(reinterpret_cast<void*>(sink), reinterpret_cast<void*>(chars));

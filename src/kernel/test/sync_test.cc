@@ -3,8 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "hart.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/latch.h"
 #include "concurrency/lock_guard.h"

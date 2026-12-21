@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <span>
 
-#include "riscv.h"
+#include "arch/riscv.h"
 
 enum class Paddr : uint64_t {};
 enum class Vaddr : uint64_t {};

@@ -3,11 +3,13 @@
 // System power-off interface and kernel shutdown entry points.
 //
 // Drivers that control machine power state (such as QEMU virt's `sifive_test`
-// syscon finisher) implement `PowerDevice` and are attached automatically by
-// the driver core when probed. Callers above the driver layer use `power::`
+// syscon finisher) implement `dev::PowerDevice` and are attached automatically
+// by the driver core when probed. Callers above the driver layer use `dev::`
 // entry points without depending on concrete hardware.
 
 #include <cstdint>
+
+namespace dev {
 
 class PowerDevice {
 public:
@@ -24,13 +26,11 @@ protected:
     ~PowerDevice() = default;
 };
 
-namespace power {
-
 // Register `device` as the active system power controller. Called by the driver
-// core when a probed object exposes `PowerDevice` via `interface_cast`.
+// core when a probed object exposes `dev::PowerDevice` via `interface_cast`.
 void attach(PowerDevice& device) noexcept;
 
-// Whether a `PowerDevice` has been attached.
+// Whether a `dev::PowerDevice` has been attached.
 [[nodiscard]] bool can_poweroff() noexcept;
 
 // Flush console output, disable local interrupts, request hardware power-off
@@ -39,8 +39,8 @@ void attach(PowerDevice& device) noexcept;
 [[noreturn]] void poweroff(uint16_t code = 0) noexcept;
 
 // Lock-free emergency power-off hook for panic paths. Does not flush normal
-// console queues or take locks; returns if no `PowerDevice` is attached or if
-// hardware shutdown does not halt execution immediately.
+// console queues or take locks; returns if no `dev::PowerDevice` is attached or
+// if hardware shutdown does not halt execution immediately.
 void poweroff_emergency(uint16_t code) noexcept;
 
-}  // namespace power
+}  // namespace dev

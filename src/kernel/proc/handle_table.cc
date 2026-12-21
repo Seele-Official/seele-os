@@ -5,8 +5,8 @@
 #include <utility>
 #include <variant>
 
-#include "panic.h"
 #include "concurrency/lock_guard.h"
+#include "diag/panic.h"
 #include "proc/process.h"
 
 namespace proc {

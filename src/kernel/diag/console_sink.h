@@ -3,25 +3,27 @@
 // Synchronous kernel output sink interface shared by the console and its
 // backends (early boot consoles and full UART drivers).
 //
-// `ConsoleSink` serves the two non-scheduling kernel output paths:
+// `console::Sink` serves the two non-scheduling kernel output paths:
 //   - Normal kernel logging/printing (`write_sync`): serialized by the console
 //     spinlock, may acquire the backend's own spinlock, never sleeps.
 //   - Panic/emergency output (`enter_panic` + `write_emergency`): completely
 //     lock-free hardware bypass so crash diagnostics cannot deadlock.
 //
 // Interactive, schedulable character-stream I/O (`read`/`write` for syscalls)
-// is an orthogonal interface (`CharDevice`, char_device.h) rather than a
-// subtype of `ConsoleSink`. A driver such as Ns16550 implements both via
-// `Implements<ConsoleSink, CharDevice, ...>`.
+// is an orthogonal interface (`dev::CharDevice`, dev/char_device.h) rather than
+// a subtype of `console::Sink`. A driver such as Ns16550 implements both via
+// `Implements<console::Sink, dev::CharDevice, ...>`.
 
 #include <string_view>
 
-class ConsoleSink {
+namespace console {
+
+class Sink {
 public:
     // Synchronously transmit `data` to hardware without scheduling.
     // Callable from early boot, normal threads, traps, and non-reentrant IRQs;
     // may take the device spinlock (lock order: console -> device). Backends
-    // that also buffer async CharDevice TX drain pending buffered bytes first
+    // that also buffer async dev::CharDevice TX drain pending buffered bytes first
     // so causal output order is preserved.
     virtual void write_sync(std::string_view data) noexcept = 0;
 
@@ -41,5 +43,7 @@ public:
 
 protected:
     // Backends live in static storage or the driver arena and are never freed.
-    ~ConsoleSink() = default;
+    ~Sink() = default;
 };
+
+}  // namespace console

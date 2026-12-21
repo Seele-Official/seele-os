@@ -16,8 +16,8 @@
 #include <new>
 #include <optional>
 
-#include "console.h"
-#include "trap.h"
+#include "arch/trap.h"
+#include "diag/console.h"
 #include "drivers/registry.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
@@ -137,9 +137,9 @@ private:
     uint32_t m_context;
 };
 
-static_assert(alignof(Plic) <= driver::PRIVATE_STATE_ALIGN);
+static_assert(alignof(Plic) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(device::Device& device, void* priv) noexcept {
+Queryable* probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
         return nullptr;
     }
@@ -163,10 +163,10 @@ Queryable* probe(device::Device& device, void* priv) noexcept {
 
 }  // namespace
 
-constinit const driver::descriptor PLIC_DRIVER{
+constinit const drivers::descriptor PLIC_DRIVER{
     .name = "plic",
     .match = MATCH,
-    .level = driver::InitLevel::Core,
+    .level = drivers::InitLevel::Core,
     .priority = 0,
     .priv_size = sizeof(Plic),
     .probe = probe,

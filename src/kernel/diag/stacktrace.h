@@ -20,26 +20,26 @@
 //
 // The cost is a 16-byte save area and a few instructions in every prologue and
 // epilogue in the kernel.
-namespace stacktrace {
+namespace debug {
 
-// Maximum number of frames print() reports. A deeper stack is almost always a
-// corrupted chain rather than a real call depth this kernel can reach.
-constexpr std::size_t MAX_DEPTH = 32;
+// Maximum number of frames print_stacktrace() reports. A deeper stack is almost
+// always a corrupted chain rather than a real call depth this kernel can reach.
+constexpr std::size_t STACKTRACE_MAX_DEPTH = 32;
 
 // Print the call stack of the caller, innermost first:
 //
 //   #0 0x00000000800012a4
 //   #1 0x0000000080000f10
 //
-// Frame #0 is the return address inside print()'s caller, so print() itself
-// never shows up. The addresses are link-time addresses; symbolize them on the
-// host with
+// Frame #0 is the return address inside print_stacktrace()'s caller, so
+// print_stacktrace() itself never shows up. The addresses are link-time
+// addresses; symbolize them on the host with
 //
 //   riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x800012a4
 //
 // Never allocates and never takes locks: prints directly through
 // console::println_emergency(), so it is safe from panic(), traps, and code
 // holding the console or device lock.
-void print() noexcept;
+void print_stacktrace() noexcept;
 
-}  // namespace stacktrace
+}  // namespace debug

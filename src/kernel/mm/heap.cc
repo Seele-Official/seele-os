@@ -4,10 +4,10 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "panic.h"
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"

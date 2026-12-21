@@ -129,7 +129,7 @@ user_trap:
     # --no-relax-gp and does not rely on gp.
     ld tp, 8(t6)
 
-    # Clear frame pointer so stacktrace::print() stops cleanly at the
+    # Clear frame pointer so debug::print_stacktrace() stops cleanly at the
     # user/kernel boundary instead of following a user-controlled s0.
     mv s0, zero
 
@@ -214,8 +214,8 @@ kernel_trap:
     csrr t0, sstatus
     sd t0, 256(sp)
 
-    # s0 is preserved untouched so stacktrace::print() can unwind through the
-    # interrupted kernel frame.
+    # s0 is preserved untouched so debug::print_stacktrace() can unwind through
+    # the interrupted kernel frame.
     mv a0, sp
     call kerneltrap
 

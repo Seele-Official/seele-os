@@ -3,7 +3,7 @@
 #include <optional>
 #include <string_view>
 
-#include "console.h"
+#include "diag/console.h"
 #include "mm/addr.h"
 #include "proc/elf_format.h"
 #include "uapi/syscall.h"

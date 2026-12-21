@@ -10,6 +10,6 @@
 
 namespace drivers::power {
 
-extern const driver::descriptor SIFIVE_TEST_DRIVER;
+extern const drivers::descriptor SIFIVE_TEST_DRIVER;
 
 }  // namespace drivers::power

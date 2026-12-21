@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <new>
 
-#include "power.h"
+#include "dev/power.h"
 #include "drivers/registry.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
@@ -27,7 +27,7 @@ constexpr uint64_t MIN_REGION_SIZE = sizeof(uint32_t);
 constexpr uint32_t FINISHER_FAIL = 0x3333u;
 constexpr uint32_t FINISHER_PASS = 0x5555u;
 
-class SifiveTest final : public Implements<PowerDevice> {
+class SifiveTest final : public Implements<dev::PowerDevice> {
 public:
     explicit SifiveTest(mmio::Region region) noexcept : m_region(region) {}
 
@@ -46,9 +46,9 @@ private:
     mmio::Region m_region;
 };
 
-static_assert(alignof(SifiveTest) <= driver::PRIVATE_STATE_ALIGN);
+static_assert(alignof(SifiveTest) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(device::Device& device, void* priv) noexcept {
+Queryable* probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
         return nullptr;
     }
@@ -63,10 +63,10 @@ Queryable* probe(device::Device& device, void* priv) noexcept {
 
 }  // namespace
 
-constinit const driver::descriptor SIFIVE_TEST_DRIVER{
+constinit const drivers::descriptor SIFIVE_TEST_DRIVER{
     .name = "sifive-test",
     .match = MATCH,
-    .level = driver::InitLevel::Core,
+    .level = drivers::InitLevel::Core,
     .priority = 0,
     .priv_size = sizeof(SifiveTest),
     .probe = probe,

@@ -1,11 +1,11 @@
-#include "trap.h"
+#include "arch/trap.h"
 
 #include <cstdint>
 
-#include "console.h"
-#include "hart.h"
-#include "panic.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "proc/process.h"
 #include "proc/syscall.h"
 #include "sched/schedule.h"
@@ -84,7 +84,7 @@ void warn_unhandled_source(uint32_t irq) noexcept {
 // give the hart away on purpose, in sched::sleep().) Both interrupt causes the
 // kernel handles are scheduling points: the timer preempts the running thread
 // (sched::schedule), and an external interrupt may have woken one -- the UART
-// receive/transmit interrupt wakes threads parked in CharDevice::read()/write()
+// receive/transmit interrupt wakes threads parked in dev::CharDevice::read()/write()
 // -- so it schedules too. Exceptions never schedule.
 
 // Traps that arrived from user mode: tvec.S's sscratch != 0 path, which
@@ -164,7 +164,7 @@ extern "C" void kerneltrap(trap_frame* frame) {
         case csr::scause::EXT_INT: {
             service_external();
             // An interrupt may have woken a thread -- UART RX/TX interrupts are
-            // what resume threads parked in CharDevice::read()/write(). The
+            // what resume threads parked in dev::CharDevice::read()/write(). The
             // woken thread belongs to this hart's ready list, so switching here
             // returns to it now instead of leaving it until the next timer tick,
             // which is the difference between an echo within microseconds and one

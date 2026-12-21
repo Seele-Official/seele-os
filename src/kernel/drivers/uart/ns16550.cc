@@ -1,15 +1,16 @@
 // 16550-compatible UART driver (drivers/uart/ns16550.h).
 //
 // Exposes three orthogonal interfaces through `Implements`:
-//   - `ConsoleSink`: synchronous non-scheduling kernel logging (`write_sync`,
+//   - `console::Sink`: synchronous non-scheduling kernel logging (`write_sync`,
 //     `flush`) and lock-free panic output (`enter_panic`, `write_emergency`).
-//   - `CharDevice`: schedulable thread-context bidirectional stream I/O
+//   - `dev::CharDevice`: schedulable thread-context bidirectional stream I/O
 //     (`read` / `write`) backed by interrupt-driven RX/TX ring buffers and
 //     `WaitQueue`s, with a sleepable writer lock (`Mutex`) serializing
 //     concurrent multi-chunk writes. Interrupt-driven mode is mandatory:
 //     probe() panics if no usable IRQ line can be attached.
 //   - `trap::ExternalHandler`: services RX/TX interrupts and wakes blocked
-//     `CharDevice` callers directly under `m_lock` (`m_lock -> scheduler lock`).
+//     `dev::CharDevice` callers directly under `m_lock` (`m_lock -> scheduler
+//     lock`).
 //
 // Uses the shared stateless 16550 port helper (platform/ns16550_hw.h) for
 // register I/O and setup.
@@ -24,16 +25,16 @@
 #include <span>
 #include <string_view>
 
-#include "char_device.h"
-#include "console.h"
-#include "console_sink.h"
-#include "hart.h"
-#include "panic.h"
-#include "trap.h"
+#include "arch/hart.h"
+#include "arch/trap.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/mutex.h"
 #include "concurrency/spinlock.h"
 #include "concurrency/wait_queue.h"
+#include "dev/char_device.h"
+#include "diag/console.h"
+#include "diag/console_sink.h"
+#include "diag/panic.h"
 #include "drivers/registry.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
@@ -57,7 +58,7 @@ constexpr uint32_t IRQ_PRIORITY = 1;
 constexpr uint32_t TX_CAPACITY = 128;
 constexpr uint32_t RX_CAPACITY = 64;
 
-class Ns16550 final : public Implements<ConsoleSink, CharDevice, trap::ExternalHandler> {
+class Ns16550 final : public Implements<console::Sink, dev::CharDevice, trap::ExternalHandler> {
 public:
     Ns16550(Port port, uint32_t clock) noexcept : m_port(port) {
         m_port.configure(clock);
@@ -83,7 +84,7 @@ public:
         return true;
     }
 
-    // ---- ConsoleSink (Path 2: synchronous log, Path 1: lock-free panic) ----
+    // ---- console::Sink (Path 2: synchronous log, Path 1: lock-free panic) ----
 
     void write_sync(std::string_view data) noexcept override {
         if(data.empty()) {
@@ -91,7 +92,7 @@ public:
         }
 
         LockGuard guard{m_lock};
-        // Drain any earlier async CharDevice TX before polling out kernel logs
+        // Drain any earlier async dev::CharDevice TX before polling out kernel logs
         // so causal output order is preserved. Keep IER_TX_EMPTY armed if
         // writers are waiting so the UART IRQ wakes them outside
         // console::g_lock (avoiding any console -> cpu->lock lock edge).
@@ -126,7 +127,7 @@ public:
         set_interrupt_enable(0);
     }
 
-    // ---- CharDevice (Path 3: schedulable bidirectional stream I/O) ----
+    // ---- dev::CharDevice (Path 3: schedulable bidirectional stream I/O) ----
 
     [[nodiscard]] std::expected<std::size_t, int64_t>
         read(std::span<char> buffer) noexcept override {
@@ -358,9 +359,9 @@ private:
     uint32_t m_rx_tail = 0;
 };
 
-static_assert(alignof(Ns16550) <= driver::PRIVATE_STATE_ALIGN);
+static_assert(alignof(Ns16550) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(device::Device& device, void* priv) noexcept {
+Queryable* probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
         return nullptr;
     }
@@ -391,10 +392,10 @@ Queryable* probe(device::Device& device, void* priv) noexcept {
 
 }  // namespace
 
-constinit const driver::descriptor NS16550_DRIVER{
+constinit const drivers::descriptor NS16550_DRIVER{
     .name = "ns16550",
     .match = MATCH,
-    .level = driver::InitLevel::Device,
+    .level = drivers::InitLevel::Device,
     .priority = 0,
     .priv_size = sizeof(Ns16550),
     .probe = probe,

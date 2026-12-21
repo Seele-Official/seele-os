@@ -24,7 +24,7 @@
 #include <cstddef>
 #include <new>
 
-#include "panic.h"
+#include "diag/panic.h"
 #include "mm/heap.h"
 
 namespace {

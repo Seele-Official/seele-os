@@ -22,7 +22,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "console.h"
+#include "diag/console.h"
 #include "util/format.h"
 
 namespace ktest {

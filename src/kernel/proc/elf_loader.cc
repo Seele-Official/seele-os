@@ -6,8 +6,8 @@
 #include <span>
 #include <string.h>
 
-#include "console.h"
-#include "riscv.h"
+#include "arch/riscv.h"
+#include "diag/console.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"

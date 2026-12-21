@@ -69,7 +69,11 @@ struct StaticString {
 namespace static_str_detail {
 
 [[nodiscard]] consteval StaticString concat(std::string_view lhs, std::string_view rhs) noexcept {
-    return {std::string{lhs} + std::string{rhs}};
+    std::string buffer;
+    buffer.reserve(lhs.size() + rhs.size());
+    buffer.append(lhs);
+    buffer.append(rhs);
+    return {buffer};
 }
 
 }  // namespace static_str_detail

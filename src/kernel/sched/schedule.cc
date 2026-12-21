@@ -5,11 +5,11 @@
 #include <source_location>
 #include <string_view>
 
-#include "hart.h"
-#include "panic.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/panic.h"
 #include "mm/vm.h"
 #include "proc/context.h"
 #include "proc/process.h"

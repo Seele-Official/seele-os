@@ -8,7 +8,7 @@
 #include <string_view>
 #include <utility>
 
-#include "console.h"
+#include "diag/console.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"

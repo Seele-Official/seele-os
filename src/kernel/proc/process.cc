@@ -7,10 +7,10 @@
 #include <utility>
 #include <string.h>
 
-#include "console.h"
-#include "panic.h"
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "concurrency/lock_guard.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "mm/heap.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"

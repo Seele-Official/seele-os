@@ -4,12 +4,12 @@
 #include <cstdint>
 #include <span>
 
-#include "console.h"
 #include "linker.h"
-#include "panic.h"
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
 

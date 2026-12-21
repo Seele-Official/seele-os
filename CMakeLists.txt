@@ -69,7 +69,7 @@ target_compile_options(seele_freestanding_options INTERFACE
     -fno-pie
     # Unwind tables are not needed for C++ (exceptions are off), but the kernel
     # does need to walk a call stack when it panics. Keeping s0 as a frame
-    # pointer is what stacktrace.cc reads: see src/kernel/stacktrace.h. It costs
+    # pointer is what diag/stacktrace.cc reads: see src/kernel/diag/stacktrace.h. It costs
     # a 16-byte save area and a few instructions in every function.
     -fno-omit-frame-pointer
     -fno-asynchronous-unwind-tables

@@ -3,10 +3,13 @@
 // Schedulable bidirectional character-device interface and active console
 // character-device binding for interactive I/O (syscalls).
 //
-// `CharDevice` is strictly orthogonal to `ConsoleSink` (console_sink.h):
-//   - `ConsoleSink` serves non-scheduling kernel log and lock-free panic paths.
-//   - `CharDevice` serves schedulable thread-context byte streams (`read` /
-//     `write` may sleep on wait queues until hardware interrupts make progress).
+// `dev::CharDevice` is strictly orthogonal to `console::Sink`
+// (diag/console_sink.h):
+//   - `console::Sink` serves non-scheduling kernel log and lock-free panic
+//     paths.
+//   - `dev::CharDevice` serves schedulable thread-context byte streams (`read`
+//     / `write` may sleep on wait queues until hardware interrupts make
+//     progress).
 //
 // Backends live in static storage or the driver arena and are never freed; the
 // binding below borrows the probed object pointer for the rest of the kernel.
@@ -15,6 +18,8 @@
 #include <cstdint>
 #include <expected>
 #include <span>
+
+namespace dev {
 
 class CharDevice {
 public:
@@ -46,14 +51,13 @@ protected:
     ~CharDevice() = default;
 };
 
-namespace char_device {
-
 // Bind `device` as the active interactive console character device used by
 // user-space stdio syscalls until a VFS / per-process file descriptor table
-// exists. Called by the driver core when a probed object exposes `CharDevice`.
+// exists. Called by the driver core when a probed object exposes
+// `dev::CharDevice`.
 void attach(CharDevice& device) noexcept;
 
 // Borrow the active interactive character device, or nullptr if none is bound.
-[[nodiscard]] CharDevice* active() noexcept;
+[[nodiscard]] CharDevice* active_char() noexcept;
 
-}  // namespace char_device
+}  // namespace dev

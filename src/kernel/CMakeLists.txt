@@ -12,14 +12,14 @@ add_executable(kernel
     boot/start.S
     boot/start.cc
     kmain.cc
-    panic.cc
-    power.cc
-    trap.cc
-    tvec.S
-    char_device.cc
-    console.cc
-    hart.cc
-    stacktrace.cc
+    arch/hart.cc
+    arch/trap.cc
+    arch/tvec.S
+    dev/char_device.cc
+    dev/power.cc
+    diag/console.cc
+    diag/panic.cc
+    diag/stacktrace.cc
     concurrency/spinlock.cc
     concurrency/wait_queue.cc
     concurrency/latch.cc

@@ -1,5 +1,5 @@
-// The platform bus: turn FDT nodes into device::Device with typed MMIO and IRQ
-// pools (platform/device.h).
+// The platform bus: turn FDT nodes into platform::Device with typed MMIO and
+// IRQ pools (platform/device.h).
 
 #include "platform/device.h"
 
@@ -9,10 +9,10 @@
 #include <span>
 #include <string_view>
 
-#include "console.h"
+#include "diag/console.h"
 #include "fdt/fdt.h"
 
-namespace device {
+namespace platform {
 namespace {
 
 const fdt::Tree* g_tree = nullptr;
@@ -134,7 +134,7 @@ struct controller_ref {
 
 }  // namespace
 
-void enumerate(const fdt::Tree& tree) noexcept {
+void enumerate_devices(const fdt::Tree& tree) noexcept {
     g_tree = &tree;
     g_device_count = 0;
     g_mmio_count = 0;
@@ -216,11 +216,11 @@ void enumerate(const fdt::Tree& tree) noexcept {
     }
 }
 
-std::span<Device> all() noexcept {
+std::span<Device> devices() noexcept {
     return std::span{g_devices, g_device_count};
 }
 
-Device* by_id(uint32_t id) noexcept {
+Device* device_by_id(uint32_t id) noexcept {
     return id < g_device_count ? &g_devices[id] : nullptr;
 }
 
@@ -265,4 +265,4 @@ std::optional<std::string_view> Device::string_property(std::string_view name) c
     return node_of(m_fdt_offset).property(name).string();
 }
 
-}  // namespace device
+}  // namespace platform

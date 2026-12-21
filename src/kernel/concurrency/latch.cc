@@ -4,8 +4,8 @@
 #include <cstdint>
 #include <source_location>
 
-#include "panic.h"
 #include "concurrency/lock_guard.h"
+#include "diag/panic.h"
 #include "sched/schedule.h"
 
 namespace {

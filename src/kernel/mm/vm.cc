@@ -7,11 +7,11 @@
 #include <span>
 #include <string.h>
 
-#include "console.h"
 #include "linker.h"
-#include "panic.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 
@@ -493,15 +493,15 @@ void map_physical_memory(const platform::MemoryMap& memory) noexcept {
 }
 
 // Map every device MMIO window read/write and non-executable.
-void map_devices(std::span<const device::Device> devices) noexcept {
-    phys_range ranges[device::MAX_RESOURCES];
+void map_devices(std::span<const platform::Device> devices) noexcept {
+    phys_range ranges[platform::MAX_RESOURCES];
     size_t count = 0;
-    for(const device::Device& entry: devices) {
+    for(const platform::Device& entry: devices) {
         for(const phys_range& mmio: entry.mmios()) {
             if(const auto range = direct_range(mmio.base, mmio.size)) {
-                SEELE_ASSERT(count < device::MAX_RESOURCES,
+                SEELE_ASSERT(count < platform::MAX_RESOURCES,
                              "vm: device MMIO count exceeds MAX_RESOURCES ({})",
-                             device::MAX_RESOURCES);
+                             platform::MAX_RESOURCES);
                 ranges[count++] = *range;
             }
         }
@@ -511,7 +511,7 @@ void map_devices(std::span<const device::Device> devices) noexcept {
 
 }  // namespace
 
-void init(const platform::MemoryMap& memory, std::span<const device::Device> devices) {
+void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices) {
     // Allocate and zero the single shared kernel root page table.
     const Paddr root = phymem::alloc();
     if(is_null(root)) {

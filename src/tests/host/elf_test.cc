@@ -4,7 +4,7 @@
 #include <span>
 #include <vector>
 
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "mm/addr.h"
 #include "proc/elf_format.h"
 #include <gtest/gtest.h>

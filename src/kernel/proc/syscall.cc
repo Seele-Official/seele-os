@@ -9,12 +9,12 @@
 #include <type_traits>
 #include <utility>
 
-#include "char_device.h"
-#include "console.h"
-#include "panic.h"
-#include "power.h"
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
+#include "dev/char_device.h"
+#include "dev/power.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
 #include "proc/handle_table.h"
@@ -98,8 +98,8 @@ extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) 
     if(count == 0) {
         return 0;
     }
-    CharDevice* const dev = char_device::active();
-    if(dev == nullptr) {
+    dev::CharDevice* const chr = dev::active_char();
+    if(chr == nullptr) {
         return uapi::err::NODEV;
     }
 
@@ -124,7 +124,7 @@ extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) 
     }
 
     char stage[READ_STAGE_SIZE]{};
-    const std::expected<size_t, int64_t> received = dev->read(std::span<char>{stage, chunk});
+    const std::expected<size_t, int64_t> received = chr->read(std::span<char>{stage, chunk});
     if(!received.has_value()) {
         return received.error();
     }
@@ -144,8 +144,8 @@ extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t 
     if(count == 0) {
         return 0;
     }
-    CharDevice* const dev = char_device::active();
-    if(dev == nullptr) {
+    dev::CharDevice* const chr = dev::active_char();
+    if(chr == nullptr) {
         return uapi::err::NODEV;
     }
 
@@ -166,7 +166,7 @@ extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t 
             return done > 0 ? static_cast<int64_t>(done) : uapi::err::FAULT;
         }
         const std::expected<size_t, int64_t> accepted =
-            dev->write(std::span<const char>{stage, chunk});
+            chr->write(std::span<const char>{stage, chunk});
         if(!accepted.has_value()) {
             return done > 0 ? static_cast<int64_t>(done) : accepted.error();
         }
@@ -211,10 +211,10 @@ extern "C" uint64_t sys_gettid() noexcept {
 }
 
 extern "C" int64_t sys_shutdown(uint16_t code) noexcept {
-    if(!power::can_poweroff()) {
+    if(!dev::can_poweroff()) {
         return uapi::err::NODEV;
     }
-    power::poweroff(code);
+    dev::poweroff(code);
 }
 
 extern "C" int64_t sys_close(uint64_t handle) noexcept {

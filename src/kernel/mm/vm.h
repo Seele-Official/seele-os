@@ -5,7 +5,7 @@
 #include <optional>
 #include <span>
 
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "mm/addr.h"
 #include "platform/device.h"
 #include "platform/platform.h"
@@ -144,7 +144,7 @@ constexpr uint64_t HEAP_ARENA_COUNT = 7;          // 16, 32, 64, 128, 256, 512, 
 // stacks, RAM, and device MMIO, then reserves empty level-1 tables for all heap
 // arenas and the shared kernel-stack window so shared root entries freeze on
 // return. Panics on OOM.
-void init(const platform::MemoryMap& memory, std::span<const device::Device> devices);
+void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices);
 
 // Physical address of the shared kernel root page table built by `init()`.
 // Serves directly as the system process's page table and as the parent template

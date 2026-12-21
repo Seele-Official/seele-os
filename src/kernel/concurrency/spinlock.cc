@@ -3,9 +3,9 @@
 #include <atomic>
 #include <cstdint>
 
-#include "hart.h"
-#include "panic.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
+#include "diag/panic.h"
 
 namespace {
 

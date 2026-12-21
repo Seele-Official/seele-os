@@ -7,14 +7,14 @@
 #include <string_view>
 #include <utility>
 
-#include "console.h"
-#include "hart.h"
-#include "panic.h"
-#include "power.h"
-#include "riscv.h"
+#include "arch/hart.h"
+#include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "dev/power.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "platform/platform.h"
 #include "sched/schedule.h"
 
@@ -308,11 +308,11 @@ void Context::fail_binary(const char* op,
 
     if(matched == 0) {
         println("[ktest] error: no test cases matched filter '{}'", filter);
-        power::poweroff(1);
+        dev::poweroff(1);
     }
 
     println("[ktest] summary: {} passed, {} failed ({} total)", passed, failed, matched);
-    power::poweroff(failed == 0 ? 0 : 1);
+    dev::poweroff(failed == 0 ? 0 : 1);
 }
 
 }  // namespace ktest

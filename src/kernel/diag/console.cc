@@ -1,4 +1,4 @@
-#include "console.h"
+#include "diag/console.h"
 
 #include <atomic>
 #include <cstddef>
@@ -14,8 +14,8 @@ namespace {
 
 // Active synchronous output sink (early console or full driver). Normal output
 // and flush serialize under `g_lock`; emergency output bypasses `g_lock`
-// completely and calls ConsoleSink::write_emergency().
-std::atomic<ConsoleSink*> g_sink{nullptr};
+// completely and calls console::Sink::write_emergency().
+std::atomic<console::Sink*> g_sink{nullptr};
 Spinlock g_lock{};
 
 // Latched by console::enter_panic() and never cleared. Once set, normal output
@@ -57,7 +57,7 @@ public:
         if(m_count == 0) {
             return;
         }
-        if(ConsoleSink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
+        if(console::Sink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
             const std::string_view chunk{m_stage, m_count};
             if(m_is_emergency) {
                 sink->write_emergency(chunk);
@@ -133,9 +133,9 @@ void vprint_impl(std::string_view fmt,
 
 namespace console {
 
-void attach(ConsoleSink& sink) noexcept {
+void attach(Sink& sink) noexcept {
     LockGuard guard{g_lock};
-    ConsoleSink* const previous = g_sink.load(std::memory_order_relaxed);
+    Sink* const previous = g_sink.load(std::memory_order_relaxed);
     if(previous != nullptr && previous != &sink) {
         // Finish any in-flight output from the previous sink before handing
         // over so early-console-to-driver transition does not corrupt or
@@ -145,7 +145,7 @@ void attach(ConsoleSink& sink) noexcept {
     g_sink.store(&sink, std::memory_order_release);
 }
 
-void attach_boot(ConsoleSink& sink) noexcept {
+void attach_boot(Sink& sink) noexcept {
     // Lockless: runs on the boot hart before other harts, interrupts, or
     // spinlock misuse paths are ready.
     g_sink.store(&sink, std::memory_order_release);
@@ -160,14 +160,14 @@ void flush() noexcept {
         return;
     }
     LockGuard guard{g_lock};
-    if(ConsoleSink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
+    if(Sink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
         sink->flush();
     }
 }
 
 void enter_panic() noexcept {
     g_panicking.store(true, std::memory_order_release);
-    if(ConsoleSink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
+    if(Sink* sink = g_sink.load(std::memory_order_acquire); sink != nullptr) {
         sink->enter_panic();
     }
 }

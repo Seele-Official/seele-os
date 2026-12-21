@@ -7,8 +7,8 @@
 #include <span>
 #include <string_view>
 
-#include "console.h"
-#include "panic.h"
+#include "diag/console.h"
+#include "diag/panic.h"
 #include "fdt/fdt.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
@@ -18,7 +18,7 @@
 namespace platform {
 namespace {
 
-// Kernel-lifetime storage owned here so `device::Device` offsets and borrowed
+// Kernel-lifetime storage owned here so `platform::Device` offsets and borrowed
 // string_views remain valid forever without leaking `fdt::Tree` into `kmain.cc`.
 fdt::Tree g_tree;
 Info g_info;
@@ -118,7 +118,7 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
 
     SEELE_ASSERT(g_tree.valid(), "fdt: invalid device tree, no devices discovered");
 
-    device::enumerate(g_tree);
+    enumerate_devices(g_tree);
 
     RangeList usable{g_info.m_memory.m_usable, g_info.m_memory.m_usable_count};
     RangeList reserved{g_info.m_memory.m_reserved, g_info.m_memory.m_reserved_count};

@@ -1,14 +1,14 @@
-#include "power.h"
+#include "dev/power.h"
 
 #include <atomic>
 #include <cstdint>
 
-#include "console.h"
-#include "riscv.h"
+#include "arch/riscv.h"
+#include "diag/console.h"
 
 namespace {
 
-std::atomic<PowerDevice*> g_device{nullptr};
+std::atomic<dev::PowerDevice*> g_device{nullptr};
 
 [[noreturn]] void park_hart() noexcept {
     riscv::intr_off();
@@ -20,7 +20,7 @@ std::atomic<PowerDevice*> g_device{nullptr};
 
 }  // namespace
 
-namespace power {
+namespace dev {
 
 void attach(PowerDevice& device) noexcept {
     g_device.store(&device, std::memory_order_release);
@@ -51,4 +51,4 @@ void poweroff_emergency(uint16_t code) noexcept {
     }
 }
 
-}  // namespace power
+}  // namespace dev

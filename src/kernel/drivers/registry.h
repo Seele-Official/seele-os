@@ -16,7 +16,7 @@
 #include "platform/device.h"
 #include "util/interface.h"
 
-namespace driver {
+namespace drivers {
 
 // Probe order. Levels are a hard boundary: a lower level runs to completion
 // before the next one starts. Core is for the allocator and interrupt
@@ -42,7 +42,7 @@ constexpr size_t PRIVATE_STATE_ALIGN = 16;
 // keep only a pointer here. Probe constructs and initialises an object, then
 // returns it on success, or nullptr on failure. The object and its interfaces
 // must live for the rest of the kernel; the core discovers and attaches them.
-using Probe = Queryable* (*)(device::Device & device, void* priv) noexcept;
+using Probe = Queryable* (*)(platform::Device & device, void* priv) noexcept;
 
 struct descriptor {
     const char* name;
@@ -59,13 +59,13 @@ struct descriptor {
 
 // The descriptor that should drive `device`: the match with the highest
 // priority, earliest registration first on a tie. nullptr when nothing matches.
-[[nodiscard]] const descriptor* match(const device::Device& device) noexcept;
+[[nodiscard]] const descriptor* match(const platform::Device& device) noexcept;
 
 // Probe every unbound device whose best match belongs to `level`, in
 // (priority descending, registration order) order. Each device is probed once.
-void probe(InitLevel level, std::span<device::Device> devices) noexcept;
+void probe(InitLevel level, std::span<platform::Device> devices) noexcept;
 
 // probe() at each level in order: Core, Device, Late.
-void probe_all(std::span<device::Device> devices) noexcept;
+void probe_all(std::span<platform::Device> devices) noexcept;
 
-}  // namespace driver
+}  // namespace drivers

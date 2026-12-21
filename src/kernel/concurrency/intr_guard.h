@@ -1,8 +1,8 @@
 #pragma once
 
-#include "panic.h"
-#include "riscv.h"
+#include "arch/riscv.h"
 #include "concurrency/spinlock.h"
+#include "diag/panic.h"
 
 // RAII guard that disables S-mode interrupts (sstatus.SIE) for the lifetime of
 // the enclosing scope and restores their previous state on exit.

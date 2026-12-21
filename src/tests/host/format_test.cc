@@ -7,7 +7,7 @@
 #include <string_view>
 #include <type_traits>
 
-#include "console.h"
+#include "diag/console.h"
 #include "util/format.h"
 #include "util/static_str.h"
 #include <gtest/gtest.h>

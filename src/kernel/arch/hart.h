@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "panic.h"
+#include "diag/panic.h"
 
 // Maximum number of harts the kernel can describe.
 //

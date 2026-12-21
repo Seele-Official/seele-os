@@ -17,7 +17,7 @@
 
 namespace {
 
-constinit const driver::descriptor* const DRIVERS[] = {
+constinit const drivers::descriptor* const DRIVERS[] = {
     &drivers::irq::PLIC_DRIVER,
     &drivers::power::SIFIVE_TEST_DRIVER,
     &drivers::uart::NS16550_DRIVER,
@@ -25,10 +25,10 @@ constinit const driver::descriptor* const DRIVERS[] = {
 
 }  // namespace
 
-namespace driver {
+namespace drivers {
 
 std::span<const descriptor* const> registered() noexcept {
     return DRIVERS;
 }
 
-}  // namespace driver
+}  // namespace drivers

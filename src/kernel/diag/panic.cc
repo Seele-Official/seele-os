@@ -1,13 +1,13 @@
-#include "panic.h"
+#include "diag/panic.h"
 
 #include <cstddef>
 #include <source_location>
 #include <string_view>
 
-#include "console.h"
-#include "power.h"
-#include "riscv.h"
-#include "stacktrace.h"
+#include "arch/riscv.h"
+#include "dev/power.h"
+#include "diag/console.h"
+#include "diag/stacktrace.h"
 
 #ifndef SEELE_TESTS
 #error "SEELE_TESTS is not defined: build the kernel through CMake (see CMakeLists.txt)"
@@ -24,7 +24,7 @@ namespace {
     riscv::intr_off();
     riscv::csrw(riscv::registers::sie, 0);
 #if SEELE_TESTS
-    power::poweroff_emergency(1);
+    dev::poweroff_emergency(1);
 #endif
     while(true) {
         riscv::wfi();
@@ -36,7 +36,8 @@ namespace {
 // interrupt can preempt the panicking code into the trap path, which schedules
 // other threads and leaves this hart running them -- the panic would then be
 // interleaved with, or never finish, its own report. It also keeps the frame
-// chain that stacktrace::print() walks from being swapped out under the walk.
+// chain that debug::print_stacktrace() walks from being swapped out under the
+// walk.
 // Latch the console's polled path only afterwards, so no part of the report can
 // still take a lock or depend on an interrupt.
 void begin_panic() noexcept {
@@ -76,7 +77,7 @@ void print_position(const char* file, int line, const char* function) noexcept {
     console::println_emergency("");
     print_position(file, line, function);
     console::println_emergency("stack trace:");
-    stacktrace::print();
+    debug::print_stacktrace();
     park();
 }
 
@@ -86,7 +87,7 @@ extern "C" [[noreturn]] void panic(const char* message) {
     begin_panic();
     console::println_emergency("panic: {}", message != nullptr ? message : "(null)");
     console::println_emergency("stack trace:");
-    stacktrace::print();
+    debug::print_stacktrace();
     park();
 }
 
@@ -98,7 +99,7 @@ void debug::vpanic(std::source_location location, std::string_view fmt, format_a
                    static_cast<int>(location.line()),
                    location.function_name());
     console::println_emergency("stack trace:");
-    stacktrace::print();
+    debug::print_stacktrace();
     park();
 }
 

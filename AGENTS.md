@@ -13,14 +13,14 @@
 
 Jump directly to the authoritative source headers and cross-module docs instead of scanning the repo blindly. Per-module API contracts, struct layouts, and config defaults live in source comments and [cmake/KernelConfig.cmake](cmake/KernelConfig.cmake). Use [README.md](README.md) for a high-level capability summary and [docs/conventions.md](docs/conventions.md) for naming, C++ Core Guidelines & freestanding rules, comments, and doc rules.
 
-| Task Area                         | Primary Source Paths                                                                                               | Cross-Module Doc                             |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------- |
-| Boot & cross-module design        | `src/kernel/boot/` (`start.S`, `start.cc`, `stack.h`), `kmain.cc`, `hart.*`, `linker.h`, `linker.ld`               | [docs/architecture.md](docs/architecture.md) |
-| Memory, Sv39 VM & heap            | `src/kernel/mm/` (`addr.h`, `kalloc.*`, `vm.*`, `heap.*`)                                                          | [docs/architecture.md](docs/architecture.md) |
-| FDT, devices, drivers, I/O        | `src/kernel/fdt/`, `platform/`, `drivers/`, `console.*`, `console_sink.h`, `char_device.*`, `src/util/interface.h` | [docs/architecture.md](docs/architecture.md) |
-| Threads, user processes & locks   | `src/kernel/proc/`, `src/kernel/sched/`, `trap.*`, `tvec.S`, `concurrency/`, `src/uapi/`                           | [docs/architecture.md](docs/architecture.md) |
-| Logging, panic, backtrace & tests | `src/kernel/console.*`, `panic.*`, `stacktrace.*`, `src/util/format.*`, `src/kernel/test/`, `src/tests/host/`      | [docs/build.md](docs/build.md)               |
-| Runtime, ABI & build tools        | `src/libc/`, `src/kernel/cxx/`, `src/user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                 | [docs/build.md](docs/build.md)               |
+| Task Area                         | Primary Source Paths                                                                                                    | Cross-Module Doc                             |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
+| Boot & cross-module design        | `src/kernel/boot/` (`start.S`, `start.cc`, `stack.h`), `kmain.cc`, `arch/hart.*`, `linker.h`, `linker.ld`               | [docs/architecture.md](docs/architecture.md) |
+| Memory, Sv39 VM & heap            | `src/kernel/mm/` (`addr.h`, `kalloc.*`, `vm.*`, `heap.*`)                                                               | [docs/architecture.md](docs/architecture.md) |
+| FDT, devices, drivers, I/O        | `src/kernel/fdt/`, `platform/`, `dev/`, `drivers/`, `diag/console.*`, `diag/console_sink.h`, `src/util/interface.h`     | [docs/architecture.md](docs/architecture.md) |
+| Threads, user processes & locks   | `src/kernel/proc/`, `src/kernel/sched/`, `arch/trap.*`, `arch/tvec.S`, `concurrency/`, `src/uapi/`                      | [docs/architecture.md](docs/architecture.md) |
+| Logging, panic, backtrace & tests | `src/kernel/diag/` (`console.*`, `panic.*`, `stacktrace.*`), `src/util/format.*`, `src/kernel/test/`, `src/tests/host/` | [docs/build.md](docs/build.md)               |
+| Runtime, ABI & build tools        | `src/libc/`, `src/kernel/cxx/`, `src/user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                      | [docs/build.md](docs/build.md)               |
 
 ## Hard Invariants & Gotchas
 
@@ -29,7 +29,7 @@ Defer per-module contracts to header comments and cross-module design to the doc
 - **Freestanding ABI.** (Summary; authoritative rules in [docs/build.md](docs/build.md).) Compiled with `-fno-exceptions -fno-rtti -nostdlib -nostartfiles -static`. No host libc, libstdc++, libgcc, libatomic, compiler-rt, or `std::terminate` implementation. Avoid non-trivial static destructors (`atexit`/`__cxa_atexit`) and new runtime/compiler-helper dependencies. Build knobs (`SEELE_*`) are injected by `CMakeLists.txt` via `-D` with no header fallback defaults.
 - **Address, memory & boot ordering.** Preserve `Paddr`/`Vaddr`/`phys_range` types and explicit ownership/lifetimes. Prefer static storage or driver arenas for permanent device objects over heap allocation. Shared kernel root PTEs freeze after `vm::k::init()`; the high-half heap is only valid after `vm::enable()`. Switching from boot context into `idle()` is one-way (boot stacks are freed there). DTB and the `platform`-owned `fdt::Tree` live for kernel lifetime; keep `fdt/` and `platform/` strictly below `drivers/` (no reverse includes).
 - **Hart model & hardware limits.** Kernel indexing (`cpus[]`, locks, boot stacks) uses dense `cpuid` stored in `tp` (boot hart = hardware hart 0 = `cpuid 0`), never sparse `hartid`. There is currently no cross-hart TLB shootdown and no floating-point register context save/restore: code that changes live mappings visible to other harts, or uses FP in kernel/user context, must address these first.
-- **Concurrency & output locking.** Never sleep, yield, or schedule while holding a spinlock. Verify concurrency contracts before changing shared state, interrupts, page tables, or boot publication (`g_started`). Kernel log output lock order is `console` -> `ConsoleSink` (UART); interactive `CharDevice` writes take `Mutex` -> device spinlock (releasing the spinlock before sleeping), UART IRQs take only the device spinlock, and panic switches to lockless polling.
+- **Concurrency & output locking.** Never sleep, yield, or schedule while holding a spinlock. Verify concurrency contracts before changing shared state, interrupts, page tables, or boot publication (`g_started`). Kernel log output lock order is `console` -> `console::Sink` (UART); interactive `dev::CharDevice` writes take `Mutex` -> device spinlock (releasing the spinlock before sleeping), UART IRQs take only the device spinlock, and panic switches to lockless polling.
 
 ## Environment, Commands & Formatting (Pixi-First)
 

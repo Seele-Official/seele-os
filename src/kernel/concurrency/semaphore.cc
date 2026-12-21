@@ -3,8 +3,8 @@
 #include <atomic>
 #include <limits>
 
-#include "panic.h"
 #include "concurrency/lock_guard.h"
+#include "diag/panic.h"
 #include "sched/schedule.h"
 
 void Semaphore::acquire() noexcept {

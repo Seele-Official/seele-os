@@ -9,6 +9,6 @@
 
 namespace drivers::uart {
 
-extern const driver::descriptor NS16550_DRIVER;
+extern const drivers::descriptor NS16550_DRIVER;
 
 }  // namespace drivers::uart
