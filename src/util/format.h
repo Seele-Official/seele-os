@@ -5,7 +5,7 @@
 // - Grammar: a subset of C++26 std::format placeholders and brace escapes:
 //     '{{' / '}}'  literal '{' / '}'
 //     '{' [ ':' spec ] '}'
-//     spec  := [ [fill] align ] [ sign ] [ '#' ] [ '0' ] [ width ] [ type ]
+//     built-in spec  := [ [fill] align ] [ sign ] [ '#' ] [ '0' ] [ width ] [ type ]
 //     fill  := any char except '{' and '}' (default ' ')
 //     align := '<' (left), '>' (right), '^' (center)
 //     sign  := '+' (always sign), '-' (negative only), ' ' (space or '-')
@@ -14,17 +14,27 @@
 //     width := positive decimal integer [1, 255]
 //     type  := 'd' decimal, 'x'/'X' hex, 'b'/'B' binary, 'o' octal,
 //              'c' char, 's' string/bool, 'p'/'P' pointer
-// - Supported argument types: integers up to 64 bits, `char`, `bool`, strings
-//   convertible to `std::string_view`, and `void*` / `const void*` /
-//   `std::nullptr_t` (checked via `formattable<T>`).
-// - Compile-time validation: `format_string<Args...>` validates literal format
-//   strings and argument/spec compatibility in a single consteval scan shared
-//   with runtime `vformat_to()`.
+// - Supported built-in argument types: integers up to 64 bits, `char`, `bool`,
+//   strings convertible to `std::string_view`, and `void*` / `const void*` /
+//   `std::nullptr_t`. Each also exposes a built-in `formatter<T>` specialization
+//   that custom formatters may inherit from or compose.
+// - Customization point: specialize `::formatter<T>` in the global namespace:
+//     template <>
+//     struct formatter<MyType> {
+//         constexpr bool parse(std::string_view spec) noexcept;
+//         constexpr void format(const MyType& value, FormatSink& out) const noexcept;
+//     };
+//   `parse()` receives `""` for `{}` or the text after `:` for `{:<spec>}`
+//   (`{:}` is always rejected). Custom types are captured via a trivial
+//   `format_handle` (object pointer + constexpr thunk), supporting runtime
+//   `vformat_to()`, compile-time `format_string` validation, and `consteval`
+//   formatting without heap allocation, exceptions, or RTTI.
 // - Type-erased output: `vformat_to()` / `format_to()` write into a caller-
 //   provided `FormatSink` (e.g. console's chunked staging writer) or into a
 //   bounded `std::span<char>` buffer without heap allocation or exceptions.
 
 #include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -33,14 +43,28 @@
 #include <type_traits>
 #include <variant>
 
-// One captured argument: a string view, a char, a bool, a signed or unsigned
-// 64-bit integer, or an untyped pointer. Smaller integers widen to 64-bit at
-// capture time (std::string_view is already 16 bytes, so narrower alternatives
-// would not reduce sizeof(format_arg)). Every alternative is trivial, so the
-// variant is trivially copyable, trivially destructible and never valueless.
-using format_arg = std::variant<std::string_view, char, bool, int64_t, uint64_t, const void*>;
+// Type-erased non-owning output destination for vformat_to() / format_to().
+//
+// Implementations accept contiguous byte chunks in write() and must not depend
+// on exceptions or heap allocation. Concrete sinks typically live on the stack
+// for the duration of a single formatting call.
+class FormatSink {
+public:
+    constexpr virtual void write(std::string_view text) noexcept = 0;
 
-static_assert(std::is_trivially_copyable_v<format_arg>);
+    constexpr void putc(char c) noexcept {
+        write(std::string_view{&c, 1});
+    }
+
+protected:
+    constexpr FormatSink() noexcept = default;
+    constexpr ~FormatSink() = default;
+
+    FormatSink(const FormatSink&) = delete;
+    FormatSink& operator= (const FormatSink&) = delete;
+    FormatSink(FormatSink&&) = delete;
+    FormatSink& operator= (FormatSink&&) = delete;
+};
 
 namespace format_detail {
 
@@ -135,14 +159,10 @@ struct format_spec {
     }
 }
 
-// Parse the text one placeholder carries between its braces: "" for "{}", or
-// ':' followed by a spec. Rejects syntax errors and type-independent illegal
-// flag/type combinations, returning std::nullopt on failure.
-//
-// Shared by compile-time validation (basic_format_string) and runtime
-// formatting (vformat_to) so "what compiles" and "what formats" cannot drift.
-[[nodiscard]] constexpr std::optional<format_spec>
-    parse_placeholder(std::string_view body) noexcept {
+// Parse the non-empty spec text after ':' in a built-in placeholder. Rejects
+// syntax errors and type-independent illegal flag/type combinations, returning
+// std::nullopt on failure.
+[[nodiscard]] constexpr std::optional<format_spec> parse_spec_body(std::string_view body) noexcept {
     constexpr auto parse_align = [](char c) constexpr noexcept -> format_spec::Align {
         switch(c) {
             case '<': return format_spec::Align::Left;
@@ -152,19 +172,13 @@ struct format_spec {
         }
     };
 
-    format_spec spec;
-    if(body.empty()) {
-        return spec;
-    }
-    if(body.front() != ':') {
-        return std::nullopt;
-    }
-    body.remove_prefix(1);
     if(body.empty()) {
         // Require a spec after the colon so a placeholder body never means two
         // different things.
         return std::nullopt;
     }
+
+    format_spec spec;
     spec.specified = true;
 
     size_t i = 0;
@@ -274,6 +288,24 @@ struct format_spec {
     return spec;
 }
 
+// Parse the text one placeholder carries between its braces: "" for "{}", or
+// ':' followed by a spec. Rejects syntax errors and type-independent illegal
+// flag/type combinations, returning std::nullopt on failure.
+//
+// Shared by compile-time validation (basic_format_string) and runtime
+// formatting (vformat_to) so "what compiles" and "what formats" cannot drift.
+[[nodiscard]] constexpr std::optional<format_spec>
+    parse_placeholder(std::string_view body) noexcept {
+    if(body.empty()) {
+        return format_spec{};
+    }
+    if(body.front() != ':') {
+        return std::nullopt;
+    }
+    body.remove_prefix(1);
+    return parse_spec_body(body);
+}
+
 // Single lexical scanner shared by compile-time validation and runtime
 // formatting. Splits `fmt` into literal text runs (including unescaped braces),
 // `{...}` placeholder tokens, and unmatched single braces. A '{' inside an
@@ -339,6 +371,9 @@ constexpr void scan_format(std::string_view fmt, Handler&& handler) noexcept {
 template <typename T>
 using bare_t = std::remove_cvref_t<T>;
 
+template <typename T>
+concept complete_type = requires { sizeof(T); };
+
 // Untyped pointer sources (matches std::format: char*/const char* remain
 // strings, while void*/const void*/nullptr_t format as addresses).
 template <typename T>
@@ -346,9 +381,8 @@ concept pointer_source =
     std::is_same_v<bare_t<T>, void*> || std::is_same_v<bare_t<T>, const void*> ||
     std::is_same_v<bare_t<T>, std::nullptr_t>;
 
-// Everything the formatter can capture: any integer up to 64 bits (including
-// char and bool), anything convertible to std::string_view, or an untyped
-// pointer.
+// Built-in scalar/string/pointer types stored directly in `format_arg` without
+// indirection.
 template <typename T>
 concept arg_source = (std::is_integral_v<bare_t<T>> && sizeof(bare_t<T>) <= sizeof(uint64_t)) ||
                      std::is_convertible_v<bare_t<T>, std::string_view> || pointer_source<T>;
@@ -361,7 +395,202 @@ enum class ArgKind : uint8_t {
     Pointer,
 };
 
-// Single source of truth mapping a formattable C++ type to both its stored
+// Check type-dependent compatibility between an argument kind and a spec
+// already validated by `parse_spec_body()` / `parse_placeholder()`.
+[[nodiscard]] constexpr bool spec_valid_for(ArgKind kind, const format_spec& spec) noexcept {
+    if(!spec.specified) {
+        return true;
+    }
+    switch(kind) {
+        case ArgKind::String:
+        case ArgKind::Bool:
+            return (spec.type == format_spec::Type::None ||
+                    spec.type == format_spec::Type::String) &&
+                   spec.sign == format_spec::Sign::None && !spec.zero_pad;
+        case ArgKind::Char:
+            if(spec.type == format_spec::Type::None || spec.type == format_spec::Type::Char) {
+                return spec.sign == format_spec::Sign::None && !spec.zero_pad;
+            }
+            return is_integer_type(spec.type);
+        case ArgKind::Integer:
+            return spec.type == format_spec::Type::None || is_integer_type(spec.type);
+        case ArgKind::Pointer:
+            return (spec.type == format_spec::Type::None ||
+                    spec.type == format_spec::Type::Pointer ||
+                    spec.type == format_spec::Type::UpperPointer) &&
+                   spec.sign == format_spec::Sign::None;
+    }
+    return false;
+}
+
+// Type-erased handle for user-defined `formatter<T>` specializations.
+// Stores a non-owning pointer to the caller's argument and a constexpr thunk
+// that parses `spec` and formats the value into `out`. Returning `false`
+// signals an invalid spec so `vformat_to()` can emit the raw placeholder text.
+struct format_handle {
+    using format_fn = bool (*)(const void* obj, std::string_view spec, FormatSink& out) noexcept;
+
+    const void* obj = nullptr;
+    format_fn format = nullptr;
+};
+
+// Low-level emission helpers shared by built-in `formatter<T>` specializations
+// and `vformat_to()` (implemented in util/format.tcc).
+inline constexpr void write_text(std::string_view text,
+                                 const format_spec& spec,
+                                 FormatSink& out) noexcept;
+inline constexpr void write_integer(uint64_t magnitude,
+                                    bool negative,
+                                    const format_spec& spec,
+                                    bool is_pointer,
+                                    FormatSink& out) noexcept;
+inline constexpr void write_signed(int64_t value,
+                                   const format_spec& spec,
+                                   FormatSink& out) noexcept;
+inline constexpr void write_pointer(const void* value,
+                                    const format_spec& spec,
+                                    FormatSink& out) noexcept;
+
+template <ArgKind Kind>
+struct spec_formatter_base {
+    constexpr bool parse(std::string_view spec) noexcept {
+        if(spec.empty()) {
+            m_spec = format_spec{};
+            return true;
+        }
+        const std::optional<format_spec> parsed = parse_spec_body(spec);
+        if(!parsed.has_value() || !spec_valid_for(Kind, *parsed)) {
+            return false;
+        }
+        m_spec = *parsed;
+        return true;
+    }
+
+protected:
+    format_spec m_spec{};
+};
+
+}  // namespace format_detail
+
+// Primary customization point for formatting user-defined types.
+// Specialize in the global namespace with:
+//   constexpr bool parse(std::string_view spec) noexcept;
+//   constexpr void format(const T& value, FormatSink& out) const noexcept;
+template <typename T>
+struct formatter;
+
+// Built-in formatter specializations. Each exposes `builtin_target = T` so
+// `format_detail::uses_builtin_formatter<U>` detects only unoverridden built-in
+// specializations (inheriting a built-in formatter sets `builtin_target != U`).
+template <typename T>
+    requires std::is_convertible_v<T, std::string_view>
+struct formatter<T> : format_detail::spec_formatter_base<format_detail::ArgKind::String> {
+    using builtin_target = T;
+
+    constexpr void format(const T& value, FormatSink& out) const noexcept {
+        format_detail::write_text(static_cast<std::string_view>(value), this->m_spec, out);
+    }
+};
+
+template <>
+struct formatter<bool> : format_detail::spec_formatter_base<format_detail::ArgKind::Bool> {
+    using builtin_target = bool;
+
+    constexpr void format(bool value, FormatSink& out) const noexcept {
+        format_detail::write_text(value ? "true" : "false", this->m_spec, out);
+    }
+};
+
+template <>
+struct formatter<char> : format_detail::spec_formatter_base<format_detail::ArgKind::Char> {
+    using builtin_target = char;
+
+    constexpr void format(char value, FormatSink& out) const noexcept {
+        if(format_detail::is_integer_type(this->m_spec.type)) {
+            if constexpr(std::is_signed_v<char>) {
+                format_detail::write_signed(static_cast<int64_t>(value), this->m_spec, out);
+            } else {
+                format_detail::write_integer(static_cast<uint64_t>(value),
+                                             false,
+                                             this->m_spec,
+                                             false,
+                                             out);
+            }
+        } else {
+            format_detail::write_text(std::string_view{&value, 1}, this->m_spec, out);
+        }
+    }
+};
+
+template <typename T>
+    requires (std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+              sizeof(T) <= sizeof(uint64_t))
+struct formatter<T> : format_detail::spec_formatter_base<format_detail::ArgKind::Integer> {
+    using builtin_target = T;
+
+    constexpr void format(T value, FormatSink& out) const noexcept {
+        if constexpr(std::is_signed_v<T>) {
+            format_detail::write_signed(static_cast<int64_t>(value), this->m_spec, out);
+        } else {
+            format_detail::write_integer(static_cast<uint64_t>(value),
+                                         false,
+                                         this->m_spec,
+                                         false,
+                                         out);
+        }
+    }
+};
+
+template <typename T>
+    requires format_detail::pointer_source<T>
+struct formatter<T> : format_detail::spec_formatter_base<format_detail::ArgKind::Pointer> {
+    using builtin_target = T;
+
+    constexpr void format(const T& value, FormatSink& out) const noexcept {
+        format_detail::write_pointer(static_cast<const void*>(value), this->m_spec, out);
+    }
+};
+
+// One captured argument: a string view, a char, a bool, a signed or unsigned
+// 64-bit integer, an untyped pointer, or a type-erased custom `format_handle`.
+// Smaller integers widen to 64-bit at capture time (`std::string_view` and
+// `format_handle` are both 16 bytes, so adding `format_handle` does not grow
+// `sizeof(format_arg)`). Every alternative is trivial, so the variant is
+// trivially copyable, trivially destructible, and never valueless.
+using format_arg = std::variant<std::string_view,
+                                char,
+                                bool,
+                                int64_t,
+                                uint64_t,
+                                const void*,
+                                format_detail::format_handle>;
+
+static_assert(std::is_trivially_copyable_v<format_arg>);
+
+// True for types that provide a complete default-constructible `formatter<T>`
+// matching the freestanding `parse(std::string_view)` / `format(const T&, FormatSink&)`
+// protocol.
+template <typename T>
+concept formattable = format_detail::complete_type<formatter<format_detail::bare_t<T>>> &&
+                      std::is_default_constructible_v<formatter<format_detail::bare_t<T>>> &&
+                      requires(formatter<format_detail::bare_t<T>>& f,
+                               const formatter<format_detail::bare_t<T>>& cf,
+                               const format_detail::bare_t<T>& value,
+                               std::string_view spec,
+                               FormatSink& out) {
+                          { f.parse(spec) } noexcept -> std::same_as<bool>;
+                          { cf.format(value, out) } noexcept -> std::same_as<void>;
+                      };
+
+namespace format_detail {
+
+template <typename T>
+concept uses_builtin_formatter = arg_source<T> && complete_type<formatter<bare_t<T>>> && requires {
+    typename formatter<bare_t<T>>::builtin_target;
+    requires std::is_same_v<typename formatter<bare_t<T>>::builtin_target, bare_t<T>>;
+};
+
+// Single source of truth mapping a built-in C++ type to both its stored
 // `format_arg` alternative and its compile-time `ArgKind`.
 template <typename T>
     requires arg_source<T>
@@ -410,47 +639,62 @@ public:
 };
 
 template <typename T>
-    requires arg_source<T>
-constexpr format_arg make_arg(const T& value) noexcept {
-    return arg_traits<T>::pack(value);
+constexpr bool format_custom_thunk(const void* obj,
+                                   std::string_view spec,
+                                   FormatSink& out) noexcept {
+    formatter<T> fmt{};
+    if(!fmt.parse(spec)) {
+        return false;
+    }
+    fmt.format(*static_cast<const T*>(obj), out);
+    return true;
 }
 
 template <typename T>
-constexpr bool is_arg_v = arg_source<T>;
+    requires formattable<T>
+constexpr format_arg make_arg(const T& value) noexcept {
+    if constexpr(uses_builtin_formatter<T>) {
+        return arg_traits<T>::pack(value);
+    } else {
+        using bare = bare_t<T>;
+        return format_arg{
+            std::in_place_type_t<format_handle>{},
+            format_handle{static_cast<const void*>(__builtin_addressof(value)),
+                                                &format_custom_thunk<bare>},
+        };
+    }
+}
 
-// Check type-dependent compatibility between an argument kind and a spec
-// already validated by `parse_placeholder()`.
-[[nodiscard]] constexpr bool spec_valid_for(ArgKind kind, const format_spec& spec) noexcept {
-    if(!spec.specified) {
-        return true;
+template <typename T>
+constexpr bool is_arg_v = formattable<T>;
+
+enum class SpecError : uint8_t {
+    Ok,
+    Invalid,
+    Incompatible,
+};
+
+template <typename T>
+constexpr SpecError validate_arg_spec(std::string_view spec) noexcept {
+    if constexpr(uses_builtin_formatter<T>) {
+        if(spec.empty()) {
+            return SpecError::Ok;
+        }
+        const std::optional<format_spec> parsed = parse_spec_body(spec);
+        if(!parsed.has_value()) {
+            return SpecError::Invalid;
+        }
+        if(!spec_valid_for(arg_traits<T>::KIND, *parsed)) {
+            return SpecError::Incompatible;
+        }
+        return SpecError::Ok;
+    } else {
+        formatter<bare_t<T>> fmt{};
+        return fmt.parse(spec) ? SpecError::Ok : SpecError::Invalid;
     }
-    switch(kind) {
-        case ArgKind::String:
-        case ArgKind::Bool:
-            return (spec.type == format_spec::Type::None ||
-                    spec.type == format_spec::Type::String) &&
-                   spec.sign == format_spec::Sign::None && !spec.zero_pad;
-        case ArgKind::Char:
-            if(spec.type == format_spec::Type::None || spec.type == format_spec::Type::Char) {
-                return spec.sign == format_spec::Sign::None && !spec.zero_pad;
-            }
-            return is_integer_type(spec.type);
-        case ArgKind::Integer:
-            return spec.type == format_spec::Type::None || is_integer_type(spec.type);
-        case ArgKind::Pointer:
-            return (spec.type == format_spec::Type::None ||
-                    spec.type == format_spec::Type::Pointer ||
-                    spec.type == format_spec::Type::UpperPointer) &&
-                   spec.sign == format_spec::Sign::None;
-    }
-    return false;
 }
 
 }  // namespace format_detail
-
-// True for types that can be passed to format_to() / make_format_args().
-template <typename T>
-concept formattable = format_detail::arg_source<T>;
 
 // Non-owning view over the arguments captured for one formatting call.
 class format_args {
@@ -503,12 +747,13 @@ public:
     template <size_t N>
     consteval basic_format_string(const char (&fmt)[N]) noexcept : m_fmt(fmt, N - 1) {
         static_assert((formattable<Args> && ...), "unsupported format argument");
-        constexpr std::array<format_detail::ArgKind, sizeof...(Args)> kinds = {
-            format_detail::arg_traits<Args>::KIND...,
+        using validator_fn = format_detail::SpecError (*)(std::string_view) noexcept;
+        constexpr std::array<validator_fn, sizeof...(Args)> validators = {
+            &format_detail::validate_arg_spec<Args>...,
         };
 
         struct CheckHandler {
-            const std::array<format_detail::ArgKind, sizeof...(Args)>& kinds;
+            const std::array<validator_fn, sizeof...(Args)>& validators;
             size_t count = 0;
 
             constexpr void on_text(std::string_view) noexcept {}
@@ -522,21 +767,28 @@ public:
             }
 
             constexpr void on_placeholder(std::string_view, std::string_view body) noexcept {
-                const std::optional<format_detail::format_spec> spec =
-                    format_detail::parse_placeholder(body);
-                if(!spec.has_value()) {
+                std::string_view spec{};
+                if(!body.empty()) {
                     // Keep the two diagnoses apart: "{x}" is not a placeholder
-                    // the grammar knows at all, "{:08x8}" has a broken spec.
-                    if(body.empty() || body.front() != ':') {
+                    // the grammar knows at all, "{:}" has an empty/broken spec.
+                    if(body.front() != ':') {
                         format_detail::error_unsupported_format_specifier();
                     }
-                    format_detail::error_invalid_format_specifier();
+                    if(body.size() == 1) {
+                        format_detail::error_invalid_format_specifier();
+                    }
+                    spec = body;
+                    spec.remove_prefix(1);
                 }
                 if(count >= sizeof...(Args)) {
                     format_detail::error_wrong_number_of_placeholders();
                 }
                 if constexpr(sizeof...(Args) > 0) {
-                    if(!format_detail::spec_valid_for(kinds[count], *spec)) {
+                    const format_detail::SpecError err = validators[count](spec);
+                    if(err == format_detail::SpecError::Invalid) {
+                        format_detail::error_invalid_format_specifier();
+                    }
+                    if(err == format_detail::SpecError::Incompatible) {
                         format_detail::error_incompatible_format_specifier();
                     }
                 }
@@ -544,7 +796,7 @@ public:
             }
         };
 
-        CheckHandler handler{kinds};
+        CheckHandler handler{validators};
         format_detail::scan_format(m_fmt, handler);
         if(handler.count != sizeof...(Args)) {
             format_detail::error_wrong_number_of_placeholders();
@@ -561,29 +813,6 @@ private:
 
 template <typename... Args>
 using format_string = basic_format_string<std::type_identity_t<Args>...>;
-
-// Type-erased non-owning output destination for vformat_to() / format_to().
-//
-// Implementations accept contiguous byte chunks in write() and must not depend
-// on exceptions or heap allocation. Concrete sinks typically live on the stack
-// for the duration of a single formatting call.
-class FormatSink {
-public:
-    constexpr virtual void write(std::string_view text) noexcept = 0;
-
-    constexpr void putc(char c) noexcept {
-        write(std::string_view{&c, 1});
-    }
-
-protected:
-    constexpr FormatSink() noexcept = default;
-    constexpr ~FormatSink() = default;
-
-    FormatSink(const FormatSink&) = delete;
-    FormatSink& operator= (const FormatSink&) = delete;
-    FormatSink(FormatSink&&) = delete;
-    FormatSink& operator= (FormatSink&&) = delete;
-};
 
 // Format `fmt` with `args` into `sink` without compile-time checking of `fmt`.
 // Escaped `{{` / `}}` emit literal braces; unclosed `{`, lone `}`, and invalid

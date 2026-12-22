@@ -102,7 +102,7 @@ inline constexpr uint64_t UNBOUND_HART = ~uint64_t{0};
 // target hart's lock flips `Blocking*` back to `Running`, so `sched::sleep()`
 // returns immediately without losing the wake. Stored as uint32_t so RV64A word
 // atomics operate natively without sub-word masking loops.
-enum class ThreadState : uint32_t {
+enum class[[= enum_format{}]] ThreadState : uint32_t {
     Created[[= enum_label{"created"}]],  // newly allocated; attached to process, not yet enqueued
     Ready[[= enum_label{"ready"}]],      // runnable on its bound hart (in `ready`, or parked idle)
     Running[[= enum_label{"running"}]],  // executing on its bound hart (`sched::current() == this`)

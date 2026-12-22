@@ -99,11 +99,16 @@ template <typename... Args>
         std::string out;
 
         constexpr void write(std::string_view text) noexcept override {
-            // Append byte-by-byte: libstdc++'s basic_string::_M_mutate tests
-            // `__s != nullptr`, which GCC 16 rejects in constant evaluation
-            // for pointers returned by std::define_static_string.
-            for(char c: text) {
-                out.push_back(c);
+            if consteval {
+                // Append byte-by-byte: libstdc++'s basic_string::_M_mutate tests
+                // `__s != nullptr`, which GCC 16 rejects in constant evaluation
+                // for pointers returned by std::define_static_string.
+                // Guarded by `if consteval` so GCC devirtualization/vtable
+                // emission never pulls `std::string` allocation
+                // (`std::terminate`) into freestanding runtime objects.
+                for(char c: text) {
+                    out.push_back(c);
+                }
             }
         }
     };

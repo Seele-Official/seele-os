@@ -13,6 +13,7 @@
 #include <span>
 
 #include "arch/riscv.h"
+#include "util/format.h"
 
 enum class Paddr : uint64_t {};
 enum class Vaddr : uint64_t {};
@@ -41,6 +42,26 @@ concept address_like = std::same_as<T, Paddr> || std::same_as<T, Vaddr>;
 [[nodiscard]] constexpr uint64_t to_uint64(Vaddr address) noexcept {
     return static_cast<uint64_t>(address);
 }
+
+// Format Paddr and Vaddr as fixed-width 16-hex-digit addresses (`{:#018x}`) by
+// default, while delegating explicit specs (e.g. `{:#x}`, `{:018X}`, `{:d}`) to
+// `formatter<uint64_t>`.
+template <address_like Address>
+struct formatter<Address> {
+    constexpr bool parse(std::string_view spec) noexcept {
+        if(spec.empty()) {
+            return m_inner.parse("#018x");
+        }
+        return m_inner.parse(spec);
+    }
+
+    constexpr void format(Address value, FormatSink& out) const noexcept {
+        m_inner.format(to_uint64(value), out);
+    }
+
+private:
+    formatter<uint64_t> m_inner{};
+};
 
 // Convert a Vaddr back into a pointer. Caller must ensure `address` names
 // mapped memory (direct-map alias, kernel image, or high-window slot).

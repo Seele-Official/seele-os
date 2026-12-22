@@ -20,21 +20,18 @@ constexpr size_t MAX_DIGITS = 64;
 constexpr size_t PAD_CHUNK = 32;
 
 // Wraps a FormatSink to count every byte emitted during one vformat_to() call.
-class CountingSink {
+// Inherits FormatSink so custom formatters calling format_to(out, ...) recurse
+// into the same byte counter.
+class CountingSink final : public FormatSink {
 public:
     constexpr explicit CountingSink(FormatSink& sink) noexcept : m_sink(sink) {}
 
-    constexpr void write(std::string_view text) noexcept {
+    constexpr void write(std::string_view text) noexcept override {
         if(text.empty()) {
             return;
         }
         m_sink.write(text);
         m_count += text.size();
-    }
-
-    constexpr void putc(char c) noexcept {
-        m_sink.write(std::string_view{&c, 1});
-        ++m_count;
     }
 
     [[nodiscard]] constexpr size_t count() const noexcept {
@@ -70,7 +67,7 @@ private:
     size_t m_written = 0;
 };
 
-inline constexpr void write_repeat(CountingSink& out, char fill, size_t count) noexcept {
+inline constexpr void write_repeat(FormatSink& out, char fill, size_t count) noexcept {
     if(count == 0) {
         return;
     }
@@ -89,7 +86,7 @@ inline constexpr void write_repeat(CountingSink& out, char fill, size_t count) n
 // Emit a formatted payload of `content_size` bytes with `spec`'s alignment,
 // fill, and width, falling back to `default_align` when `spec.align` is None.
 template <typename EmitFn>
-constexpr void write_aligned(CountingSink& out,
+constexpr void write_aligned(FormatSink& out,
                              const format_spec& spec,
                              format_spec::Align default_align,
                              size_t content_size,
@@ -123,7 +120,7 @@ constexpr void write_aligned(CountingSink& out,
 }
 
 inline constexpr void
-    write_text(std::string_view text, const format_spec& spec, CountingSink& out) noexcept {
+    write_text(std::string_view text, const format_spec& spec, FormatSink& out) noexcept {
     write_aligned(out, spec, format_spec::Align::Left, text.size(), [&] { out.write(text); });
 }
 
@@ -134,7 +131,7 @@ inline constexpr void write_integer(uint64_t magnitude,
                                     bool negative,
                                     const format_spec& spec,
                                     bool is_pointer,
-                                    CountingSink& out) noexcept {
+                                    FormatSink& out) noexcept {
     constexpr char LOWER_DIGITS[] = "0123456789abcdef";
     constexpr char UPPER_DIGITS[] = "0123456789ABCDEF";
     const char* digits = spec_uppercase(spec) ? UPPER_DIGITS : LOWER_DIGITS;
@@ -191,24 +188,54 @@ inline constexpr void write_integer(uint64_t magnitude,
 }
 
 inline constexpr void
-    write_signed(int64_t value, const format_spec& spec, CountingSink& out) noexcept {
+    write_signed(int64_t value, const format_spec& spec, FormatSink& out) noexcept {
     // Negating INT64_MIN overflows, so compute magnitude via unsigned two's complement.
     const uint64_t magnitude =
         value < 0 ? ~static_cast<uint64_t>(value) + 1 : static_cast<uint64_t>(value);
     write_integer(magnitude, value < 0, spec, false, out);
 }
 
-// Format one captured argument according to the parsed placeholder spec.
 inline constexpr void
-    write_arg(const format_arg& arg, const format_spec& spec, CountingSink& out) noexcept {
-    std::visit(
-        [&spec, &out](const auto& value) {
+    write_pointer(const void* value, const format_spec& spec, FormatSink& out) noexcept {
+    format_spec ptr_spec = spec;
+    if(ptr_spec.type != format_spec::Type::UpperPointer) {
+        ptr_spec.type = format_spec::Type::Pointer;
+    }
+    if consteval {
+        if(value == nullptr) {
+            write_integer(0, false, ptr_spec, true, out);
+        } else {
+            error_non_null_pointer_in_consteval();
+        }
+    } else {
+        write_integer(reinterpret_cast<uintptr_t>(value), false, ptr_spec, true, out);
+    }
+}
+
+// Format one built-in captured argument according to the parsed placeholder
+// spec. Returns `false` when the spec is incompatible with the held runtime
+// argument kind.
+inline constexpr bool
+    write_builtin_arg(const format_arg& arg, const format_spec& spec, FormatSink& out) noexcept {
+    return std::visit(
+        [&spec, &out](const auto& value) -> bool {
             using value_type = std::remove_cvref_t<decltype(value)>;
             if constexpr(std::is_same_v<value_type, std::string_view>) {
+                if(!spec_valid_for(ArgKind::String, spec)) {
+                    return false;
+                }
                 write_text(value, spec, out);
+                return true;
             } else if constexpr(std::is_same_v<value_type, bool>) {
+                if(!spec_valid_for(ArgKind::Bool, spec)) {
+                    return false;
+                }
                 write_text(value ? "true" : "false", spec, out);
+                return true;
             } else if constexpr(std::is_same_v<value_type, char>) {
+                if(!spec_valid_for(ArgKind::Char, spec)) {
+                    return false;
+                }
                 if(is_integer_type(spec.type)) {
                     if constexpr(std::is_signed_v<char>) {
                         write_signed(static_cast<int64_t>(value), spec, out);
@@ -218,24 +245,27 @@ inline constexpr void
                 } else {
                     write_text(std::string_view{&value, 1}, spec, out);
                 }
+                return true;
             } else if constexpr(std::is_same_v<value_type, const void*>) {
-                format_spec ptr_spec = spec;
-                if(ptr_spec.type != format_spec::Type::UpperPointer) {
-                    ptr_spec.type = format_spec::Type::Pointer;
+                if(!spec_valid_for(ArgKind::Pointer, spec)) {
+                    return false;
                 }
-                if consteval {
-                    if(value == nullptr) {
-                        write_integer(0, false, ptr_spec, true, out);
-                    } else {
-                        error_non_null_pointer_in_consteval();
-                    }
-                } else {
-                    write_integer(reinterpret_cast<uintptr_t>(value), false, ptr_spec, true, out);
-                }
+                write_pointer(value, spec, out);
+                return true;
             } else if constexpr(std::is_same_v<value_type, int64_t>) {
+                if(!spec_valid_for(ArgKind::Integer, spec)) {
+                    return false;
+                }
                 write_signed(value, spec, out);
-            } else {
+                return true;
+            } else if constexpr(std::is_same_v<value_type, uint64_t>) {
+                if(!spec_valid_for(ArgKind::Integer, spec)) {
+                    return false;
+                }
                 write_integer(value, false, spec, false, out);
+                return true;
+            } else {
+                return false;
             }
         },
         arg);
@@ -265,14 +295,32 @@ inline constexpr size_t
         }
 
         constexpr void on_placeholder(std::string_view raw, std::string_view body) noexcept {
-            const std::optional<format_detail::format_spec> spec =
-                format_detail::parse_placeholder(body);
-            if(!spec.has_value()) {
-                // Keep text rejected by the grammar so a malformed runtime
-                // format string stays readable even when no arguments remain.
-                out.write(raw);
-            } else if(next < args.size()) {
-                format_detail::write_arg(args[next], *spec, out);
+            std::string_view spec_text{};
+            if(!body.empty()) {
+                if(body.front() != ':' || body.size() == 1) {
+                    // Keep text rejected by the grammar so a malformed runtime
+                    // format string stays readable even when no arguments remain.
+                    out.write(raw);
+                    ++next;
+                    return;
+                }
+                spec_text = body;
+                spec_text.remove_prefix(1);
+            }
+
+            if(next < args.size()) {
+                const format_arg& arg = args[next];
+                if(const auto* handle = std::get_if<format_detail::format_handle>(&arg)) {
+                    if(!handle->format(handle->obj, spec_text, out)) {
+                        out.write(raw);
+                    }
+                } else {
+                    const std::optional<format_detail::format_spec> spec =
+                        format_detail::parse_placeholder(body);
+                    if(!spec.has_value() || !format_detail::write_builtin_arg(arg, *spec, out)) {
+                        out.write(raw);
+                    }
+                }
             }
             ++next;
         }

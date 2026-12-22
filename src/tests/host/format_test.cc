@@ -8,9 +8,70 @@
 #include <type_traits>
 
 #include "diag/console.h"
+#include "mm/addr.h"
 #include "util/format.h"
 #include "util/static_str.h"
 #include <gtest/gtest.h>
+
+namespace format_test_types {
+
+struct Point {
+    int x = 0;
+    int y = 0;
+};
+
+struct TaggedLabel {
+    std::string_view name{};
+};
+
+}  // namespace format_test_types
+
+template <>
+struct formatter<format_test_types::Point> {
+    bool compact = false;
+    bool hex = false;
+
+    constexpr bool parse(std::string_view spec) noexcept {
+        if(spec.empty()) {
+            compact = false;
+            hex = false;
+            return true;
+        }
+        if(spec == "compact") {
+            compact = true;
+            hex = false;
+            return true;
+        }
+        if(spec == "x") {
+            compact = false;
+            hex = true;
+            return true;
+        }
+        return false;
+    }
+
+    constexpr void format(const format_test_types::Point& p, FormatSink& out) const noexcept {
+        if(compact) {
+            format_to(out, "{},{}", p.x, p.y);
+        } else if(hex) {
+            format_to(out, "({:#x}, {:#x})", p.x, p.y);
+        } else {
+            format_to(out, "({}, {})", p.x, p.y);
+        }
+    }
+};
+
+// Inherits from a built-in formatter specialization; must still dispatch
+// through `format_handle` instead of being misclassified as built-in.
+template <>
+struct formatter<format_test_types::TaggedLabel> : formatter<std::string_view> {
+    constexpr void format(const format_test_types::TaggedLabel& label,
+                          FormatSink& out) const noexcept {
+        out.write("[");
+        formatter<std::string_view>::format(label.name, out);
+        out.write("]");
+    }
+};
 
 namespace {
 
@@ -405,6 +466,66 @@ TEST(FormatTest, FormatToSpanBuffer) {
         vformat_to(std::span<char>{runtime_buf}, "v={}", make_format_args(999999));
     EXPECT_EQ(runtime_n, size_t{6});
     EXPECT_EQ(std::string_view(runtime_buf, runtime_n), "v=9999");
+}
+
+TEST(FormatTest, CustomFormatterAndRecursion) {
+    using format_test_types::Point;
+    using format_test_types::TaggedLabel;
+
+    struct Unformattable {};
+
+    static_assert(formattable<Point>);
+    static_assert(formattable<TaggedLabel>);
+    static_assert(!formattable<Unformattable>);
+    static_assert(!format_detail::uses_builtin_formatter<Point>);
+    static_assert(!format_detail::uses_builtin_formatter<TaggedLabel>);
+
+    const Point p{3, 16};
+    const TaggedLabel tag{"tag"};
+
+    StringSink sink;
+    const size_t n = format_to(sink, "{}|{:compact}|{:x}|{:*^7s}", p, p, p, tag);
+    EXPECT_EQ(n, sink.output.size());
+    EXPECT_EQ(sink.output, "(3, 16)|3,16|(0x3, 0x10)|[**tag**]");
+
+    // Truncation into bounded span buffer with custom formatter.
+    char small[5]{};
+    const size_t small_n = format_to(small, "{}", p);
+    EXPECT_EQ(small_n, size_t{5});
+    EXPECT_EQ(std::string_view(small, small_n), "(3, 1");
+
+    // Runtime vformat_to preserves raw placeholder when custom parse() rejects spec.
+    sink.output.clear();
+    const size_t rt_n = vformat_to(sink, "a {:bad} b {:compact}", make_format_args(p, p));
+    EXPECT_EQ(rt_n, sink.output.size());
+    EXPECT_EQ(sink.output, "a {:bad} b 3,16");
+
+    // Compile-time consteval formatting via format_staticstr.
+    constexpr auto built = format_staticstr("{}|{:compact}|{:x}|{}",
+                                            Point{1, 10},
+                                            Point{2, 3},
+                                            Point{0xa, 0xb},
+                                            TaggedLabel{"ok"});
+    static_assert(built == "(1, 10)|2,3|(0xa, 0xb)|[ok]");
+    EXPECT_EQ(built.view(), "(1, 10)|2,3|(0xa, 0xb)|[ok]");
+}
+
+TEST(FormatTest, AddressFormatters) {
+    static_assert(formattable<Paddr>);
+    static_assert(formattable<Vaddr>);
+
+    const Paddr pa = paddr(0x8020'0000ull);
+    const Vaddr va = vaddr(0xffff'ffc0'0000'1000ull);
+
+    StringSink sink;
+    const size_t n = format_to(sink, "{}|{:#x}|{:018X}|{:d}|{}", pa, pa, pa, paddr(42), va);
+    EXPECT_EQ(n, sink.output.size());
+    EXPECT_EQ(sink.output,
+              "0x0000000080200000|0x80200000|000000000080200000|42|0xffffffc000001000");
+
+    constexpr auto built = format_staticstr("pa={} va={:#x}", paddr(0x1000), vaddr(0x2000));
+    static_assert(built == "pa=0x0000000000001000 va=0x2000");
+    EXPECT_EQ(built.view(), "pa=0x0000000000001000 va=0x2000");
 }
 
 }  // namespace

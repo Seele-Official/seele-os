@@ -14,7 +14,6 @@
 #include "proc/context.h"
 #include "proc/process.h"
 #include "sched/switch.h"
-#include "util/enum.h"
 
 namespace sched {
 using namespace riscv;
@@ -25,10 +24,6 @@ using proc::ThreadState;
 using proc::UNBOUND_HART;
 using proc::to_blocked_state;
 using proc::to_blocking_state;
-
-[[nodiscard]] constexpr std::string_view thread_state_name(ThreadState state) noexcept {
-    return enum_name(state, "unknown");
-}
 
 [[nodiscard]] constexpr uint32_t interrupt_bit(InterruptKind kind) noexcept {
     switch(kind) {
@@ -117,7 +112,7 @@ public:
                      "sched: hart idle thread already bound");
         SEELE_ASSERT(idle_thread.state(std::memory_order_acquire) == ThreadState::Created,
                      "sched: idle thread is not newly created (state={})",
-                     thread_state_name(idle_thread.state(std::memory_order_relaxed)));
+                     idle_thread.state(std::memory_order_relaxed));
         SEELE_ASSERT(idle_thread.bound_hart(std::memory_order_acquire) == UNBOUND_HART,
                      "sched: idle thread is already bound to a hart");
 
@@ -141,7 +136,7 @@ public:
         SEELE_ASSERT(&thread != m_idle, "sched::enqueue(): idle thread never enters ready");
         SEELE_ASSERT(thread.state(std::memory_order_acquire) == ThreadState::Created,
                      "sched::enqueue(): thread is not newly created (state={})",
-                     thread_state_name(thread.state(std::memory_order_relaxed)));
+                     thread.state(std::memory_order_relaxed));
         SEELE_ASSERT(thread.bound_hart(std::memory_order_acquire) == UNBOUND_HART,
                      "sched::enqueue(): thread is already bound to a hart");
 
@@ -154,7 +149,7 @@ public:
         proc::Thread* const cur = require_current(false);
         SEELE_ASSERT(cur->state(std::memory_order_relaxed) == ThreadState::Running,
                      "sched::prepare_sleep(): current thread is not running (state={})",
-                     thread_state_name(cur->state(std::memory_order_relaxed)));
+                     cur->state(std::memory_order_relaxed));
 
         if(mode == SleepMode::Uninterruptible) {
             cur->set_state(ThreadState::Blocking, std::memory_order_release);
@@ -191,7 +186,7 @@ public:
         }
         SEELE_ASSERT(is_blocking(state),
                      "sched::sleep() requires prepare_sleep() (state={})",
-                     thread_state_name(state));
+                     state);
 
         proc::Thread* const next = pick_next_locked(cur, true);
         cur->set_state(to_blocked_state(state), std::memory_order_release);
@@ -205,7 +200,7 @@ public:
 
         SEELE_ASSERT(cur->state(std::memory_order_acquire) == ThreadState::Running,
                      "sched::schedule(): current thread is not running (state={})",
-                     thread_state_name(cur->state(std::memory_order_relaxed)));
+                     cur->state(std::memory_order_relaxed));
 
         proc::Thread* const next = pick_next_locked(cur, false);
         if(next == nullptr) {
@@ -225,7 +220,7 @@ public:
 
         SEELE_ASSERT(cur->state(std::memory_order_acquire) == ThreadState::Running,
                      "sched::exit_current(): current thread is not running (state={})",
-                     thread_state_name(cur->state(std::memory_order_relaxed)));
+                     cur->state(std::memory_order_relaxed));
         SEELE_ASSERT(m_dying == nullptr,
                      "sched::exit_current(): previous dying thread was not reaped");
 
@@ -296,7 +291,7 @@ private:
         SEELE_ASSERT_AT(location,
                         next->state(std::memory_order_acquire) == ThreadState::Ready,
                         "sched: next thread is not ready (state={})",
-                        thread_state_name(next->state(std::memory_order_relaxed)));
+                        next->state(std::memory_order_relaxed));
 
         next->set_state(ThreadState::Running, std::memory_order_release);
         m_current = next;

@@ -120,22 +120,21 @@ void free(Paddr page) noexcept {
     // both leak it and hide the caller bug, so every violated precondition stops
     // the kernel in every build. The checks run before taking the allocator
     // lock.
-    const uint64_t address = to_uint64(page);
-    SEELE_ASSERT(is_page_aligned(page) && (address != 0),
+    SEELE_ASSERT(is_page_aligned(page) && !is_null(page),
                  "free: misaligned address or null page {:#x}",
-                 address);
+                 page);
 
     // push() writes the free-list link into the page itself, so handing back an
     // address the pool never owned -- an MMIO base, a buffer inside the image, a
     // page the firmware reserved -- would silently overwrite it. These three
     // checks are what "the page must come from alloc()" means in practice.
-    SEELE_ASSERT(in_pool(page), "free: {:#x} is not a page of the pool", address);
+    SEELE_ASSERT(in_pool(page), "free: {:#x} is not a page of the pool", page);
     SEELE_ASSERT(!range_contains(g_kernel_start, g_kernel_end, page),
                  "free: {:#x} is inside the kernel image",
-                 address);
+                 page);
     SEELE_ASSERT(!overlaps_reserved(page, std::span{g_reserved, g_reserved_count}),
                  "free: {:#x} is inside a reserved region",
-                 address);
+                 page);
 
     g_allocator.push(page);
 }
@@ -187,8 +186,8 @@ void init(const platform::MemoryMap& memory) noexcept {
         // The direct map is what makes a page usable: a page at or above its
         // end has no kernel alias, so only the part below it can join the pool.
         if(last > vm::k::DIRECT_MAP_END) {
-            LOG_WARN("phymem: region {:#018x}+{:#018x} is past the direct map, dropping tail",
-                     to_uint64(region.base),
+            LOG_WARN("phymem: region {}+{:#018x} is past the direct map, dropping tail",
+                     region.base,
                      region.size);
             last = vm::k::DIRECT_MAP_END;
         }

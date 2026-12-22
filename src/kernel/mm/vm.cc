@@ -118,7 +118,7 @@ static_assert(vm::u::LOAD_LIMIT > vm::u::BASE && vm::u::STACK_BASE < vm::u::STAC
 riscv::PageTableEntry PA2PTE(Paddr pa) noexcept {
     SEELE_DASSERT(to_uint64(pa) < vm::k::DIRECT_MAP_SIZE,
                   "PA2PTE: {:#x} is not a physical address",
-                  to_uint64(pa));
+                  pa);
     return (to_uint64(pa) >> riscv::PGSHIFT) << riscv::PGFSHIFT;
 }
 
@@ -142,7 +142,7 @@ riscv::PageTableEntry PA2PTE(Paddr pa) noexcept {
 [[nodiscard]] riscv::PageTable* PA2PT(Paddr pa) noexcept {
     SEELE_DASSERT(range_contains(vm::k::DIRECT_MAP_BASE, vm::k::DIRECT_MAP_END, pa),
                   "PA2PT: page table {:#x} is outside the direct map",
-                  to_uint64(pa));
+                  pa);
     return to_pointer<riscv::PageTable>(vm::k::p2v(pa));
 }
 
@@ -214,7 +214,7 @@ bool map_pages_impl(riscv::PageTable* pagetable,
         } else {
             SEELE_ASSERT((*pte & riscv::PTE_V) == 0,
                          "map_pages: {:#x} is already mapped",
-                         to_uint64(va + offset));
+                         va + offset);
         }
         *pte = PA2PTE(pa + offset) | perm | riscv::PTE_V;
     }
@@ -238,7 +238,7 @@ void enable(Paddr pagetable) noexcept {
     SEELE_ASSERT(!is_null(pagetable) && is_page_aligned(pagetable) &&
                      range_contains(k::DIRECT_MAP_BASE, k::DIRECT_MAP_END, pagetable),
                  "vm: enable: {:#x} is not a page inside the direct map",
-                 to_uint64(pagetable));
+                 pagetable);
 
     riscv::csrw(riscv::registers::satp, make_satp(pagetable));
     // The root and the empty level-1 tables it links were written by ordinary
@@ -289,8 +289,8 @@ bool map_pages(riscv::PageTable* pagetable,
     // misaligned `va` silently rounds to the page below (PX drops the low bits).
     SEELE_ASSERT(is_page_aligned(va) && is_page_aligned(pa) && is_page_multiple(size),
                  "map_pages: va={:#x} pa={:#x} size={:#x} is not page aligned",
-                 to_uint64(va),
-                 to_uint64(pa),
+                 va,
+                 pa,
                  size);
 
     // A leaf has to be readable, writable or executable. At level 0 an entry
@@ -400,7 +400,7 @@ void require_reserved_root(
                     size != 0 && is_page_aligned(va) && is_page_multiple(size) &&
                         range_fits(va, size),
                     "vm: root range check: va={:#x} size={:#x} is not a page-aligned range",
-                    to_uint64(va),
+                    va,
                     size);
     const Vaddr end = va + size;
     for(uint64_t index = PX<2>(va); index <= PX<2>(end - 1); ++index) {
@@ -409,8 +409,8 @@ void require_reserved_root(
                         (pte & riscv::PTE_V) != 0 && (pte & PTE_RWX) == 0,
                         "vm: root entry {} for [{:#x}, {:#x}) is not a reserved table",
                         index,
-                        to_uint64(va),
-                        to_uint64(end));
+                        va,
+                        end);
     }
 }
 
@@ -574,15 +574,13 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
                  "vm: .data is not read/write");
 
     LOG_INFO(
-        "vm: kernel page table at {:#018x}, shared kstack window [{:#018x}, {:#018x}), " "{} slots of {} bytes",
-        to_uint64(v2p(vaddr(g_kernel_pagetable))),
-        to_uint64(STACK_WINDOW_BASE),
-        to_uint64(STACK_TOP),
+        "vm: kernel page table at {}, shared kstack window [{}, {}), " "{} slots of {} bytes",
+        v2p(vaddr(g_kernel_pagetable)),
+        STACK_WINDOW_BASE,
+        STACK_TOP,
         STACK_MAX_THREADS,
         STACK_SIZE);
-    LOG_INFO("vm: heap window [{:#018x}, {:#018x})",
-             to_uint64(HEAP_BASE),
-             to_uint64(heap_arena(HEAP_ARENA_COUNT)));
+    LOG_INFO("vm: heap window [{}, {})", HEAP_BASE, heap_arena(HEAP_ARENA_COUNT));
 }
 
 Paddr pagetable() noexcept {
@@ -633,20 +631,20 @@ std::optional<Vaddr> alloc_stack() noexcept {
 void free_stack(Vaddr base) noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::free_stack() before init()");
     SEELE_ASSERT(range_contains(STACK_WINDOW_BASE, STACK_TOP, base),
-                 "vm::k::free_stack({:#018x}) is outside the kstack window",
-                 to_uint64(base));
+                 "vm::k::free_stack({}) is outside the kstack window",
+                 base);
 
     const uint64_t distance_from_top = STACK_TOP - base;
     SEELE_ASSERT(distance_from_top >= STACK_SIZE &&
                      (distance_from_top - STACK_SIZE) % STACK_SLOT_SIZE == 0,
-                 "vm::k::free_stack({:#018x}) is not a slot base",
-                 to_uint64(base));
+                 "vm::k::free_stack({}) is not a slot base",
+                 base);
     const uint64_t slot = (distance_from_top - STACK_SIZE) / STACK_SLOT_SIZE;
 
     LockGuard guard{g_stack_lock};
     SEELE_ASSERT(slot < g_stack_next_slot,
-                 "vm::k::free_stack({:#018x}) names unmapped slot {}",
-                 to_uint64(base),
+                 "vm::k::free_stack({}) names unmapped slot {}",
+                 base,
                  slot);
 
     auto* const node = to_pointer<stack_free_node>(base);
@@ -688,7 +686,7 @@ void
                     !is_null(root_pa) && is_page_aligned(root_pa) &&
                         range_contains(k::DIRECT_MAP_BASE, k::DIRECT_MAP_END, root_pa),
                     "vm::u: invalid root pagetable {:#x}",
-                    to_uint64(root_pa));
+                    root_pa);
     SEELE_ASSERT_AT(location,
                     root_pa != k::pagetable(),
                     "vm::u: must not mutate the shared kernel pagetable");
@@ -699,8 +697,8 @@ void
 bool map_pages(Paddr root_pa, Vaddr va, uint64_t size, Paddr pa, uint64_t perm) noexcept {
     require_process_root(root_pa);
     SEELE_ASSERT(size != 0 && contains(va, size),
-                 "vm::u::map_pages: [{:#018x}, +{:#x}) is outside user space",
-                 to_uint64(va),
+                 "vm::u::map_pages: [{}, +{:#x}) is outside user space",
+                 va,
                  size);
     return vm::map_pages(PA2PT(root_pa), va, size, pa, perm | riscv::PTE_U);
 }

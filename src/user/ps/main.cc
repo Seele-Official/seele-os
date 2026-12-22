@@ -2,24 +2,15 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string_view>
 
 #include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
-#include "util/enum.h"
 
 namespace {
 
 constexpr size_t MAX_ENTRIES = 64;
-
-[[nodiscard]] std::string_view state_name(uint32_t state) noexcept {
-    if(const std::optional<uapi::ProcState> parsed = enum_cast<uapi::ProcState>(state)) {
-        return enum_name(*parsed, "unknown");
-    }
-    return "unknown";
-}
 
 [[nodiscard]] std::string_view bounded_name(const char (&buf)[uapi::PROC_NAME_MAX]) noexcept {
     size_t len = 0;
@@ -44,7 +35,7 @@ int main() {
         const uapi::proc_info& info = entries[i];
         user::println("{:<5} {:<8} {:<8} {}",
                       info.pid,
-                      state_name(info.state),
+                      static_cast<uapi::ProcState>(info.state),
                       info.thread_count,
                       bounded_name(info.name));
     }

@@ -103,8 +103,8 @@ Thread::Thread(ProcessHandle owner, Vaddr entry_pc, Vaddr user_sp, uint64_t arg)
     SEELE_ASSERT(static_cast<bool>(m_process), "proc: user thread without owner process");
     SEELE_ASSERT(m_kstack, "proc: user thread without stack");
     SEELE_ASSERT(to_uint64(user_sp) % 16 == 0,
-                 "proc: user stack pointer {:#018x} is not 16-byte aligned",
-                 to_uint64(user_sp));
+                 "proc: user stack pointer {} is not 16-byte aligned",
+                 user_sp);
 
     const Vaddr frame_va = m_kstack.top() - sizeof(trap::trap_frame);
     auto* const frame = to_pointer<trap::trap_frame>(frame_va);

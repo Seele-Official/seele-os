@@ -57,7 +57,7 @@ namespace console {
 #error "SEELE_LOG_LEVEL must be in [0 (DEBUG), 4 (OFF)]"
 #endif
 
-enum class Level : uint8_t {
+enum class[[= enum_format{"[UNKNOWN] "}]] Level : uint8_t {
     Debug[[= enum_label{"[DEBUG] "}]] = 0,
     Info[[= enum_label{"[INFO] "}]] = 1,
     Warn[[= enum_label{"[WARN] "}]] = 2,

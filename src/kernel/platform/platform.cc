@@ -32,8 +32,8 @@ public:
             return;
         }
         if(!range_fits(range.base, range.size)) {
-            LOG_WARN("platform: dropping region {:#018x}+{:#018x}: it wraps the address space",
-                     to_uint64(range.base),
+            LOG_WARN("platform: dropping region {}+{:#018x}: it wraps the address space",
+                     range.base,
                      range.size);
             return;
         }

@@ -182,9 +182,7 @@ void free(void* pointer) noexcept {
     // overwrite whatever it points at -- the same reasoning phymem::free() uses.
     // Every check below therefore stops the kernel in every build.
     const Vaddr address = vaddr(pointer);
-    SEELE_ASSERT(in_heap_window(address),
-                 "heap: free({:#018x}) is outside the heap window",
-                 to_uint64(address));
+    SEELE_ASSERT(in_heap_window(address), "heap: free({}) is outside the heap window", address);
 
     // The class, and with it the object size and the free list, comes from the
     // address alone. This is the whole point of the window layout.
@@ -201,12 +199,12 @@ void free(void* pointer) noexcept {
     // lock because that is what extend() writes it under.
     const uint64_t arena_offset = address - vm::k::heap_arena(index);
     SEELE_ASSERT(arena_offset % object_size == 0,
-                 "heap: free({:#018x}) is not a {}-byte object",
-                 to_uint64(address),
+                 "heap: free({}) is not a {}-byte object",
+                 address,
                  object_size);
     SEELE_ASSERT(arena_offset < list.mapped_bytes,
-                 "heap: free({:#018x}) is in a page the heap never mapped",
-                 to_uint64(address));
+                 "heap: free({}) is in a page the heap never mapped",
+                 address);
 
     free_node* node = reinterpret_cast<free_node*>(pointer);
     node->next = list.free_list;

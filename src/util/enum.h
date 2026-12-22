@@ -7,15 +7,20 @@
 //   - `enum_name(value)` / `enum_name(value, fallback)`
 //   - `enum_from_name<E>(name)`
 //   - `enum_cast<E>(raw_integer)`
+//   - Opt-in `formatter<E>` integration via `[[= enum_format{}]]` (or
+//     `[[= enum_format{"fallback"}]]`) and reusable `enum_formatter<E, Config>`.
 //
 // By default each enumerator's string representation is its C++ identifier
 // (`std::meta::identifier_of`). Individual enumerators may override their
 // display label with a C++26 annotation:
 //
-//   enum class Level : uint8_t {
+//   enum class [[= enum_format{"[UNKNOWN] "}]] Level : uint8_t {
 //       Debug [[= enum_label{"[DEBUG] "}]],
 //       Info  [[= enum_label{"[INFO] "}]],
 //   };
+//
+// For external enums or custom overrides, specialize `formatter<E>` manually by
+// inheriting from `enum_formatter<E, enum_format{"..."}>`.
 
 #include <concepts>
 #include <cstddef>
@@ -24,6 +29,8 @@
 #include <string_view>
 #include <type_traits>
 #include <utility>
+
+#include "util/format.h"
 
 // Structural annotation payload overriding an enumerator's reflected name.
 // Stored as a fixed-capacity character array (no pointers) so `[[= enum_label{"..."}]]`
@@ -48,6 +55,31 @@ struct enum_label {
     }
 };
 
+// Structural annotation opting an enum type into `formatter<E>` support with
+// an optional fallback string for unrecognized runtime values (default:
+// `"unknown"`).
+struct enum_format {
+    static constexpr size_t MAX_LEN = enum_label::MAX_LEN;
+
+    char fallback[MAX_LEN]{};
+    size_t len = 0;
+
+    consteval enum_format() noexcept : enum_format("unknown") {}
+
+    template <size_t N>
+    consteval enum_format(const char (&str)[N]) noexcept : len(N - 1) {
+        static_assert(N > 0, "enum_format fallback string must be NUL-terminated");
+        static_assert(N - 1 <= MAX_LEN, "enum_format fallback exceeds MAX_LEN");
+        for(size_t i = 0; i < N - 1; ++i) {
+            this->fallback[i] = str[i];
+        }
+    }
+
+    [[nodiscard]] constexpr std::string_view fallback_view() const noexcept {
+        return std::string_view{this->fallback, this->len};
+    }
+};
+
 namespace enum_detail {
 
 template <std::meta::info Enumerator>
@@ -66,6 +98,27 @@ consteval std::string_view enumerator_name() noexcept {
 template <typename E>
     requires std::is_enum_v<E>
 inline constexpr auto ENUMERATORS = std::define_static_array(std::meta::enumerators_of(^^E));
+
+template <typename E>
+    requires std::is_enum_v<E>
+consteval bool has_enum_format_fn() noexcept {
+    constexpr auto anns =
+        std::define_static_array(std::meta::annotations_of_with_type(^^E, ^^enum_format));
+    static_assert(anns.size() <= 1, "enum_format: at most one annotation allowed per enum");
+    return anns.size() == 1;
+}
+
+template <typename E>
+    requires std::is_enum_v<E>
+inline constexpr bool HAS_ENUM_FORMAT = has_enum_format_fn<E>();
+
+template <typename E>
+    requires std::is_enum_v<E> && HAS_ENUM_FORMAT<E>
+consteval enum_format enum_format_config() noexcept {
+    constexpr auto anns =
+        std::define_static_array(std::meta::annotations_of_with_type(^^E, ^^enum_format));
+    return std::meta::extract<enum_format>(anns[0]);
+}
 
 }  // namespace enum_detail
 
@@ -122,3 +175,52 @@ template <typename E, typename T>
     }
     return std::nullopt;
 }
+
+// Reusable formatter base for non-empty enums.
+// - Default `{}`, `{:s}`, and alignment/fill/width specs format `enum_name(v, fallback)`.
+// - Explicit integer type specs (`d`/`x`/`X`/`b`/`B`/`o` with optional sign/`#`/`0`/width/align)
+//   format `std::to_underlying(v)` via `formatter<std::underlying_type_t<E>>`.
+template <typename E, enum_format Config = enum_format{}>
+    requires std::is_enum_v<E>
+struct enum_formatter {
+    static_assert(!enum_detail::ENUMERATORS<E>.empty(),
+                  "enum_formatter requires an enum with at least one enumerator");
+
+    constexpr bool parse(std::string_view spec) noexcept {
+        if(spec.empty()) {
+            m_use_underlying = false;
+            return m_str_fmt.parse(spec);
+        }
+        const std::optional<format_detail::format_spec> parsed =
+            format_detail::parse_spec_body(spec);
+        if(!parsed.has_value()) {
+            return false;
+        }
+        if(format_detail::is_integer_type(parsed->type)) {
+            m_use_underlying = true;
+            return m_int_fmt.parse(spec);
+        }
+        m_use_underlying = false;
+        return m_str_fmt.parse(spec);
+    }
+
+    constexpr void format(E value, FormatSink& out) const noexcept {
+        if(m_use_underlying) {
+            m_int_fmt.format(std::to_underlying(value), out);
+        } else {
+            m_str_fmt.format(enum_name(value, Config.fallback_view()), out);
+        }
+    }
+
+private:
+    bool m_use_underlying = false;
+    formatter<std::string_view> m_str_fmt{};
+    formatter<std::underlying_type_t<E>> m_int_fmt{};
+};
+
+// Opt-in formatter partial specialization for enums annotated with
+// `[[= enum_format{}]]` or `[[= enum_format{"..."}]]`. Explicit full
+// specializations of `formatter<E>` still take precedence.
+template <typename E>
+    requires std::is_enum_v<E> && enum_detail::HAS_ENUM_FORMAT<E>
+struct formatter<E> : enum_formatter<E, enum_detail::enum_format_config<E>()> {};

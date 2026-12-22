@@ -1,6 +1,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "diag/console.h"
@@ -9,7 +10,45 @@
 #include "uapi/syscall.h"
 #include "uapi/syscall_table.h"
 #include "util/enum.h"
+#include "util/static_str.h"
 #include <gtest/gtest.h>
+
+namespace reflection_test_types {
+
+enum class[[= enum_format{}]] OptInStatus : uint16_t {
+    Idle = 0,
+    Busy[[= enum_label{"busy"}]] = 0x1a,
+};
+
+enum class[[= enum_format{"<missing>"}]] CustomFallbackEnum : uint8_t {
+    Alpha = 1,
+};
+
+enum class ExternalEnum : uint8_t {
+    First = 1,
+    Second = 2,
+};
+
+enum class[[= enum_format{}]] OverriddenEnum : uint8_t {
+    One = 1,
+};
+
+}  // namespace reflection_test_types
+
+template <>
+struct formatter<reflection_test_types::ExternalEnum> :
+    enum_formatter<reflection_test_types::ExternalEnum, enum_format{"[N/A]"}> {};
+
+template <>
+struct formatter<reflection_test_types::OverriddenEnum> {
+    constexpr bool parse(std::string_view spec) noexcept {
+        return spec.empty();
+    }
+
+    constexpr void format(reflection_test_types::OverriddenEnum, FormatSink& out) const noexcept {
+        out.write("overridden");
+    }
+};
 
 namespace {
 
@@ -132,6 +171,88 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
     EXPECT_EQ(exit_arity, size_t{0});
     EXPECT_EQ(spawn_arity, size_t{3});
     EXPECT_EQ(uapi::syscall_name(0), std::nullopt);
+}
+
+TEST(ReflectionTest, EnumFormatters) {
+    using reflection_test_types::CustomFallbackEnum;
+    using reflection_test_types::ExternalEnum;
+    using reflection_test_types::OptInStatus;
+    using reflection_test_types::OverriddenEnum;
+
+    class StringSink final : public FormatSink {
+    public:
+        void write(std::string_view text) noexcept override {
+            output.append(text.data(), text.size());
+        }
+
+        std::string output;
+    };
+
+    // Opt-in policy: plain unannotated enums are not formattable.
+    static_assert(!formattable<PlainColor>);
+    static_assert(!formattable<SignedCode>);
+    static_assert(formattable<OptInStatus>);
+    static_assert(formattable<CustomFallbackEnum>);
+    static_assert(formattable<ExternalEnum>);
+    static_assert(formattable<OverriddenEnum>);
+    static_assert(formattable<console::Level>);
+    static_assert(formattable<elf::Error>);
+    static_assert(formattable<uapi::ProcState>);
+
+    // Annotated enum: default name, enum_label, alignment/width, integer specs, fallback.
+    StringSink sink;
+    const size_t n1 = format_to(sink,
+                                "{}|{}|{:<10}|{:*^10s}|{:d}|{:#x}|{:04X}|{}",
+                                OptInStatus::Idle,
+                                OptInStatus::Busy,
+                                OptInStatus::Busy,
+                                OptInStatus::Idle,
+                                OptInStatus::Busy,
+                                OptInStatus::Busy,
+                                OptInStatus::Busy,
+                                static_cast<OptInStatus>(99));
+    EXPECT_EQ(n1, sink.output.size());
+    EXPECT_EQ(sink.output, "Idle|busy|busy      |***Idle***|26|0x1a|001A|unknown");
+
+    // Runtime vformat_to rejects invalid specs (e.g. :04 without integer type, :c).
+    sink.output.clear();
+    EXPECT_EQ(
+        vformat_to(sink, "{:04}|{:c}", make_format_args(OptInStatus::Idle, OptInStatus::Idle)),
+        size_t{10});
+    EXPECT_EQ(sink.output, "{:04}|{:c}");
+
+    // Custom fallback, manual enum_formatter opt-in, and full specialization override.
+    sink.output.clear();
+    format_to(sink,
+              "{}|{}|{}|{}|{}",
+              CustomFallbackEnum::Alpha,
+              static_cast<CustomFallbackEnum>(9),
+              ExternalEnum::First,
+              static_cast<ExternalEnum>(9),
+              OverriddenEnum::One);
+    EXPECT_EQ(sink.output, "Alpha|<missing>|First|[N/A]|overridden");
+
+    // Project enums annotated with [[= enum_format...]].
+    sink.output.clear();
+    format_to(sink,
+              "{}|{}|{}|{}|{:<8}|{}",
+              console::Level::Warn,
+              static_cast<console::Level>(99),
+              elf::Error::BadMagic,
+              static_cast<elf::Error>(99),
+              uapi::ProcState::Alive,
+              static_cast<uapi::ProcState>(99));
+    EXPECT_EQ(sink.output, "[WARN] |[UNKNOWN] |invalid ELF magic|unknown|alive   |unknown");
+
+    // Compile-time consteval formatting via format_staticstr.
+    constexpr auto built = format_staticstr("{}|{:d}|{:#x}|{}|{}",
+                                            OptInStatus::Busy,
+                                            OptInStatus::Busy,
+                                            OptInStatus::Busy,
+                                            static_cast<CustomFallbackEnum>(0),
+                                            OverriddenEnum::One);
+    static_assert(built == "busy|26|0x1a|<missing>|overridden");
+    EXPECT_EQ(built.view(), "busy|26|0x1a|<missing>|overridden");
 }
 
 }  // namespace

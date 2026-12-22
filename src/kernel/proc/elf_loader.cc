@@ -37,7 +37,7 @@ std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
     image_info info{};
     const Error err = validate(image, vm::u::BASE, vm::u::LOAD_LIMIT, info);
     if(err != Error::Ok) {
-        LOG_ERR("elf: failed to validate user image: {}", error_name(err));
+        LOG_ERR("elf: failed to validate user image: {}", err);
         return std::nullopt;
     }
 

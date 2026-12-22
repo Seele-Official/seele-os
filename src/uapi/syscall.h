@@ -50,7 +50,7 @@ inline constexpr uint64_t HANDLE_BASE = 3;
 inline constexpr size_t PROC_NAME_MAX = 24;
 
 // Wire-format process lifecycle state reported by `PROC_LIST`.
-enum class ProcState : uint32_t {
+enum class[[= enum_format{}]] ProcState : uint32_t {
     Alive[[= enum_label{"alive"}]] = 0,
     Exiting[[= enum_label{"exiting"}]] = 1,
     Exited[[= enum_label{"exited"}]] = 2,

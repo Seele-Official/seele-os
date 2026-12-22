@@ -77,7 +77,7 @@ void Process::on_zero_refs() noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: kernel process ref_count reached zero");
     m_handles.clear();
     detail::unregister_process(*this);
-    LOG_DEBUG("proc: destroy pid {} ({:#018x})", m_pid, to_uint64(vaddr(this)));
+    LOG_DEBUG("proc: destroy pid {} ({})", m_pid, vaddr(this));
     delete this;
 }
 
@@ -119,12 +119,12 @@ Thread* Process::create_kernel_thread(void (*entry)()) noexcept {
         live_threads = m_threads.size();
     }
 
-    LOG_DEBUG("proc: kernel thread tid {} (live={} in pid {}), kstack [{:#018x}, {:#018x})",
+    LOG_DEBUG("proc: kernel thread tid {} (live={} in pid {}), kstack [{}, {})",
               created->tid(),
               live_threads,
               m_pid,
-              to_uint64(created->kstack().base()),
-              to_uint64(created->kstack().top()));
+              created->kstack().base(),
+              created->kstack().top());
 
     return created;
 }
@@ -141,8 +141,8 @@ std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
                                               uint64_t arg) noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: spawn_user_thread() requires a user process");
     SEELE_ASSERT(to_uint64(user_sp) % 16 == 0,
-                 "proc: user stack pointer {:#018x} is not 16-byte aligned",
-                 to_uint64(user_sp));
+                 "proc: user stack pointer {} is not 16-byte aligned",
+                 user_sp);
 
     Thread* const created = new Thread{ProcessHandle::retain(this), entry_pc, user_sp, arg};
     const Tid tid = created->tid();
@@ -163,12 +163,12 @@ std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
         return std::nullopt;
     }
 
-    LOG_DEBUG("proc: spawned user thread tid {} (live={} in pid {}), entry {:#018x}, usp {:#018x}",
+    LOG_DEBUG("proc: spawned user thread tid {} (live={} in pid {}), entry {}, usp {}",
               tid,
               live_threads,
               m_pid,
-              to_uint64(entry_pc),
-              to_uint64(user_sp));
+              entry_pc,
+              user_sp);
 
     return tid;
 }

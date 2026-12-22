@@ -74,10 +74,6 @@ private:
     bool m_is_emergency = false;
 };
 
-[[nodiscard]] constexpr std::string_view level_tag(console::Level level) noexcept {
-    return enum_name(level, "[UNKNOWN] ");
-}
-
 // What a log line adds to its message: the level tag and the position the call
 // came from. The two are always known or absent together, so they travel as one
 // value; print() and println() pass an empty optional and get no prefix. The
@@ -99,12 +95,14 @@ void vprint_common(std::string_view fmt,
                    std::optional<log_line> line,
                    Writer& out) noexcept {
     if(line.has_value()) {
-        out.write(level_tag(line->level));
         if(line->source.line() != 0) {
             format_to(out,
-                      "{}:{}: ",
+                      "{}{}:{}: ",
+                      line->level,
                       console::file_basename(line->source.file_name()),
                       line->source.line());
+        } else {
+            format_to(out, "{}", line->level);
         }
     }
 

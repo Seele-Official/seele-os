@@ -85,12 +85,12 @@ std::expected<ProcessHandle, int64_t> spawn_user_program(std::string_view name) 
     const std::optional<Tid> tid =
         process->spawn_user_thread(loaded->image.entry, loaded->image.user_sp);
     if(tid.has_value()) {
-        LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {:#018x}, usp {:#018x})",
+        LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {}, usp {})",
                  process->name(),
                  process->pid(),
                  *tid,
-                 to_uint64(loaded->image.entry),
-                 to_uint64(loaded->image.user_sp));
+                 loaded->image.entry,
+                 loaded->image.user_sp);
     }
     return process;
 }

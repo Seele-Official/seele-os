@@ -61,9 +61,7 @@ static void free_boot_stack() noexcept {
     // The frame pointer is inside the idle thread's own kernel stack slot; the
     // address is the shared high window, never the boot stack. Logging it
     // makes the switch_context() stack switch visible in a boot log.
-    LOG_DEBUG("proc: hart {} idle entered, frame {:#018x}",
-              cpuid(),
-              to_uint64(vaddr(__builtin_frame_address(0))));
+    LOG_DEBUG("proc: hart {} idle entered, frame {}", cpuid(), vaddr(__builtin_frame_address(0)));
 
     // sscratch == 0 marks supervisor mode for tvec.S. Clear it defensively
     // before installing stvec and enabling interrupts.
@@ -99,7 +97,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // enumerate devices, and discover memory/hart topology.
         const platform::Info& plat = platform::init(dtb, hartid);
 
-        LOG_INFO("boot: hart {} cpuid {} dtb {:#018x}", hartid, cpuid(), to_uint64(dtb));
+        LOG_INFO("boot: hart {} cpuid {} dtb {}", hartid, cpuid(), dtb);
         LOG_DEBUG("boot: sstatus={:#018x}", riscv::csrr(sstatus));
         LOG_DEBUG("boot: timebase={:#x}", plat.timebase_frequency());
 

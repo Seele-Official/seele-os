@@ -59,7 +59,7 @@ struct elf64_phdr {
 static_assert(sizeof(elf64_ehdr) == 64);
 static_assert(sizeof(elf64_phdr) == 56);
 
-enum class Error : uint8_t {
+enum class[[= enum_format{}]] Error : uint8_t {
     Ok[[= enum_label{"ok"}]] = 0,
     Truncated[[= enum_label{"truncated header"}]],
     BadMagic[[= enum_label{"invalid ELF magic"}]],

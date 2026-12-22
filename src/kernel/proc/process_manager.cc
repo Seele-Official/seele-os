@@ -50,10 +50,10 @@ public:
             m_processes.push_back(kproc);
         }
 
-        LOG_INFO("proc: system process pid {} at {:#018x}, pagetable {:#018x}",
+        LOG_INFO("proc: system process pid {} at {}, pagetable {}",
                  kproc->pid(),
-                 to_uint64(vaddr(kproc)),
-                 to_uint64(kernel_pagetable));
+                 vaddr(kproc),
+                 kernel_pagetable);
     }
 
     [[nodiscard]] Process* kernel_process() noexcept {
@@ -77,11 +77,11 @@ public:
             m_processes.push_back(created);
         }
 
-        LOG_INFO("proc: create user process pid {} name '{}' at {:#018x}, pagetable {:#018x}",
+        LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
                  pid,
                  created->name(),
-                 to_uint64(vaddr(created)),
-                 to_uint64(pagetable));
+                 vaddr(created),
+                 pagetable);
 
         return ProcessHandle::adopt(created);
     }
