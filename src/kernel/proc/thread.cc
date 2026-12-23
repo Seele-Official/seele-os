@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <optional>
 #include <utility>
 
 #include "arch/riscv.h"
@@ -67,21 +66,15 @@ std::atomic<Tid> g_next_tid{1};
 
 }  // namespace
 
+static_assert(sizeof(proc::KernelStack) == sizeof(Vaddr),
+              "proc::KernelStack must have zero overhead over Vaddr");
+
 KernelStack KernelStack::allocate() noexcept {
-    const std::optional<Vaddr> base = vm::k::alloc_stack();
-    if(!base.has_value()) {
+    vm::k::UniqueStack slot = vm::k::alloc_stack();
+    if(!slot) {
         SEELE_PANIC("proc: out of kernel stack slots");
     }
-    return KernelStack{*base, vm::k::STACK_SIZE};
-}
-
-void KernelStack::reset() noexcept {
-    if(m_size != 0) {
-        const Vaddr base = m_base;
-        m_base = Vaddr{};
-        m_size = 0;
-        vm::k::free_stack(base);
-    }
+    return KernelStack{std::move(slot)};
 }
 
 Thread::Thread(ProcessHandle owner, void (*entry)()) noexcept :

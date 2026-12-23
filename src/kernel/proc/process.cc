@@ -12,10 +12,10 @@
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "mm/heap.h"
-#include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "proc/process_manager.h"
 #include "sched/schedule.h"
+#include "util/unique_ptr.h"
 
 static_assert(sizeof(proc::Process) <= heap::MAX_SIZE,
               "proc::Process must fit in one kernel heap size class");
@@ -24,34 +24,23 @@ namespace proc {
 
 AddressSpace AddressSpace::borrow_kernel(Paddr kernel_pt) noexcept {
     SEELE_ASSERT(!is_null(kernel_pt), "proc: null kernel pagetable");
-    return AddressSpace{kernel_pt, false};
+    return AddressSpace{kernel_pt};
 }
 
-AddressSpace AddressSpace::own_user(Paddr user_pt) noexcept {
-    SEELE_ASSERT(!is_null(user_pt) && user_pt != vm::k::pagetable(),
+AddressSpace AddressSpace::own_user(vm::UniquePageTable user_pt) noexcept {
+    SEELE_ASSERT(static_cast<bool>(user_pt) && user_pt.get() != vm::k::pagetable(),
                  "proc: AddressSpace::own_user() requires a private user pagetable");
-    return AddressSpace{user_pt, true};
+    return AddressSpace{std::move(user_pt)};
 }
 
 uint64_t AddressSpace::satp() const noexcept {
-    return is_null(m_pagetable) ? 0 : vm::make_satp(m_pagetable);
+    const Paddr pt = pagetable();
+    return is_null(pt) ? 0 : vm::make_satp(pt);
 }
 
 void AddressSpace::reset() noexcept {
-    if(!m_owned || is_null(m_pagetable)) {
-        m_pagetable = null_paddr();
-        m_owned = false;
-        return;
-    }
-
-    const Paddr pt = m_pagetable;
-    m_pagetable = null_paddr();
-    m_owned = false;
-
-    SEELE_ASSERT(riscv::csrr(riscv::registers::satp) != vm::make_satp(pt),
-                 "proc: reclaiming address space while still active on this hart");
-    vm::u::destroy_mappings(pt);
-    phymem::free(pt);
+    m_borrowed = null_paddr();
+    m_owned.reset();
 }
 
 Process::Process(Pid pid, AddressSpace address_space, std::string_view name) noexcept :
@@ -110,23 +99,26 @@ Thread* Process::create_kernel_thread(void (*entry)()) noexcept {
     SEELE_ASSERT(is_kernel(), "proc: create_kernel_thread() requires kernel process (pid 0)");
     SEELE_ASSERT(entry != nullptr, "proc: create_kernel_thread() with null entry");
 
-    Thread* const created = new Thread{ProcessHandle::retain(this), entry};
+    UniquePtr<Thread> created{
+        new Thread{ProcessHandle::retain(this), entry}
+    };
+    Thread* const raw = created.get();
 
     size_t live_threads = 0;
     {
         LockGuard guard{m_lock};
-        m_threads.push_back(created);
+        m_threads.push_back(created.release());
         live_threads = m_threads.size();
     }
 
     LOG_DEBUG("proc: kernel thread tid {} (live={} in pid {}), kstack [{}, {})",
-              created->tid(),
+              raw->tid(),
               live_threads,
               m_pid,
-              created->kstack().base(),
-              created->kstack().top());
+              raw->kstack().base(),
+              raw->kstack().top());
 
-    return created;
+    return raw;
 }
 
 Tid Process::spawn_kernel_thread(void (*entry)()) noexcept {
@@ -144,22 +136,24 @@ std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
                  "proc: user stack pointer {} is not 16-byte aligned",
                  user_sp);
 
-    Thread* const created = new Thread{ProcessHandle::retain(this), entry_pc, user_sp, arg};
+    // Declared outside `m_lock` so failing to attach destroys `created` (and
+    // drops its `ProcessHandle`) only after releasing `m_lock`.
+    UniquePtr<Thread> created{
+        new Thread{ProcessHandle::retain(this), entry_pc, user_sp, arg}
+    };
     const Tid tid = created->tid();
 
     size_t live_threads = 0;
-    bool attached = false;
     {
         LockGuard guard{m_lock};
         if(m_state == ProcessState::Alive) {
-            m_threads.push_back(created);
+            Thread* const raw = created.release();
+            m_threads.push_back(raw);
             live_threads = m_threads.size();
-            sched::enqueue(created);
-            attached = true;
+            sched::enqueue(raw);
         }
     }
-    if(!attached) {
-        delete created;
+    if(created) {
         return std::nullopt;
     }
 
@@ -260,16 +254,22 @@ void Process::reap_thread(Thread* dead) noexcept {
                  "proc: reap_thread() target does not belong to pid {}",
                  m_pid);
 
+    // Declared first so reverse-order destruction destroys `dead` last: its
+    // `ProcessHandle` keeps `this` alive through address-space reclamation,
+    // handle cleanup, and latch wakeup, and destroys a detached process when
+    // the last thread's reference drops at function exit.
+    UniquePtr<Thread> owned_dead{dead};
+
     // Return the kernel stack slot before opening `m_exited` so callers woken
     // from `wait()` observe the recycled slot immediately.
-    dead->reclaim_stack();
+    owned_dead->reclaim_stack();
 
     AddressSpace reclaimed_as{};
     bool became_exited = false;
 
     {
         LockGuard guard{m_lock};
-        m_threads.erase(dead);
+        m_threads.erase(owned_dead.get());
         became_exited = try_complete_exit_locked(reclaimed_as);
     }
 
@@ -282,11 +282,6 @@ void Process::reap_thread(Thread* dead) noexcept {
         m_handles.clear();
         m_exited.count_down();
     }
-
-    // Destroy `dead` last: `dead`'s `ProcessHandle` keeps `this` alive through
-    // address-space reclamation, handle cleanup, and latch wakeup, and destroys
-    // a detached process when the last thread's reference drops here.
-    delete dead;
 }
 
 [[noreturn]] void exit_current_thread() noexcept {

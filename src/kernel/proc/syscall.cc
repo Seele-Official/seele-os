@@ -25,6 +25,7 @@
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
 #include "uapi/syscall_table.h"
+#include "util/unique_resource.h"
 
 namespace {
 
@@ -256,23 +257,25 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> name,
         return uapi::err::MFILE;
     }
 
+    auto handle_guard = make_unique_resource<NO_SENTINEL>(*handle, [&](proc::Handle h) noexcept {
+        (void)current_proc.handles().close(h);
+    });
+
     if(pid_out && !vm::copy_to_user(pt, user_vaddr(pid_out), &child_pid, sizeof(child_pid))) {
-        (void)current_proc.handles().close(*handle);
         return uapi::err::FAULT;
     }
 
-    const std::optional<proc::Tid> tid =
-        child->spawn_user_thread(loaded->image.entry, loaded->image.user_sp);
+    const std::optional<proc::Tid> tid = child->spawn_user_thread(loaded->entry, loaded->user_sp);
     if(tid.has_value()) {
         LOG_DEBUG("syscall: pid {} spawned '{}' pid {} tid {} as handle {}",
                   current_proc.pid(),
                   child->name(),
                   child_pid,
                   *tid,
-                  *handle);
+                  handle_guard.get());
     }
 
-    return static_cast<int64_t>(*handle);
+    return static_cast<int64_t>(handle_guard.release());
 }
 
 extern "C" int64_t sys_open_process(uint64_t pid) noexcept {

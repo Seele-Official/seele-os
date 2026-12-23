@@ -148,20 +148,19 @@ void run_kill(std::string_view args) noexcept {
         return;
     }
 
-    const int64_t handle = user::sys::open_process(*pid);
-    if(handle < 0) {
-        if(handle == uapi::err::PERM) {
+    auto handle = user::sys::open_process(*pid);
+    if(!handle.has_value()) {
+        if(handle.error() == uapi::err::PERM) {
             user::println("shell: kill: pid {} cannot be terminated", *pid);
-        } else if(handle == uapi::err::SRCH) {
+        } else if(handle.error() == uapi::err::SRCH) {
             user::println("shell: kill: pid {} not found", *pid);
         } else {
-            user::println("shell: kill: open_process({}) failed (err={})", *pid, handle);
+            user::println("shell: kill: open_process({}) failed (err={})", *pid, handle.error());
         }
         return;
     }
 
-    const int64_t err = user::sys::kill(static_cast<uint64_t>(handle), -9);
-    (void)user::sys::close(static_cast<uint64_t>(handle));
+    const int64_t err = user::sys::kill(handle->get(), -9);
     if(err < 0) {
         user::println("shell: kill: pid {} failed (err={})", *pid, err);
     }
@@ -178,26 +177,25 @@ void run_program(std::string_view name, std::string_view args) noexcept {
     }
 
     uint64_t child_pid = 0;
-    const int64_t handle = user::sys::spawn(name, &child_pid);
-    if(handle < 0) {
-        if(handle == uapi::err::NOENT) {
+    auto handle = user::sys::spawn(name, &child_pid);
+    if(!handle.has_value()) {
+        if(handle.error() == uapi::err::NOENT) {
             user::println("shell: {}: command not found (type 'help')", name);
         } else {
-            user::println("shell: {}: spawn failed (err={})", name, handle);
+            user::println("shell: {}: spawn failed (err={})", name, handle.error());
         }
         return;
     }
 
-    const auto h = static_cast<uint64_t>(handle);
     if(background) {
-        (void)user::sys::close(h);
+        handle->reset();
         user::println("[bg] pid {}", child_pid);
         return;
     }
 
     uapi::wait_status status{};
-    const int64_t wait_err = user::sys::wait(h, &status);
-    (void)user::sys::close(h);
+    const int64_t wait_err = user::sys::wait(handle->get(), &status);
+    handle->reset();
     if(wait_err < 0) {
         user::println("shell: {}: wait failed (err={})", name, wait_err);
         return;

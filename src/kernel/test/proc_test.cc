@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <string.h>
 
 #include "arch/hart.h"
@@ -74,12 +75,13 @@ template <typename Pred>
 
 // Map two U-mode code pages (`SPIN_CODE_VA` = infinite loop, `EXIT_CODE_VA` =
 // `EXIT_GROUP(exit_code)`) and `stack_count` distinct 1-page user stacks.
-[[nodiscard]] Paddr make_multithread_pagetable(int32_t exit_code, size_t stack_count) noexcept {
-    const Paddr pt = vm::create_process_pagetable();
-    const Paddr spin_pa = phymem::alloc();
-    const Paddr exit_pa = phymem::alloc();
-    if(is_null(pt) || is_null(spin_pa) || is_null(exit_pa)) {
-        return null_paddr();
+[[nodiscard]] vm::UniquePageTable make_multithread_pagetable(int32_t exit_code,
+                                                             size_t stack_count) noexcept {
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    phymem::UniquePage spin_pa = phymem::alloc();
+    phymem::UniquePage exit_pa = phymem::alloc();
+    if(!pt || !spin_pa || !exit_pa) {
+        return {};
     }
 
     const uint32_t spin_prog[] = {
@@ -91,34 +93,27 @@ template <typename Pred>
         RV_ECALL,
     };
 
-    auto* const spin_dst = to_pointer<uint32_t>(vm::k::p2v(spin_pa));
-    auto* const exit_dst = to_pointer<uint32_t>(vm::k::p2v(exit_pa));
+    auto* const spin_dst = to_pointer<uint32_t>(vm::k::p2v(spin_pa.get()));
+    auto* const exit_dst = to_pointer<uint32_t>(vm::k::p2v(exit_pa.get()));
     memset(spin_dst, 0, riscv::PGSIZE);
     memset(exit_dst, 0, riscv::PGSIZE);
     memcpy(spin_dst, spin_prog, sizeof(spin_prog));
     memcpy(exit_dst, exit_prog, sizeof(exit_prog));
 
-    if(!vm::u::map_pages(pt, SPIN_CODE_VA, riscv::PGSIZE, spin_pa, riscv::PTE_R | riscv::PTE_X) ||
-       !vm::u::map_pages(pt, EXIT_CODE_VA, riscv::PGSIZE, exit_pa, riscv::PTE_R | riscv::PTE_X)) {
-        vm::u::destroy_mappings(pt);
-        phymem::free(pt);
-        return null_paddr();
+    if(!vm::u::map_page(pt.get(), SPIN_CODE_VA, std::move(spin_pa), riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map_page(pt.get(), EXIT_CODE_VA, std::move(exit_pa), riscv::PTE_R | riscv::PTE_X)) {
+        return {};
     }
 
     for(size_t i = 0; i < stack_count; ++i) {
-        const Paddr stack_pa = phymem::alloc();
-        if(is_null(stack_pa)) {
-            vm::u::destroy_mappings(pt);
-            phymem::free(pt);
-            return null_paddr();
+        phymem::UniquePage stack_pa = phymem::alloc();
+        if(!stack_pa) {
+            return {};
         }
-        memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+        memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
         const Vaddr page_va = thread_stack_top(i) - riscv::PGSIZE;
-        if(!vm::u::map_pages(pt, page_va, riscv::PGSIZE, stack_pa, riscv::PTE_R | riscv::PTE_W)) {
-            phymem::free(stack_pa);
-            vm::u::destroy_mappings(pt);
-            phymem::free(pt);
-            return null_paddr();
+        if(!vm::u::map_page(pt.get(), page_va, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W)) {
+            return {};
         }
     }
 
@@ -209,9 +204,9 @@ KTEST_CASE(proc, thread_query_and_terminate) {
     // Part A: Process::terminate() on a zero-thread user process frees its
     // user address space immediately and transitions directly to Exited.
     {
-        const Paddr pt = make_multithread_pagetable(0, 1);
-        KTEST_ASSERT(!is_null(pt));
-        proc::ProcessHandle uproc = proc::create_process(pt);
+        vm::UniquePageTable pt = make_multithread_pagetable(0, 1);
+        KTEST_ASSERT(static_cast<bool>(pt));
+        proc::ProcessHandle uproc = proc::create_process(std::move(pt));
 
         uproc->terminate(17);
         KTEST_EXPECT_EQ(uproc->state(), proc::ProcessState::Exited);
@@ -235,9 +230,9 @@ KTEST_CASE(proc, thread_query_and_terminate) {
     // Part B: Inspect active threads via with_thread() / for_each_thread() and
     // terminate them externally via Process::terminate().
     {
-        const Paddr pt = make_multithread_pagetable(0, 2);
-        KTEST_ASSERT(!is_null(pt));
-        proc::ProcessHandle uproc = proc::create_process(pt);
+        vm::UniquePageTable pt = make_multithread_pagetable(0, 2);
+        KTEST_ASSERT(static_cast<bool>(pt));
+        proc::ProcessHandle uproc = proc::create_process(std::move(pt));
         const proc::Pid pid = uproc->pid();
 
         Vaddr kstack1{};
@@ -295,14 +290,12 @@ KTEST_CASE(proc, thread_query_and_terminate) {
         KTEST_EXPECT(is_null(uproc->pagetable()));
         KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
 
-        const std::optional<Vaddr> slot_a = vm::k::alloc_stack();
-        const std::optional<Vaddr> slot_b = vm::k::alloc_stack();
-        KTEST_ASSERT(slot_a.has_value() && slot_b.has_value());
-        const bool same_pair = (*slot_a == kstack1 && *slot_b == kstack2) ||
-                               (*slot_a == kstack2 && *slot_b == kstack1);
+        const vm::k::UniqueStack slot_a = vm::k::alloc_stack();
+        const vm::k::UniqueStack slot_b = vm::k::alloc_stack();
+        KTEST_ASSERT(static_cast<bool>(slot_a) && static_cast<bool>(slot_b));
+        const bool same_pair = (slot_a.get() == kstack1 && slot_b.get() == kstack2) ||
+                               (slot_a.get() == kstack2 && slot_b.get() == kstack1);
         KTEST_EXPECT(same_pair);
-        vm::k::free_stack(*slot_b);
-        vm::k::free_stack(*slot_a);
 
         uproc.reset();
         KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
@@ -313,9 +306,9 @@ KTEST_CASE(proc, thread_query_and_terminate) {
 KTEST_CASE(proc, multithread_cooperative_exit) {
     const size_t baseline_user = proc::user_process_count();
 
-    const Paddr pt = make_multithread_pagetable(42, 2);
-    KTEST_ASSERT(!is_null(pt));
-    proc::ProcessHandle uproc = proc::create_process(pt);
+    vm::UniquePageTable pt = make_multithread_pagetable(42, 2);
+    KTEST_ASSERT(static_cast<bool>(pt));
+    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
 
     Vaddr kstack_spin{};
     Vaddr kstack_exit{};
@@ -344,14 +337,12 @@ KTEST_CASE(proc, multithread_cooperative_exit) {
     KTEST_EXPECT(is_null(uproc->pagetable()));
     KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
 
-    const std::optional<Vaddr> slot_a = vm::k::alloc_stack();
-    const std::optional<Vaddr> slot_b = vm::k::alloc_stack();
-    KTEST_ASSERT(slot_a.has_value() && slot_b.has_value());
-    const bool same_pair = (*slot_a == kstack_spin && *slot_b == kstack_exit) ||
-                           (*slot_a == kstack_exit && *slot_b == kstack_spin);
+    const vm::k::UniqueStack slot_a = vm::k::alloc_stack();
+    const vm::k::UniqueStack slot_b = vm::k::alloc_stack();
+    KTEST_ASSERT(static_cast<bool>(slot_a) && static_cast<bool>(slot_b));
+    const bool same_pair = (slot_a.get() == kstack_spin && slot_b.get() == kstack_exit) ||
+                           (slot_a.get() == kstack_exit && slot_b.get() == kstack_spin);
     KTEST_EXPECT(same_pair);
-    vm::k::free_stack(*slot_b);
-    vm::k::free_stack(*slot_a);
 
     uproc.reset();
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
@@ -368,9 +359,9 @@ KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
 
     if(self == 0) {
         g_smp_baseline_user = proc::user_process_count();
-        const Paddr pt = make_multithread_pagetable(55, harts + 1);
-        KTEST_ASSERT(!is_null(pt));
-        local_owner = proc::create_process(pt);
+        vm::UniquePageTable pt = make_multithread_pagetable(55, harts + 1);
+        KTEST_ASSERT(static_cast<bool>(pt));
+        local_owner = proc::create_process(std::move(pt));
         g_smp_pid = local_owner->pid();
     }
     ktest::barrier();

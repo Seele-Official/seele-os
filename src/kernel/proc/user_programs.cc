@@ -10,7 +10,6 @@
 
 #include "diag/console.h"
 #include "mm/addr.h"
-#include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "proc/elf_loader.h"
 #include "proc/process.h"
@@ -64,15 +63,13 @@ std::expected<loaded_user_program, int64_t> load_user_program(std::string_view n
         return std::unexpected(uapi::err::NOENT);
     }
 
-    const Paddr user_pt = vm::create_process_pagetable();
-    const std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(user_pt, *image);
+    std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(*image);
     if(!loaded.has_value()) {
-        phymem::free(user_pt);
         return std::unexpected(uapi::err::NOMEM);
     }
 
-    ProcessHandle process = proc::create_process(user_pt, name);
-    return loaded_user_program{std::move(process), *loaded};
+    ProcessHandle process = proc::create_process(std::move(loaded->pagetable), name);
+    return loaded_user_program{std::move(process), loaded->entry, loaded->user_sp};
 }
 
 std::expected<ProcessHandle, int64_t> spawn_user_program(std::string_view name) noexcept {
@@ -82,15 +79,14 @@ std::expected<ProcessHandle, int64_t> spawn_user_program(std::string_view name) 
     }
 
     ProcessHandle process = std::move(loaded->process);
-    const std::optional<Tid> tid =
-        process->spawn_user_thread(loaded->image.entry, loaded->image.user_sp);
+    const std::optional<Tid> tid = process->spawn_user_thread(loaded->entry, loaded->user_sp);
     if(tid.has_value()) {
         LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {}, usp {})",
                  process->name(),
                  process->pid(),
                  *tid,
-                 loaded->image.entry,
-                 loaded->image.user_sp);
+                 loaded->entry,
+                 loaded->user_sp);
     }
     return process;
 }

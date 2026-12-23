@@ -27,11 +27,13 @@
 #include <optional>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #include "concurrency/latch.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
 #include "mm/addr.h"
+#include "mm/vm.h"
 #include "proc/handle_table.h"
 #include "proc/thread.h"
 #include "sched/sleep_mode.h"
@@ -76,49 +78,43 @@ struct process_state_snapshot {
 class AddressSpace {
 public:
     constexpr AddressSpace() noexcept = default;
-
-    ~AddressSpace() noexcept {
-        reset();
-    }
+    ~AddressSpace() noexcept = default;
 
     AddressSpace(const AddressSpace&) = delete;
     AddressSpace& operator= (const AddressSpace&) = delete;
 
     AddressSpace(AddressSpace&& other) noexcept :
-        m_pagetable(other.m_pagetable), m_owned(other.m_owned) {
-        other.m_pagetable = null_paddr();
-        other.m_owned = false;
-    }
+        m_owned(std::move(other.m_owned)),
+        m_borrowed(std::exchange(other.m_borrowed, null_paddr())) {}
 
     AddressSpace& operator= (AddressSpace&& other) noexcept {
         if(this != &other) {
-            reset();
-            m_pagetable = other.m_pagetable;
-            m_owned = other.m_owned;
-            other.m_pagetable = null_paddr();
-            other.m_owned = false;
+            m_owned = std::move(other.m_owned);
+            m_borrowed = std::exchange(other.m_borrowed, null_paddr());
         }
         return *this;
     }
 
     [[nodiscard]] static AddressSpace borrow_kernel(Paddr kernel_pt) noexcept;
-    [[nodiscard]] static AddressSpace own_user(Paddr user_pt) noexcept;
+    [[nodiscard]] static AddressSpace own_user(vm::UniquePageTable user_pt) noexcept;
 
     // Idempotently reclaim an owned user address space. Caller must ensure no
     // hart is actively executing with `satp == satp()`.
     void reset() noexcept;
 
     [[nodiscard]] Paddr pagetable() const noexcept {
-        return m_pagetable;
+        return m_owned ? m_owned.get() : m_borrowed;
     }
 
     [[nodiscard]] uint64_t satp() const noexcept;
 
 private:
-    AddressSpace(Paddr pagetable, bool owned) noexcept : m_pagetable(pagetable), m_owned(owned) {}
+    explicit AddressSpace(Paddr borrowed) noexcept : m_borrowed(borrowed) {}
 
-    Paddr m_pagetable = null_paddr();
-    bool m_owned = false;
+    explicit AddressSpace(vm::UniquePageTable owned) noexcept : m_owned(std::move(owned)) {}
+
+    vm::UniquePageTable m_owned{};
+    Paddr m_borrowed = null_paddr();
 };
 
 // One process: PID, Sv39 address space, owned thread list, synchronized exit

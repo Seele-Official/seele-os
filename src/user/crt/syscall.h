@@ -7,10 +7,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <expected>
 #include <string_view>
 
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
+#include "util/unique_resource.h"
 
 extern "C" [[noreturn]] void __user_thread_start(uint64_t frame_addr) noexcept;
 
@@ -63,12 +65,32 @@ inline void yield() noexcept {
     return uapi::abi::sys_close(handle);
 }
 
-[[nodiscard]] inline int64_t spawn(std::string_view name, uint64_t* pid_out = nullptr) noexcept {
-    return uapi::abi::sys_spawn(name.data(), name.size(), pid_out);
+inline constexpr uint64_t INVALID_HANDLE = ~uint64_t{0};
+
+struct HandleCloser {
+    void operator() (uint64_t handle) const noexcept {
+        (void)close(handle);
+    }
+};
+
+using UniqueHandle = UniqueResource<uint64_t, HandleCloser, INVALID_HANDLE>;
+static_assert(sizeof(UniqueHandle) == sizeof(uint64_t));
+
+[[nodiscard]] inline std::expected<UniqueHandle, int64_t>
+    spawn(std::string_view name, uint64_t* pid_out = nullptr) noexcept {
+    const int64_t res = uapi::abi::sys_spawn(name.data(), name.size(), pid_out);
+    if(res < 0) {
+        return std::unexpected(res);
+    }
+    return UniqueHandle{static_cast<uint64_t>(res)};
 }
 
-[[nodiscard]] inline int64_t open_process(uint64_t pid) noexcept {
-    return uapi::abi::sys_open_process(pid);
+[[nodiscard]] inline std::expected<UniqueHandle, int64_t> open_process(uint64_t pid) noexcept {
+    const int64_t res = uapi::abi::sys_open_process(pid);
+    if(res < 0) {
+        return std::unexpected(res);
+    }
+    return UniqueHandle{static_cast<uint64_t>(res)};
 }
 
 [[nodiscard]] inline int64_t wait(uint64_t handle, uapi::wait_status* status = nullptr) noexcept {

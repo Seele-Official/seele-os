@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <string.h>
 
 #include "arch/hart.h"
@@ -160,28 +161,26 @@ template <typename Pred>
 
 // Build a minimal U-mode process page table containing a code page at
 // `TEST_CODE_VA` and a 1-page stack at `TEST_STACK_PAGE_VA`.
-[[nodiscard]] Paddr make_simple_user_pagetable(std::span<const uint32_t> code) noexcept {
-    const Paddr pt = vm::create_process_pagetable();
-    const Paddr code_pa = phymem::alloc();
-    const Paddr stack_pa = phymem::alloc();
-    if(is_null(pt) || is_null(code_pa) || is_null(stack_pa)) {
-        return null_paddr();
+[[nodiscard]] vm::UniquePageTable
+    make_simple_user_pagetable(std::span<const uint32_t> code) noexcept {
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage stack_pa = phymem::alloc();
+    if(!pt || !code_pa || !stack_pa) {
+        return {};
     }
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
     memcpy(code_dst, code.data(), code.size_bytes());
 
-    if(!vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X) ||
-       !vm::u::map_pages(pt,
-                         TEST_STACK_PAGE_VA,
-                         riscv::PGSIZE,
-                         stack_pa,
-                         riscv::PTE_R | riscv::PTE_W)) {
-        vm::u::destroy_mappings(pt);
-        phymem::free(pt);
-        return null_paddr();
+    if(!vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map_page(pt.get(),
+                        TEST_STACK_PAGE_VA,
+                        std::move(stack_pa),
+                        riscv::PTE_R | riscv::PTE_W)) {
+        return {};
     }
 
     riscv::fence_i();
@@ -201,11 +200,9 @@ KTEST_CASE(user, embedded_user_programs_load) {
     for(const proc::user_program_entry& entry: programs) {
         KTEST_ASSERT(entry.image.size() > sizeof(elf::elf64_ehdr));
 
-        const Paddr pt = vm::create_process_pagetable();
-        KTEST_ASSERT(!is_null(pt));
-
-        const std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(pt, entry.image);
+        const std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(entry.image);
         KTEST_ASSERT(loaded.has_value());
+        const Paddr pt = loaded->pagetable.get();
         KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, loaded->entry));
         KTEST_EXPECT_EQ(loaded->user_sp, vm::u::STACK_TOP);
 
@@ -220,9 +217,6 @@ KTEST_CASE(user, embedded_user_programs_load) {
         KTEST_EXPECT(
             !vm::u::translate(pt, vm::u::STACK_BASE - riscv::PGSIZE, riscv::PTE_R).has_value());
         KTEST_EXPECT(!vm::u::translate(pt, vm::u::STACK_TOP, riscv::PTE_R).has_value());
-
-        vm::u::destroy_mappings(pt);
-        phymem::free(pt);
     }
 }
 
@@ -288,10 +282,10 @@ KTEST_CASE(user, handle_table_limits_and_cleanup) {
         rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
         RV_ECALL,
     };
-    const Paddr pt = make_simple_user_pagetable(dummy_prog);
-    KTEST_ASSERT(!is_null(pt));
+    vm::UniquePageTable pt = make_simple_user_pagetable(dummy_prog);
+    KTEST_ASSERT(static_cast<bool>(pt));
 
-    proc::ProcessHandle target = proc::create_process(pt, "target");
+    proc::ProcessHandle target = proc::create_process(std::move(pt), "target");
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
 
     {
@@ -329,22 +323,22 @@ KTEST_CASE(user, handle_table_limits_and_cleanup) {
 KTEST_CASE(user, handle_process_and_thread_syscalls) {
     const size_t baseline_procs = proc::user_process_count();
 
-    const Paddr pt = vm::create_process_pagetable();
-    KTEST_ASSERT(!is_null(pt));
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    KTEST_ASSERT(static_cast<bool>(pt));
 
-    const Paddr code_pa = phymem::alloc();
-    const Paddr data_pa = phymem::alloc();
-    const Paddr stack_pa = phymem::alloc();
-    const Paddr worker_stack_pa = phymem::alloc();
-    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa) &&
-                 !is_null(worker_stack_pa));
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage data_pa = phymem::alloc();
+    phymem::UniquePage stack_pa = phymem::alloc();
+    phymem::UniquePage worker_stack_pa = phymem::alloc();
+    KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                 static_cast<bool>(stack_pa) && static_cast<bool>(worker_stack_pa));
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
-    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
     memset(data_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(worker_stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(worker_stack_pa.get())), 0, riscv::PGSIZE);
 
     // Data page layout (relative to S1 = TEST_DATA_VA):
     //   0..15   : "ps"
@@ -603,22 +597,20 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     KTEST_ASSERT(p.count * 4 <= static_cast<size_t>(WORKER_CODE_OFF));
 
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  TEST_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  WORKER_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  worker_stack_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
+        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 TEST_STACK_PAGE_VA,
+                                 std::move(stack_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 WORKER_STACK_PAGE_VA,
+                                 std::move(worker_stack_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(pt, "syscall_test");
+    proc::ProcessHandle uproc = proc::create_process(std::move(pt), "syscall_test");
     const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
 
@@ -635,19 +627,20 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
 KTEST_CASE(user, umode_syscalls_and_exit) {
     const size_t baseline_procs = proc::user_process_count();
 
-    const Paddr pt = vm::create_process_pagetable();
-    KTEST_ASSERT(!is_null(pt));
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    KTEST_ASSERT(static_cast<bool>(pt));
 
-    const Paddr code_pa = phymem::alloc();
-    const Paddr data_pa = phymem::alloc();
-    const Paddr stack_pa = phymem::alloc();
-    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage data_pa = phymem::alloc();
+    phymem::UniquePage stack_pa = phymem::alloc();
+    KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                 static_cast<bool>(stack_pa));
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
-    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
     memset(data_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
 
     static constexpr char MSG[] = "[ktest-user] ok\n";
     constexpr int32_t MSG_LEN = static_cast<int32_t>(sizeof(MSG) - 1);
@@ -734,17 +727,16 @@ KTEST_CASE(user, umode_syscalls_and_exit) {
     memcpy(code_dst, prog, sizeof(prog));
 
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  TEST_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
+        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 TEST_STACK_PAGE_VA,
+                                 std::move(stack_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(pt);
+    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
     const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
@@ -778,10 +770,10 @@ KTEST_CASE(user, umode_kernel_access_faults) {
         rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
         RV_ECALL,
     };
-    const Paddr pt = make_simple_user_pagetable(prog);
-    KTEST_ASSERT(!is_null(pt));
+    vm::UniquePageTable pt = make_simple_user_pagetable(prog);
+    KTEST_ASSERT(static_cast<bool>(pt));
 
-    proc::ProcessHandle uproc = proc::create_process(pt);
+    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
     const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
 
@@ -806,10 +798,10 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
             rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
             RV_ECALL,
         };
-        const Paddr pt = make_simple_user_pagetable(dummy_prog);
-        KTEST_ASSERT(!is_null(pt));
+        vm::UniquePageTable pt = make_simple_user_pagetable(dummy_prog);
+        KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle empty_proc = proc::create_process(pt);
+        proc::ProcessHandle empty_proc = proc::create_process(std::move(pt));
         KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
         KTEST_EXPECT(!empty_proc->try_status().has_value());
     }
@@ -824,10 +816,10 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
             rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
             RV_ECALL,
         };
-        const Paddr pt = make_simple_user_pagetable(prog);
-        KTEST_ASSERT(!is_null(pt));
+        vm::UniquePageTable pt = make_simple_user_pagetable(prog);
+        KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle h1 = proc::create_process(pt);
+        proc::ProcessHandle h1 = proc::create_process(std::move(pt));
         proc::ProcessHandle h2 = h1;
         Vaddr saved_kstack{};
         {
@@ -847,10 +839,9 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
 
         // The exited thread's kstack slot must already be at the top of the
         // LIFO free list right after wait() returns.
-        const std::optional<Vaddr> reused = vm::k::alloc_stack();
-        KTEST_ASSERT(reused.has_value());
-        KTEST_EXPECT_EQ(*reused, saved_kstack);
-        vm::k::free_stack(*reused);
+        const vm::k::UniqueStack reused = vm::k::alloc_stack();
+        KTEST_ASSERT(static_cast<bool>(reused));
+        KTEST_EXPECT_EQ(reused.get(), saved_kstack);
 
         h1.reset();
         KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
@@ -870,10 +861,10 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
             rv_addi(A7, X0, static_cast<int32_t>(uapi::sys::EXIT_GROUP)),
             RV_ECALL,
         };
-        const Paddr pt = make_simple_user_pagetable(prog);
-        KTEST_ASSERT(!is_null(pt));
+        vm::UniquePageTable pt = make_simple_user_pagetable(prog);
+        KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle detached = proc::create_process(pt);
+        proc::ProcessHandle detached = proc::create_process(std::move(pt));
         Vaddr saved_kstack{};
         {
             IntrGuard intr_guard{};
@@ -890,10 +881,9 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return proc::user_process_count() == baseline_procs; }));
 
-        const std::optional<Vaddr> reused = vm::k::alloc_stack();
-        KTEST_ASSERT(reused.has_value());
-        KTEST_EXPECT_EQ(*reused, saved_kstack);
-        vm::k::free_stack(*reused);
+        const vm::k::UniqueStack reused = vm::k::alloc_stack();
+        KTEST_ASSERT(static_cast<bool>(reused));
+        KTEST_EXPECT_EQ(reused.get(), saved_kstack);
     }
 
     // 4. A kernel thread that returns from its entry function retires through
@@ -910,10 +900,9 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return proc::kernel_proc()->thread_count() == kthreads_before; }));
 
-        const std::optional<Vaddr> reused = vm::k::alloc_stack();
-        KTEST_ASSERT(reused.has_value());
-        KTEST_EXPECT_EQ(*reused, saved_kstack);
-        vm::k::free_stack(*reused);
+        const vm::k::UniqueStack reused = vm::k::alloc_stack();
+        KTEST_ASSERT(static_cast<bool>(reused));
+        KTEST_EXPECT_EQ(reused.get(), saved_kstack);
     }
 }
 
@@ -924,18 +913,19 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
     KTEST_ASSERT(spin.has_value());
     const proc::Pid spin_pid = (*spin)->pid();
 
-    const Paddr pt = vm::create_process_pagetable();
-    KTEST_ASSERT(!is_null(pt));
-    const Paddr code_pa = phymem::alloc();
-    const Paddr data_pa = phymem::alloc();
-    const Paddr stack_pa = phymem::alloc();
-    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    KTEST_ASSERT(static_cast<bool>(pt));
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage data_pa = phymem::alloc();
+    phymem::UniquePage stack_pa = phymem::alloc();
+    KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                 static_cast<bool>(stack_pa));
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
-    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
+    auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
     memset(data_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
     memcpy(data_dst, &spin_pid, sizeof(spin_pid));
 
     // U-mode waiter: h = OPEN_PROCESS(spin_pid); WAIT(h, nullptr); EXIT_GROUP(0).
@@ -950,17 +940,16 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
     p.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  TEST_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
+        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 TEST_STACK_PAGE_VA,
+                                 std::move(stack_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle waiter = proc::create_process(pt, "waiter");
+    proc::ProcessHandle waiter = proc::create_process(std::move(pt), "waiter");
     const std::optional<proc::Tid> tid = waiter->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
 
@@ -997,17 +986,18 @@ KTEST_CASE(user, read_interrupted_by_kill) {
     }
     const size_t baseline_procs = proc::user_process_count();
 
-    const Paddr pt = vm::create_process_pagetable();
-    KTEST_ASSERT(!is_null(pt));
-    const Paddr code_pa = phymem::alloc();
-    const Paddr data_pa = phymem::alloc();
-    const Paddr stack_pa = phymem::alloc();
-    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    KTEST_ASSERT(static_cast<bool>(pt));
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage data_pa = phymem::alloc();
+    phymem::UniquePage stack_pa = phymem::alloc();
+    KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                 static_cast<bool>(stack_pa));
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(data_pa)), 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(data_pa.get())), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
 
     ProgBuilder p{code_dst};
     p.emit(rv_auipc(S1, 0x10));
@@ -1019,17 +1009,16 @@ KTEST_CASE(user, read_interrupted_by_kill) {
     p.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  TEST_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
+        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 TEST_STACK_PAGE_VA,
+                                 std::move(stack_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle reader = proc::create_process(pt, "reader");
+    proc::ProcessHandle reader = proc::create_process(std::move(pt), "reader");
     const std::optional<proc::Tid> tid = reader->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
 
@@ -1059,24 +1048,24 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
     }
     const size_t baseline_procs = proc::user_process_count();
 
-    const Paddr pt = vm::create_process_pagetable();
-    KTEST_ASSERT(!is_null(pt));
-    const Paddr code_pa = phymem::alloc();
-    const Paddr data_pa = phymem::alloc();
-    const Paddr stack1_pa = phymem::alloc();
-    const Paddr stack2_pa = phymem::alloc();
-    KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack1_pa) &&
-                 !is_null(stack2_pa));
+    vm::UniquePageTable pt = vm::create_process_pagetable();
+    KTEST_ASSERT(static_cast<bool>(pt));
+    phymem::UniquePage code_pa = phymem::alloc();
+    phymem::UniquePage data_pa = phymem::alloc();
+    phymem::UniquePage stack1_pa = phymem::alloc();
+    phymem::UniquePage stack2_pa = phymem::alloc();
+    KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                 static_cast<bool>(stack1_pa) && static_cast<bool>(stack2_pa));
 
     constexpr int32_t EXIT_OFF = 0x400;
     constexpr Vaddr STACK2_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
     constexpr Vaddr STACK2_TOP_VA = STACK2_PAGE_VA + riscv::PGSIZE;
 
-    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
+    auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
     memset(code_dst, 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(data_pa)), 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack1_pa)), 0, riscv::PGSIZE);
-    memset(to_pointer<void>(vm::k::p2v(stack2_pa)), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(data_pa.get())), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack1_pa.get())), 0, riscv::PGSIZE);
+    memset(to_pointer<void>(vm::k::p2v(stack2_pa.get())), 0, riscv::PGSIZE);
 
     ProgBuilder reader_prog{code_dst};
     reader_prog.emit(rv_auipc(S1, 0x10));
@@ -1092,22 +1081,20 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
     exiter_prog.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_CODE_VA, riscv::PGSIZE, code_pa, riscv::PTE_R | riscv::PTE_X));
+        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_pages(pt, TEST_DATA_VA, riscv::PGSIZE, data_pa, riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  TEST_STACK_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack1_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_pages(pt,
-                                  STACK2_PAGE_VA,
-                                  riscv::PGSIZE,
-                                  stack2_pa,
-                                  riscv::PTE_R | riscv::PTE_W));
+        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 TEST_STACK_PAGE_VA,
+                                 std::move(stack1_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                 STACK2_PAGE_VA,
+                                 std::move(stack2_pa),
+                                 riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(pt, "mt_read_exit");
+    proc::ProcessHandle uproc = proc::create_process(std::move(pt), "mt_read_exit");
     const std::optional<proc::Tid> t1 = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(t1.has_value());
 
@@ -1155,18 +1142,19 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         spin_holder = std::move(*spin);
         const proc::Pid spin_pid = spin_holder->pid();
 
-        const Paddr pt = vm::create_process_pagetable();
-        KTEST_ASSERT(!is_null(pt));
-        const Paddr code_pa = phymem::alloc();
-        const Paddr data_pa = phymem::alloc();
-        const Paddr stack_pa = phymem::alloc();
-        KTEST_ASSERT(!is_null(code_pa) && !is_null(data_pa) && !is_null(stack_pa));
+        vm::UniquePageTable pt = vm::create_process_pagetable();
+        KTEST_ASSERT(static_cast<bool>(pt));
+        phymem::UniquePage code_pa = phymem::alloc();
+        phymem::UniquePage data_pa = phymem::alloc();
+        phymem::UniquePage stack_pa = phymem::alloc();
+        KTEST_ASSERT(static_cast<bool>(code_pa) && static_cast<bool>(data_pa) &&
+                     static_cast<bool>(stack_pa));
 
-        auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa));
-        auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa));
+        auto* const code_dst = to_pointer<uint32_t>(vm::k::p2v(code_pa.get()));
+        auto* const data_dst = to_pointer<char>(vm::k::p2v(data_pa.get()));
         memset(code_dst, 0, riscv::PGSIZE);
         memset(data_dst, 0, riscv::PGSIZE);
-        memset(to_pointer<void>(vm::k::p2v(stack_pa)), 0, riscv::PGSIZE);
+        memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
         memcpy(data_dst, &spin_pid, sizeof(spin_pid));
 
         ProgBuilder p{code_dst};
@@ -1179,24 +1167,21 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         p.li_small(A0, 0);
         p.syscall(uapi::sys::EXIT_GROUP);
 
-        KTEST_ASSERT(vm::u::map_pages(pt,
-                                      TEST_CODE_VA,
-                                      riscv::PGSIZE,
-                                      code_pa,
-                                      riscv::PTE_R | riscv::PTE_X));
-        KTEST_ASSERT(vm::u::map_pages(pt,
-                                      TEST_DATA_VA,
-                                      riscv::PGSIZE,
-                                      data_pa,
-                                      riscv::PTE_R | riscv::PTE_W));
-        KTEST_ASSERT(vm::u::map_pages(pt,
-                                      TEST_STACK_PAGE_VA,
-                                      riscv::PGSIZE,
-                                      stack_pa,
-                                      riscv::PTE_R | riscv::PTE_W));
+        KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                     TEST_CODE_VA,
+                                     std::move(code_pa),
+                                     riscv::PTE_R | riscv::PTE_X));
+        KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                     TEST_DATA_VA,
+                                     std::move(data_pa),
+                                     riscv::PTE_R | riscv::PTE_W));
+        KTEST_ASSERT(vm::u::map_page(pt.get(),
+                                     TEST_STACK_PAGE_VA,
+                                     std::move(stack_pa),
+                                     riscv::PTE_R | riscv::PTE_W));
         riscv::fence_i();
 
-        waiter_holder = proc::create_process(pt, "smp_waiter");
+        waiter_holder = proc::create_process(std::move(pt), "smp_waiter");
         const std::optional<proc::Tid> tid =
             waiter_holder->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
         KTEST_ASSERT(tid.has_value());

@@ -12,8 +12,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
 
 #include "mm/addr.h"
+#include "mm/vm.h"
 #include "proc/context.h"
 #include "sched/sleep_mode.h"
 #include "util/enum.h"
@@ -36,58 +38,42 @@ constexpr Tid INVALID_TID = 0;
 class KernelStack {
 public:
     constexpr KernelStack() noexcept = default;
-
-    ~KernelStack() noexcept {
-        reset();
-    }
+    ~KernelStack() noexcept = default;
 
     KernelStack(const KernelStack&) = delete;
     KernelStack& operator= (const KernelStack&) = delete;
-
-    KernelStack(KernelStack&& other) noexcept : m_base(other.m_base), m_size(other.m_size) {
-        other.m_base = Vaddr{};
-        other.m_size = 0;
-    }
-
-    KernelStack& operator= (KernelStack&& other) noexcept {
-        if(this != &other) {
-            reset();
-            m_base = other.m_base;
-            m_size = other.m_size;
-            other.m_base = Vaddr{};
-            other.m_size = 0;
-        }
-        return *this;
-    }
+    KernelStack(KernelStack&&) noexcept = default;
+    KernelStack& operator= (KernelStack&&) noexcept = default;
 
     // Allocate a guarded `vm::k::STACK_SIZE` stack slot. Panics if slots or
     // physical pages are exhausted.
     [[nodiscard]] static KernelStack allocate() noexcept;
 
-    // Idempotently return the stack slot to `vm::k::free_stack()`.
-    void reset() noexcept;
+    // Idempotently return the stack slot to the root-508 free list.
+    void reset() noexcept {
+        m_base.reset();
+    }
 
     [[nodiscard]] explicit operator bool() const noexcept {
-        return m_size != 0;
+        return static_cast<bool>(m_base);
     }
 
     [[nodiscard]] Vaddr base() const noexcept {
-        return m_base;
+        return m_base.get();
     }
 
     [[nodiscard]] uint64_t size() const noexcept {
-        return m_size;
+        return m_base ? vm::k::STACK_SIZE : 0;
     }
 
     [[nodiscard]] Vaddr top() const noexcept {
-        return m_base + m_size;
+        return m_base.get() + size();
     }
 
 private:
-    KernelStack(Vaddr base, uint64_t size) noexcept : m_base(base), m_size(size) {}
+    explicit constexpr KernelStack(vm::k::UniqueStack base) noexcept : m_base(std::move(base)) {}
 
-    Vaddr m_base{};
-    uint64_t m_size = 0;
+    vm::k::UniqueStack m_base{};
 };
 
 // Sentinel for a thread that has not been bound to any hart's run queue yet.

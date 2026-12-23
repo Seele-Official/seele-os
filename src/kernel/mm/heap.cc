@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "arch/riscv.h"
 #include "concurrency/lock_guard.h"
@@ -106,18 +107,17 @@ constinit freelist g_lists[heap::CLASS_COUNT];
         return false;
     }
 
-    const Paddr page = phymem::alloc();
-    if(is_null(page)) {
+    phymem::UniquePage page = phymem::alloc();
+    if(!page) {
         return false;
     }
 
     const Vaddr va = vm::k::heap_arena(index) + list.mapped_bytes;
-    if(!vm::k::map_pages(va, riscv::PGSIZE, page)) {
-        // Nothing was mapped, so the page goes straight back. (The page-table
-        // pages a half-finished walk may have allocated stay lost; that is the
-        // existing map_pages() boundary, and it only happens when phymem is
-        // already failing.)
-        phymem::free(page);
+    if(!vm::k::map_page(va, std::move(page))) {
+        // Nothing was mapped, so `page` was already returned to phymem. (The
+        // page-table pages a half-finished walk may have allocated stay lost;
+        // that is the existing map_pages() boundary, and it only happens when
+        // phymem is already failing.)
         return false;
     }
     list.mapped_bytes += riscv::PGSIZE;

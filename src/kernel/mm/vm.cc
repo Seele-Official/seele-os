@@ -5,6 +5,7 @@
 #include <optional>
 #include <source_location>
 #include <span>
+#include <utility>
 #include <string.h>
 
 #include "linker.h"
@@ -174,14 +175,14 @@ riscv::PageTableEntry* walk(riscv::PageTable* pagetable, Vaddr va) noexcept {
             pagetable = PTE2PT(*pte);
         } else {
             if constexpr(alloc) {
-                const Paddr page = phymem::alloc();
-                if(is_null(page)) {
+                phymem::UniquePage page = phymem::alloc();
+                if(!page) {
                     return nullptr;
                 }
                 // phymem::alloc() recycles pages, so clear the new table before
                 // it joins the tree: every entry that is not written below has
                 // to read as invalid, not as whatever the previous user left.
-                pagetable = PA2PT(page);
+                pagetable = PA2PT(page.release());
                 memset(pagetable, 0, riscv::PGSIZE);
                 *pte = PT2PTE(pagetable) | riscv::PTE_V;
             } else {
@@ -256,14 +257,21 @@ void switch_satp(uint64_t satp_value) noexcept {
     riscv::sfence_vma();
 }
 
-Paddr create_process_pagetable() noexcept {
+void ProcessPageTableDeleter::operator() (Paddr root_pa) const noexcept {
+    SEELE_ASSERT(riscv::csrr(riscv::registers::satp) != make_satp(root_pa),
+                 "vm: destroying process page table while still active on this hart");
+    u::destroy_mappings(root_pa);
+    phymem::free(root_pa);
+}
+
+UniquePageTable create_process_pagetable() noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm: create_process_pagetable() before init()");
 
-    const Paddr root_pa = phymem::alloc();
-    if(is_null(root_pa)) {
+    phymem::UniquePage root_pa = phymem::alloc();
+    if(!root_pa) {
         SEELE_PANIC("vm: out of memory allocating a process page table");
     }
-    riscv::PageTable* root = PA2PT(root_pa);
+    riscv::PageTable* root = PA2PT(root_pa.get());
     memset(root, 0, riscv::PGSIZE);
 
     for(uint64_t index = 0; index < DIRECT_MAP_ROOT_COUNT; ++index) {
@@ -274,7 +282,7 @@ Paddr create_process_pagetable() noexcept {
     }
     copy_frozen_root_entry(root, KSTACK_ROOT_INDEX);
 
-    return root_pa;
+    return UniquePageTable{root_pa.release()};
 }
 
 bool map_pages(riscv::PageTable* pagetable,
@@ -378,12 +386,12 @@ uint64_t g_stack_next_slot = 0;
 // paging is enabled; the entry is frozen afterwards so process root tables can
 // copy it without going stale.
 void reserve_empty_level1(riscv::PageTable* root, uint64_t index, const char* name) noexcept {
-    const Paddr page = phymem::alloc();
-    if(is_null(page)) {
+    phymem::UniquePage page = phymem::alloc();
+    if(!page) {
         SEELE_PANIC("vm: out of memory reserving the {} root entry {}", name, index);
     }
 
-    riscv::PageTable* table = PA2PT(page);
+    riscv::PageTable* table = PA2PT(page.release());
     memset(table, 0, riscv::PGSIZE);
     (*root)[index] = PT2PTE(table) | riscv::PTE_V;
 }
@@ -513,11 +521,11 @@ void map_devices(std::span<const platform::Device> devices) noexcept {
 
 void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices) {
     // Allocate and zero the single shared kernel root page table.
-    const Paddr root = phymem::alloc();
-    if(is_null(root)) {
+    phymem::UniquePage root = phymem::alloc();
+    if(!root) {
         SEELE_PANIC("vm: out of memory allocating the kernel page table");
     }
-    g_kernel_pagetable = PA2PT(root);
+    g_kernel_pagetable = PA2PT(root.release());
     memset(g_kernel_pagetable, 0, riscv::PGSIZE);
     g_stack_free_list = nullptr;
     g_stack_next_slot = 0;
@@ -588,47 +596,40 @@ Paddr pagetable() noexcept {
     return v2p(vaddr(g_kernel_pagetable));
 }
 
-std::optional<Vaddr> alloc_stack() noexcept {
+UniqueStack alloc_stack() noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::alloc_stack() before init()");
 
     LockGuard guard{g_stack_lock};
     if(g_stack_free_list != nullptr) {
         stack_free_node* const node = g_stack_free_list;
         g_stack_free_list = node->next;
-        return vaddr(node);
+        return UniqueStack{vaddr(node)};
     }
 
     if(g_stack_next_slot >= STACK_MAX_THREADS) {
-        return std::nullopt;
+        return {};
     }
 
     const uint64_t slot = g_stack_next_slot;
     const Vaddr base = stack_slot_base(slot);
 
     for(uint64_t offset = 0; offset < STACK_SIZE; offset += riscv::PGSIZE) {
-        const Paddr page = phymem::alloc();
-        if(is_null(page)) {
+        phymem::UniquePage page = phymem::alloc();
+        if(!page || !map_page(base + offset, std::move(page))) {
             if(offset != 0) {
                 // Retire a partially mapped slot rather than unmapping shared
                 // pages without cross-hart TLB shootdown.
                 ++g_stack_next_slot;
             }
-            return std::nullopt;
-        }
-        if(!map_pages(base + offset, riscv::PGSIZE, page)) {
-            phymem::free(page);
-            if(offset != 0) {
-                ++g_stack_next_slot;
-            }
-            return std::nullopt;
+            return {};
         }
     }
 
     ++g_stack_next_slot;
-    return base;
+    return UniqueStack{base};
 }
 
-void free_stack(Vaddr base) noexcept {
+void StackDeleter::operator() (Vaddr base) const noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::free_stack() before init()");
     SEELE_ASSERT(range_contains(STACK_WINDOW_BASE, STACK_TOP, base),
                  "vm::k::free_stack({}) is outside the kstack window",
@@ -652,21 +653,25 @@ void free_stack(Vaddr base) noexcept {
     g_stack_free_list = node;
 }
 
-bool map_pages(Vaddr va, uint64_t size, Paddr pa) noexcept {
-    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::map_pages() before init()");
+bool map_page(Vaddr va, phymem::UniquePage page) noexcept {
+    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::map_page() before init()");
+    SEELE_ASSERT(static_cast<bool>(page), "vm::k::map_page() with empty page");
 
     // Runtime shared mappings must stay below the root entries init() reserved:
     // creating or re-pointing one here would leave every process root table
     // that copied it stale.
-    require_reserved_root(va, size);
+    require_reserved_root(va, riscv::PGSIZE);
 
     // Other harts grow shared subtrees concurrently, and the levels below each
     // reserved entry are shared with every process root table: walk()'s
     // allocate-and-link step must stay serialized.
     LockGuard guard{g_kernel_pt_lock};
-    if(!vm::map_pages(g_kernel_pagetable, va, size, pa, PTE_KERNEL_RW)) {
+    if(!vm::map_pages(g_kernel_pagetable, va, riscv::PGSIZE, page.get(), PTE_KERNEL_RW)) {
+        // `guard` unlocks before parameter `page` drops and returns to phymem.
         return false;
     }
+
+    (void)page.release();
 
     // Flush this hart's TLB so it sees the mapping; the kernel has no TLB
     // shootdown.
@@ -694,13 +699,18 @@ void
 
 }  // namespace
 
-bool map_pages(Paddr root_pa, Vaddr va, uint64_t size, Paddr pa, uint64_t perm) noexcept {
+bool map_page(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept {
     require_process_root(root_pa);
-    SEELE_ASSERT(size != 0 && contains(va, size),
-                 "vm::u::map_pages: [{}, +{:#x}) is outside user space",
+    SEELE_ASSERT(static_cast<bool>(page), "vm::u::map_page() with empty page");
+    SEELE_ASSERT(contains(va, riscv::PGSIZE),
+                 "vm::u::map_page: [{}, +{:#x}) is outside user space",
                  va,
-                 size);
-    return vm::map_pages(PA2PT(root_pa), va, size, pa, perm | riscv::PTE_U);
+                 riscv::PGSIZE);
+    if(!vm::map_pages(PA2PT(root_pa), va, riscv::PGSIZE, page.get(), perm | riscv::PTE_U)) {
+        return false;
+    }
+    (void)page.release();
+    return true;
 }
 
 std::optional<Paddr> translate(Paddr root_pa, Vaddr va, uint64_t required_perm) noexcept {

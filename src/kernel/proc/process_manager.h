@@ -22,6 +22,7 @@
 #include <type_traits>
 
 #include "mm/addr.h"
+#include "mm/vm.h"
 #include "proc/process.h"
 #include "uapi/syscall.h"
 
@@ -48,7 +49,8 @@ void init(Paddr kernel_pagetable) noexcept;
 // `vm::create_process_pagetable()`), assign the next monotonic PID (`>= 1`),
 // record `name`, register it, and return the initial `ProcessHandle`. Panics on
 // heap OOM.
-[[nodiscard]] ProcessHandle create_process(Paddr pagetable, std::string_view name = "") noexcept;
+[[nodiscard]] ProcessHandle create_process(vm::UniquePageTable pagetable,
+                                           std::string_view name = "") noexcept;
 
 // Look up a process by `pid`. Returns a strong `ProcessHandle` if found and
 // still alive (`ref_count() > 0`), or an empty handle otherwise.

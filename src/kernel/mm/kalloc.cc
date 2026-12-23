@@ -111,8 +111,8 @@ Paddr g_kernel_end = null_paddr();
 
 }  // namespace
 
-Paddr alloc() noexcept {
-    return g_allocator.alloc();
+UniquePage alloc() noexcept {
+    return UniquePage{g_allocator.alloc()};
 }
 
 void free(Paddr page) noexcept {

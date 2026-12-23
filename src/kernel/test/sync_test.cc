@@ -18,6 +18,7 @@
 #include "sched/schedule.h"
 #include "sched/sleep_mode.h"
 #include "test/ktest.h"
+#include "util/unique_ptr.h"
 
 namespace {
 
@@ -294,10 +295,14 @@ std::atomic<size_t> g_smp_latch_waiters_ready{0};
 
 KTEST_SMP_CASE(sync, smp_latch_broadcast_and_arrive) {
     const size_t harts = ktest::hart_count();
+    UniquePtr<Latch> broadcast_owner{};
+    UniquePtr<Latch> arrive_owner{};
 
     if(cpuid() == 0) {
-        g_smp_broadcast_latch = new Latch{1};
-        g_smp_arrive_latch = new Latch{harts};
+        broadcast_owner = make_unique<Latch>(1);
+        arrive_owner = make_unique<Latch>(harts);
+        g_smp_broadcast_latch = broadcast_owner.get();
+        g_smp_arrive_latch = arrive_owner.get();
         g_smp_latch_payload.store(0, std::memory_order_relaxed);
         g_smp_latch_waiters_ready.store(0, std::memory_order_relaxed);
     }
@@ -330,10 +335,10 @@ KTEST_SMP_CASE(sync, smp_latch_broadcast_and_arrive) {
 
     ktest::barrier();
     if(cpuid() == 0) {
-        delete g_smp_broadcast_latch;
-        delete g_smp_arrive_latch;
         g_smp_broadcast_latch = nullptr;
         g_smp_arrive_latch = nullptr;
+        broadcast_owner.reset();
+        arrive_owner.reset();
     }
     ktest::barrier();
 }

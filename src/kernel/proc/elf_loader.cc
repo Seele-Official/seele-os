@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <utility>
 #include <string.h>
 
 #include "arch/riscv.h"
@@ -32,8 +33,7 @@ namespace {
 
 }  // namespace
 
-std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
-                                               std::span<const std::byte> image) noexcept {
+std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image) noexcept {
     image_info info{};
     const Error err = validate(image, vm::u::BASE, vm::u::LOAD_LIMIT, info);
     if(err != Error::Ok) {
@@ -41,19 +41,20 @@ std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
         return std::nullopt;
     }
 
+    vm::UniquePageTable user_pt = vm::create_process_pagetable();
+
     for(const load_segment& seg: info.load_segments()) {
         const uint64_t perm = segment_pte_perm(seg.flags);
         const Vaddr file_end = seg.va + seg.filesz;
 
         for(Vaddr page_va = seg.page_begin; page_va < seg.page_end; page_va += riscv::PGSIZE) {
-            const Paddr page_pa = phymem::alloc();
-            if(is_null(page_pa)) {
+            phymem::UniquePage page = phymem::alloc();
+            if(!page) {
                 LOG_ERR("elf: out of memory allocating user segment page");
-                vm::u::destroy_mappings(user_pt);
                 return std::nullopt;
             }
 
-            auto* const dst = to_pointer<std::byte>(vm::k::p2v(page_pa));
+            auto* const dst = to_pointer<std::byte>(vm::k::p2v(page.get()));
             memset(dst, 0, riscv::PGSIZE);
 
             const Vaddr page_end = page_va + riscv::PGSIZE;
@@ -65,10 +66,8 @@ std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
                 memcpy(dst + dst_off, image.data() + src_off, copy_end - copy_begin);
             }
 
-            if(!vm::u::map_pages(user_pt, page_va, riscv::PGSIZE, page_pa, perm)) {
-                phymem::free(page_pa);
+            if(!vm::u::map_page(user_pt.get(), page_va, std::move(page), perm)) {
                 LOG_ERR("elf: out of memory mapping user segment page");
-                vm::u::destroy_mappings(user_pt);
                 return std::nullopt;
             }
         }
@@ -76,21 +75,14 @@ std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
 
     // Allocate and map the initial user stack with an unmapped guard page below.
     for(Vaddr page_va = vm::u::STACK_BASE; page_va < vm::u::STACK_TOP; page_va += riscv::PGSIZE) {
-        const Paddr page_pa = phymem::alloc();
-        if(is_null(page_pa)) {
+        phymem::UniquePage page = phymem::alloc();
+        if(!page) {
             LOG_ERR("elf: out of memory allocating user stack page");
-            vm::u::destroy_mappings(user_pt);
             return std::nullopt;
         }
-        memset(to_pointer<void>(vm::k::p2v(page_pa)), 0, riscv::PGSIZE);
-        if(!vm::u::map_pages(user_pt,
-                             page_va,
-                             riscv::PGSIZE,
-                             page_pa,
-                             riscv::PTE_R | riscv::PTE_W)) {
-            phymem::free(page_pa);
+        memset(to_pointer<void>(vm::k::p2v(page.get())), 0, riscv::PGSIZE);
+        if(!vm::u::map_page(user_pt.get(), page_va, std::move(page), riscv::PTE_R | riscv::PTE_W)) {
             LOG_ERR("elf: out of memory mapping user stack page");
-            vm::u::destroy_mappings(user_pt);
             return std::nullopt;
         }
     }
@@ -99,6 +91,7 @@ std::optional<loaded_user_image> load_user_elf(Paddr user_pt,
     riscv::fence_i();
 
     return loaded_user_image{
+        .pagetable = std::move(user_pt),
         .entry = info.entry,
         .user_sp = vm::u::STACK_TOP,
     };

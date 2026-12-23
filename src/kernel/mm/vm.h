@@ -7,8 +7,10 @@
 
 #include "arch/riscv.h"
 #include "mm/addr.h"
+#include "mm/kalloc.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "util/unique_resource.h"
 
 // Sv39 virtual memory layout, page-table operations, and cross-space copies.
 //
@@ -45,18 +47,28 @@ void enable(Paddr pagetable) noexcept;
 // prior translations retire and no stale TLB entry survives the switch.
 void switch_satp(uint64_t satp_value) noexcept;
 
+struct ProcessPageTableDeleter {
+    // Defined in vm.cc so callers only destroy process page tables through
+    // `UniquePageTable` (asserts `satp != make_satp(root_pa)`).
+    void operator() (Paddr root_pa) const noexcept;
+};
+
+using UniquePageTable = UniqueResource<Paddr, ProcessPageTableDeleter>;
+static_assert(sizeof(UniquePageTable) == sizeof(Paddr));
+
 // Allocate a root page table for an additional process after `vm::k::init()`:
 // copies all frozen shared kernel root entries (direct map, heap arenas, and
 // shared kernel-stack window) from `vm::k::pagetable()` and zero-initializes
-// user entries 128..255. Returns an inactive root Paddr; panics on OOM.
-[[nodiscard]] Paddr create_process_pagetable() noexcept;
+// user entries 128..255. Returns an owning handle to an inactive root table;
+// panics on OOM.
+[[nodiscard]] UniquePageTable create_process_pagetable() noexcept;
 
 // Low-level Sv39 mapper: map [va, va + size) onto [pa, pa + size) with `perm`
 // (PTE_R/W/X/U; PTE_V added here), allocating missing intermediate tables from
 // phymem. Panics if misaligned, invalid `perm`, or any page is already mapped.
 // Returns false on page-table OOM, leaving earlier pages mapped. Caller owns
 // locking, A/D bits, and `sfence.vma`; runtime kernel mappings must go through
-// `vm::k::map_pages()` instead.
+// `vm::k::map_page()` instead.
 [[nodiscard]] bool map_pages(riscv::PageTable* pagetable,
                              Vaddr va,
                              uint64_t size,
@@ -151,26 +163,30 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
 // copied by `vm::create_process_pagetable()`.
 [[nodiscard]] Paddr pagetable() noexcept;
 
+struct StackDeleter {
+    // Returns a mapped slot base to the free list without unmapping its pages
+    // (preserving guard pages and avoiding cross-hart TLB shootdowns).
+    void operator() (Vaddr base) const noexcept;
+};
+
+using UniqueStack = UniqueResource<Vaddr, StackDeleter>;
+static_assert(sizeof(UniqueStack) == sizeof(Vaddr));
+
 // Allocate or recycle a guarded `STACK_SIZE` kernel stack slot in the shared
-// root-508 window, returning its lowest mapped byte (`base`; stack top is
-// `base + STACK_SIZE`). Requires `vm::enable()` on the calling hart; safe to
-// call concurrently across harts. Returns `std::nullopt` on OOM or slot
-// exhaustion.
-[[nodiscard]] std::optional<Vaddr> alloc_stack() noexcept;
+// root-508 window, returning an owning handle to its lowest mapped byte
+// (`base`; stack top is `base + STACK_SIZE`). Requires `vm::enable()` on the
+// calling hart; safe to call concurrently across harts. Returns an empty handle
+// on OOM or slot exhaustion.
+[[nodiscard]] UniqueStack alloc_stack() noexcept;
 
-// Return a stack `base` previously obtained from `alloc_stack()` to the slot
-// free list without unmapping its pages (preserving guard pages and avoiding
-// cross-hart TLB shootdowns). Panics if `base` is not a mapped slot base;
-// double frees are not detected.
-void free_stack(Vaddr base) noexcept;
-
-// Runtime RW/NX mapping into a pre-reserved kernel root subtree (used by
-// mm/heap.cc and `alloc_stack()`), serialized by the kernel page-table lock
-// with local sfence.vma. `va`, `pa`, and `size` must be page aligned, `pa` in
-// the direct map, and `[va, va + size)` unmapped under reserved root entries.
-// Returns false on page-table OOM (intermediate tables allocated so far remain
-// linked; caller retains ownership of `pa`).
-[[nodiscard]] bool map_pages(Vaddr va, uint64_t size, Paddr pa) noexcept;
+// Runtime RW/NX mapping of one 4 KiB physical page into a pre-reserved kernel
+// root subtree (used by mm/heap.cc and `alloc_stack()`), serialized by the
+// kernel page-table lock with local sfence.vma. `va` must be page aligned and
+// unmapped under reserved root entries; `page` must be non-empty and inside the
+// direct map. Takes ownership of `page`; on page-table OOM, returns `false` and
+// automatically returns `page` to `phymem` (intermediate tables allocated so
+// far remain linked).
+[[nodiscard]] bool map_page(Vaddr va, phymem::UniquePage page) noexcept;
 
 }  // namespace k
 
@@ -198,11 +214,13 @@ constexpr Vaddr LOAD_LIMIT = STACK_BASE - STACK_GUARD_SIZE;
     return range_fits(va, size) && va >= BASE && range_end(va, size) <= TOP;
 }
 
-// Map [va, va + size) -> [pa, pa + size) into a private user process root table
-// with `perm | PTE_U`. Panics if `root_pa` is the kernel root, misaligned, out
-// of [BASE, TOP), or already mapped; returns false on page-table OOM.
+// Map one 4 KiB page `va` -> `page` into a private user process root table with
+// `perm | PTE_U`. Panics if `root_pa` is the kernel root, misaligned, out of
+// [BASE, TOP), already mapped, or `page` is empty. Takes ownership of `page`
+// (reclaimed later by `destroy_mappings()`); on page-table OOM, returns `false`
+// and automatically returns `page` to `phymem`.
 [[nodiscard]] bool
-    map_pages(Paddr root_pa, Vaddr va, uint64_t size, Paddr pa, uint64_t perm) noexcept;
+    map_page(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept;
 
 // Translate a user virtual byte address in `root_pa`, requiring a valid leaf
 // with `PTE_U | required_perm`. Returns std::nullopt if out of range, unmapped,

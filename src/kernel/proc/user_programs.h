@@ -15,7 +15,7 @@
 #include <span>
 #include <string_view>
 
-#include "proc/elf_loader.h"
+#include "mm/addr.h"
 #include "proc/process.h"
 
 namespace proc {
@@ -27,7 +27,8 @@ struct user_program_entry {
 
 struct loaded_user_program {
     ProcessHandle process;
-    elf::loaded_user_image image;
+    Vaddr entry{};
+    Vaddr user_sp{};
 };
 
 // All embedded stripped ELF64 user programs.

@@ -11,18 +11,21 @@
 #include <span>
 
 #include "mm/addr.h"
+#include "mm/vm.h"
 
 namespace elf {
 
 struct loaded_user_image {
+    vm::UniquePageTable pagetable{};
     Vaddr entry{};
     Vaddr user_sp{};
 };
 
-// Load `image` and an initial user stack into `user_pt` (from
-// `vm::create_process_pagetable()`). On failure, frees all user mappings
-// allocated in `user_pt` and returns `std::nullopt`.
+// Allocate a private user process page table via `vm::create_process_pagetable()`,
+// load `image` and an initial user stack into it, and return the owning image.
+// On failure, all mapped pages and the root table are automatically freed and
+// `std::nullopt` is returned.
 [[nodiscard]] std::optional<loaded_user_image>
-    load_user_elf(Paddr user_pt, std::span<const std::byte> image) noexcept;
+    load_user_elf(std::span<const std::byte> image) noexcept;
 
 }  // namespace elf

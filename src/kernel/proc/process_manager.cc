@@ -61,10 +61,12 @@ public:
         return m_kernel_process;
     }
 
-    [[nodiscard]] ProcessHandle create_process(Paddr pagetable, std::string_view name) noexcept {
+    [[nodiscard]] ProcessHandle create_process(vm::UniquePageTable pagetable,
+                                               std::string_view name) noexcept {
         SEELE_ASSERT(m_kernel_process != nullptr, "proc: create_process() before init()");
 
-        AddressSpace space = AddressSpace::own_user(pagetable);
+        const Paddr root_pa = pagetable.get();
+        AddressSpace space = AddressSpace::own_user(std::move(pagetable));
         Pid pid = 0;
         {
             LockGuard guard{m_lock};
@@ -81,7 +83,7 @@ public:
                  pid,
                  created->name(),
                  vaddr(created),
-                 pagetable);
+                 root_pa);
 
         return ProcessHandle::adopt(created);
     }
@@ -209,8 +211,8 @@ Process* kernel_proc() noexcept {
     return g_process_manager.kernel_process();
 }
 
-ProcessHandle create_process(Paddr pagetable, std::string_view name) noexcept {
-    return g_process_manager.create_process(pagetable, name);
+ProcessHandle create_process(vm::UniquePageTable pagetable, std::string_view name) noexcept {
+    return g_process_manager.create_process(std::move(pagetable), name);
 }
 
 ProcessHandle find(Pid pid) noexcept {
