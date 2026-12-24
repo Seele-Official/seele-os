@@ -26,6 +26,10 @@ add_executable(kernel
     concurrency/mutex.cc
     concurrency/semaphore.cc
     fdt/fdt.cc
+    fs/chan.cc
+    fs/memfs.cc
+    fs/namespace.cc
+    fs/open_file.cc
     platform/early_console.cc
     platform/platform.cc
     platform/device.cc

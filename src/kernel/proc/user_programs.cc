@@ -15,6 +15,7 @@
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "uapi/syscall.h"
+#include "util/result.h"
 
 namespace proc {
 namespace {
@@ -57,7 +58,7 @@ std::optional<std::span<const std::byte>> find_user_program(std::string_view nam
     return std::nullopt;
 }
 
-std::expected<loaded_user_program, int64_t> load_user_program(std::string_view name) noexcept {
+Result<loaded_user_program> load_user_program(std::string_view name) noexcept {
     const std::optional<std::span<const std::byte>> image = find_user_program(name);
     if(!image.has_value()) {
         return std::unexpected(uapi::err::NOENT);
@@ -72,21 +73,18 @@ std::expected<loaded_user_program, int64_t> load_user_program(std::string_view n
     return loaded_user_program{std::move(process), loaded->entry, loaded->user_sp};
 }
 
-std::expected<ProcessHandle, int64_t> spawn_user_program(std::string_view name) noexcept {
-    std::expected<loaded_user_program, int64_t> loaded = load_user_program(name);
-    if(!loaded.has_value()) {
-        return std::unexpected(loaded.error());
-    }
+Result<ProcessHandle> spawn_user_program(std::string_view name) noexcept {
+    loaded_user_program loaded = SEELE_TRY(load_user_program(name));
 
-    ProcessHandle process = std::move(loaded->process);
-    const std::optional<Tid> tid = process->spawn_user_thread(loaded->entry, loaded->user_sp);
+    ProcessHandle process = std::move(loaded.process);
+    const std::optional<Tid> tid = process->spawn_user_thread(loaded.entry, loaded.user_sp);
     if(tid.has_value()) {
         LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {}, usp {})",
                  process->name(),
                  process->pid(),
                  *tid,
-                 loaded->entry,
-                 loaded->user_sp);
+                 loaded.entry,
+                 loaded.user_sp);
     }
     return process;
 }

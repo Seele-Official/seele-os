@@ -1,0 +1,967 @@
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <charconv>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "fs/chan.h"
+#include "fs/filesystem.h"
+#include "fs/memfs.h"
+#include "fs/namespace.h"
+#include "fs/open_file.h"
+#include "fs/path.h"
+#include "fs/types.h"
+#include "uapi/syscall.h"
+#include "util/result.h"
+#include <gtest/gtest.h>
+
+namespace {
+
+using namespace fs;
+
+std::string read_all(OpenFile& file) {
+    std::string result;
+    std::array<std::byte, 128> buf{};
+    for(;;) {
+        auto n = file.read(buf);
+        EXPECT_TRUE(n.has_value()) << (n ? 0 : n.error());
+        if(!n || *n == 0) {
+            break;
+        }
+        result.append(reinterpret_cast<const char*>(buf.data()), *n);
+    }
+    return result;
+}
+
+Result<std::size_t> write_str(OpenFile& file, std::string_view text) {
+    const auto* ptr = reinterpret_cast<const std::byte*>(text.data());
+    return file.write(std::span<const std::byte>{ptr, text.size()});
+}
+
+Result<std::size_t> pwrite_str(OpenFile& file, uint64_t offset, std::string_view text) {
+    const auto* ptr = reinterpret_cast<const std::byte*>(text.data());
+    return file.pwrite(offset, std::span<const std::byte>{ptr, text.size()});
+}
+
+std::string pread_str(OpenFile& file, uint64_t offset, std::size_t len) {
+    std::string out(len, '\0');
+    auto n = file.pread(offset,
+                        std::span<std::byte>{reinterpret_cast<std::byte*>(out.data()), out.size()});
+    EXPECT_TRUE(n.has_value());
+    out.resize(n ? *n : 0);
+    return out;
+}
+
+std::vector<std::string> list_names(const Namespace& ns, std::string_view path) {
+    auto dir = ns.open(path, OpenMode::Read);
+    EXPECT_TRUE(dir.has_value()) << path;
+    if(!dir) {
+        return {};
+    }
+    std::vector<std::string> names;
+    std::array<dir_entry, 2> batch{};
+    for(;;) {
+        auto n = (*dir)->read_dir(batch);
+        EXPECT_TRUE(n.has_value());
+        if(!n || *n == 0) {
+            break;
+        }
+        for(std::size_t i = 0; i < *n; ++i) {
+            names.emplace_back(batch[i].name.view());
+        }
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// Synthetic Plan 9 control/status device filesystem backed by a fixed slot
+// table with zero heap allocation per fid.
+class StaticCtlFs final : public Filesystem {
+public:
+    ~StaticCtlFs() noexcept override = default;
+
+    static RefPtr<StaticCtlFs> make() {
+        return RefPtr<StaticCtlFs>::adopt(new StaticCtlFs());
+    }
+
+    int64_t value() const noexcept {
+        std::lock_guard guard{m_mutex};
+        return m_value;
+    }
+
+    std::size_t active_fids() const noexcept {
+        std::lock_guard guard{m_mutex};
+        std::size_t count = 0;
+        for(const Slot& slot: m_slots) {
+            if(slot.in_use) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    Result<attach_result> attach() noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = alloc_slot_locked(NODE_ROOT);
+        if(slot == nullptr) {
+            return std::unexpected(uapi::err::NOMEM);
+        }
+        return attach_result{.fid = slot->id, .root_qid = qid_for(NODE_ROOT)};
+    }
+
+    Result<FidId> clone(FidId fid) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* src = find_slot_locked(fid);
+        if(src == nullptr) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(src->is_open) {
+            return std::unexpected(uapi::err::INVAL);
+        }
+        Slot* dst = alloc_slot_locked(src->node);
+        if(dst == nullptr) {
+            return std::unexpected(uapi::err::NOMEM);
+        }
+        return dst->id;
+    }
+
+    Result<qid> walk_one(FidId fid, std::string_view name) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(slot->is_open) {
+            return std::unexpected(uapi::err::INVAL);
+        }
+        if(slot->node != NODE_ROOT) {
+            return std::unexpected(uapi::err::NOTDIR);
+        }
+        if(name == "ctl") {
+            slot->node = NODE_CTL;
+            return qid_for(NODE_CTL);
+        }
+        if(name == "status") {
+            slot->node = NODE_STATUS;
+            return qid_for(NODE_STATUS);
+        }
+        return std::unexpected(uapi::err::NOENT);
+    }
+
+    Result<qid> open(FidId fid, OpenMode mode) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(slot->is_open) {
+            return std::unexpected(uapi::err::INVAL);
+        }
+        if(slot->node == NODE_ROOT && (can_write(mode) || has_flag(mode, OpenMode::Trunc) ||
+                                       has_flag(mode, OpenMode::Append))) {
+            return std::unexpected(uapi::err::ISDIR);
+        }
+        if(slot->node == NODE_STATUS && can_write(mode)) {
+            return std::unexpected(uapi::err::ROFS);
+        }
+        slot->is_open = true;
+        slot->mode = mode;
+        return qid_for(slot->node);
+    }
+
+    Result<qid> create(FidId, std::string_view, OpenMode, Mode) noexcept override {
+        return std::unexpected(uapi::err::ROFS);
+    }
+
+    Result<std::size_t> read(FidId fid,
+                             uint64_t offset,
+                             std::span<std::byte> out) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr || !slot->is_open || !can_read(slot->mode)) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(slot->node == NODE_ROOT) {
+            return std::unexpected(uapi::err::ISDIR);
+        }
+        if(slot->node == NODE_CTL) {
+            return 0;
+        }
+        std::array<char, 64> text{};
+        const int len = std::snprintf(text.data(),
+                                      text.size(),
+                                      "count=%lld\n",
+                                      static_cast<long long>(m_value));
+        if(len <= 0) {
+            return std::unexpected(uapi::err::IO);
+        }
+        const std::size_t total = static_cast<std::size_t>(len);
+        if(offset >= total) {
+            return 0;
+        }
+        const std::size_t n = std::min(out.size(), total - static_cast<std::size_t>(offset));
+        std::memcpy(out.data(), text.data() + offset, n);
+        return n;
+    }
+
+    Result<std::size_t> write(FidId fid,
+                              uint64_t,
+                              std::span<const std::byte> data) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr || !slot->is_open || !can_write(slot->mode)) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(slot->node == NODE_ROOT) {
+            return std::unexpected(uapi::err::ISDIR);
+        }
+        if(slot->node == NODE_STATUS) {
+            return std::unexpected(uapi::err::ROFS);
+        }
+        std::string_view cmd{reinterpret_cast<const char*>(data.data()), data.size()};
+        while(!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r' || cmd.back() == ' ')) {
+            cmd.remove_suffix(1);
+        }
+        if(cmd == "inc") {
+            ++m_value;
+            return data.size();
+        }
+        if(cmd == "reset") {
+            m_value = 0;
+            return data.size();
+        }
+        if(cmd.starts_with("set ")) {
+            std::string_view num = cmd.substr(4);
+            int64_t parsed = 0;
+            auto [ptr, ec] = std::from_chars(num.data(), num.data() + num.size(), parsed);
+            if(ec != std::errc{} || ptr != num.data() + num.size()) {
+                return std::unexpected(uapi::err::INVAL);
+            }
+            m_value = parsed;
+            return data.size();
+        }
+        return std::unexpected(uapi::err::INVAL);
+    }
+
+    Result<std::size_t> read_dir(FidId fid,
+                                 uint64_t offset,
+                                 std::span<dir_entry> out) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr || !slot->is_open || !can_read(slot->mode)) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(slot->node != NODE_ROOT) {
+            return std::unexpected(uapi::err::NOTDIR);
+        }
+        const std::array<uint64_t, 2> children = {NODE_CTL, NODE_STATUS};
+        if(offset >= children.size()) {
+            return 0;
+        }
+        std::size_t written = 0;
+        for(std::size_t i = static_cast<std::size_t>(offset);
+            i < children.size() && written < out.size();
+            ++i) {
+            out[written++] = stat_for_locked(children[i]);
+        }
+        return written;
+    }
+
+    Result<stat_info> stat(FidId fid) noexcept override {
+        std::lock_guard guard{m_mutex};
+        Slot* slot = find_slot_locked(fid);
+        if(slot == nullptr) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        return stat_for_locked(slot->node);
+    }
+
+    Result<void> wstat(FidId, const stat_update&) noexcept override {
+        return std::unexpected(uapi::err::ROFS);
+    }
+
+    Result<void> remove(FidId) noexcept override {
+        return std::unexpected(uapi::err::ROFS);
+    }
+
+    void clunk(FidId fid) noexcept override {
+        if(fid == INVALID_FID) {
+            return;
+        }
+        std::lock_guard guard{m_mutex};
+        if(Slot* slot = find_slot_locked(fid); slot != nullptr) {
+            slot->in_use = false;
+            slot->is_open = false;
+        }
+    }
+
+private:
+    static constexpr uint64_t NODE_ROOT = 1;
+    static constexpr uint64_t NODE_CTL = 2;
+    static constexpr uint64_t NODE_STATUS = 3;
+    static constexpr std::size_t MAX_SLOTS = 64;
+
+    struct Slot {
+        bool in_use = false;
+        bool is_open = false;
+        FidId id = INVALID_FID;
+        uint64_t node = NODE_ROOT;
+        OpenMode mode = OpenMode::Read;
+    };
+
+    static qid qid_for(uint64_t node) noexcept {
+        return qid{
+            .path = node,
+            .version = 0,
+            .type = (node == NODE_ROOT) ? QidType::Dir : QidType::File,
+        };
+    }
+
+    stat_info stat_for_locked(uint64_t node) const noexcept {
+        stat_info info;
+        info.id = qid_for(node);
+        if(node == NODE_ROOT) {
+            info.mode = Mode::Dir | Mode::DefaultDir;
+            info.name = NameBuf{"/"};
+        } else if(node == NODE_CTL) {
+            info.mode = static_cast<Mode>(0644U);
+            info.name = NameBuf{"ctl"};
+        } else {
+            info.mode = static_cast<Mode>(0444U);
+            info.name = NameBuf{"status"};
+            std::array<char, 64> text{};
+            const int len = std::snprintf(text.data(),
+                                          text.size(),
+                                          "count=%lld\n",
+                                          static_cast<long long>(m_value));
+            info.length = len > 0 ? static_cast<uint64_t>(len) : 0;
+        }
+        return info;
+    }
+
+    Slot* find_slot_locked(FidId fid) noexcept {
+        for(Slot& slot: m_slots) {
+            if(slot.in_use && slot.id == fid) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    Slot* alloc_slot_locked(uint64_t node) noexcept {
+        for(Slot& slot: m_slots) {
+            if(!slot.in_use) {
+                slot.in_use = true;
+                slot.is_open = false;
+                slot.id = m_next_fid++;
+                slot.node = node;
+                slot.mode = OpenMode::Read;
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    mutable std::mutex m_mutex{};
+    std::array<Slot, MAX_SLOTS> m_slots{};
+    FidId m_next_fid = 1;
+    int64_t m_value = 0;
+};
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// Path utilities
+// ---------------------------------------------------------------------------
+
+TEST(FsPathTest, NormalizeBasicAndDotDot) {
+    EXPECT_EQ(normalize_path("/", "/")->view(), "/");
+    EXPECT_EQ(normalize_path("/", "///a//b/./c/")->view(), "/a/b/c");
+    EXPECT_EQ(normalize_path("/a/b", "c/d")->view(), "/a/b/c/d");
+    EXPECT_EQ(normalize_path("/a/b", "../x")->view(), "/a/x");
+    EXPECT_EQ(normalize_path("/a/b", "../../../../z")->view(), "/z");
+    EXPECT_EQ(normalize_path("/a/b", "/abs/./path/..")->view(), "/abs");
+    EXPECT_EQ(normalize_path("/a", ".")->view(), "/a");
+    EXPECT_EQ(normalize_path("/", "..")->view(), "/");
+}
+
+TEST(FsPathTest, NormalizeErrorsAndLimits) {
+    EXPECT_EQ(normalize_path("/", "").error(), uapi::err::INVAL);
+
+    std::string nul_path = "/a";
+    nul_path.push_back('\0');
+    nul_path.push_back('b');
+    EXPECT_EQ(normalize_path("/", nul_path).error(), uapi::err::INVAL);
+
+    const std::string long_name(NAME_MAX + 1, 'x');
+    EXPECT_EQ(normalize_path("/", "/" + long_name).error(), uapi::err::NAMETOOLONG);
+
+    std::string long_path = "/";
+    while(long_path.size() <= PATH_MAX + 1) {
+        long_path.append("abcdefg/");
+    }
+    EXPECT_EQ(normalize_path("/", long_path).error(), uapi::err::NAMETOOLONG);
+}
+
+TEST(FsPathTest, SplitAndDotDotDetection) {
+    auto s1 = split_parent_and_name("/foo");
+    ASSERT_TRUE(s1.has_value());
+    EXPECT_EQ(s1->parent, "/");
+    EXPECT_EQ(s1->name, "foo");
+
+    auto s2 = split_parent_and_name("/a/b/c");
+    ASSERT_TRUE(s2.has_value());
+    EXPECT_EQ(s2->parent, "/a/b");
+    EXPECT_EQ(s2->name, "c");
+
+    EXPECT_EQ(split_parent_and_name("/").error(), uapi::err::INVAL);
+
+    EXPECT_FALSE(has_dotdot_component("a/..b/c"));
+    EXPECT_FALSE(has_dotdot_component("foo.."));
+    EXPECT_TRUE(has_dotdot_component(".."));
+    EXPECT_TRUE(has_dotdot_component("a/../b"));
+    EXPECT_TRUE(has_dotdot_component("a/b/.."));
+}
+
+// ---------------------------------------------------------------------------
+// MemFs
+// ---------------------------------------------------------------------------
+
+TEST(FsMemFsTest, ReadWriteSeekPreadPwriteMultiChunk) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    auto file = (*ns)->create("/data.bin", OpenMode::ReadWrite, Mode::DefaultFile);
+    ASSERT_TRUE(file.has_value());
+
+    std::string payload;
+    payload.reserve(2000);
+    for(std::size_t i = 0; i < 2000; ++i) {
+        payload.push_back(static_cast<char>('A' + (i % 26)));
+    }
+    auto nw = write_str(**file, payload);
+    ASSERT_TRUE(nw.has_value());
+    EXPECT_EQ(*nw, payload.size());
+    EXPECT_EQ((*file)->tell(), 2000ULL);
+
+    EXPECT_EQ(*(*file)->seek(0, SeekWhence::Set), 0ULL);
+    EXPECT_EQ(read_all(**file), payload);
+
+    EXPECT_EQ((*file)->seek(-1, SeekWhence::Set).error(), uapi::err::INVAL);
+    EXPECT_EQ(*(*file)->seek(-10, SeekWhence::End), 1990ULL);
+    EXPECT_EQ(*(*file)->seek(5, SeekWhence::Cur), 1995ULL);
+    EXPECT_EQ((*file)->seek(-2000, SeekWhence::Cur).error(), uapi::err::INVAL);
+    ASSERT_TRUE((*file)->seek(INT64_MAX, SeekWhence::End).has_value());
+    EXPECT_EQ((*file)->seek(INT64_MAX, SeekWhence::Cur).error(), uapi::err::INVAL);
+    EXPECT_EQ((*file)->seek(0, SeekWhence::Set), 0ULL);
+
+    // Positional read/write must not disturb cursor.
+    EXPECT_EQ(*pwrite_str(**file, 10, "HELLO"), 5ULL);
+    EXPECT_EQ((*file)->tell(), 0ULL);
+    EXPECT_EQ(pread_str(**file, 10, 5), "HELLO");
+    EXPECT_EQ((*file)->tell(), 0ULL);
+
+    // Sparse write past EOF zero-fills the gap.
+    EXPECT_EQ(*pwrite_str(**file, 2100, "END"), 3ULL);
+    const std::string gap = pread_str(**file, 2000, 100);
+    EXPECT_EQ(gap.size(), 100ULL);
+    EXPECT_TRUE(std::all_of(gap.begin(), gap.end(), [](char ch) { return ch == '\0'; }));
+    EXPECT_EQ(pread_str(**file, 2100, 3), "END");
+}
+
+TEST(FsMemFsTest, TruncAppendAndRemoveOnClose) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    {
+        auto f = (*ns)->create("/log", OpenMode::ReadWrite, Mode::DefaultFile);
+        ASSERT_TRUE(f.has_value());
+        EXPECT_EQ(*write_str(**f, "initial"), 7ULL);
+        auto st = (*f)->stat();
+        ASSERT_TRUE(st.has_value());
+        const uint32_t v0 = st->id.version;
+
+        auto tr = (*ns)->open("/log", OpenMode::ReadWrite | OpenMode::Trunc);
+        ASSERT_TRUE(tr.has_value());
+        auto st2 = (*tr)->stat();
+        ASSERT_TRUE(st2.has_value());
+        EXPECT_EQ(st2->length, 0ULL);
+        EXPECT_GT(st2->id.version, v0);
+    }
+
+    // Two independent Append handles never overwrite each other.
+    {
+        auto a = (*ns)->open("/log", OpenMode::Write | OpenMode::Append);
+        auto b = (*ns)->open("/log", OpenMode::Write | OpenMode::Append);
+        ASSERT_TRUE(a.has_value());
+        ASSERT_TRUE(b.has_value());
+        EXPECT_EQ(*write_str(**a, "AAA"), 3ULL);
+        EXPECT_EQ((*a)->tell(), 3ULL);
+        EXPECT_EQ(*write_str(**b, "BBBB"), 4ULL);
+        EXPECT_EQ((*b)->tell(), 7ULL);
+        EXPECT_EQ(*write_str(**a, "CC"), 2ULL);
+        EXPECT_EQ((*a)->tell(), 9ULL);
+    }
+    auto rd = (*ns)->open("/log", OpenMode::Read);
+    ASSERT_TRUE(rd.has_value());
+    EXPECT_EQ(read_all(**rd), "AAABBBBCC");
+
+    // ORCLOSE removes the file only when the last handle drops.
+    {
+        auto tmp =
+            (*ns)->create("/tmp", OpenMode::ReadWrite | OpenMode::RemoveOnClose, Mode::DefaultFile);
+        ASSERT_TRUE(tmp.has_value());
+        EXPECT_EQ(*write_str(**tmp, "ephemeral"), 9ULL);
+        EXPECT_TRUE((*ns)->stat("/tmp").has_value());
+        RefPtr<OpenFile> extra = *tmp;
+        tmp->reset();
+        EXPECT_TRUE((*ns)->stat("/tmp").has_value());
+    }
+    EXPECT_EQ((*ns)->stat("/tmp").error(), uapi::err::NOENT);
+}
+
+TEST(FsMemFsTest, DirectoryOpsWstatAtomicityAndOpenUnlink) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    ASSERT_TRUE((*ns)->mkdir("/dir").has_value());
+    for(const char* name: {"e1", "e2", "e3", "e4", "e5"}) {
+        ASSERT_TRUE((*ns)
+                        ->create(std::string{"/dir/"} + name, OpenMode::Write, Mode::DefaultFile)
+                        .has_value());
+    }
+    EXPECT_EQ(list_names(**ns, "/dir"), (std::vector<std::string>{"e1", "e2", "e3", "e4", "e5"}));
+
+    EXPECT_EQ((*ns)->remove("/dir").error(), uapi::err::NOTEMPTY);
+    EXPECT_EQ((*ns)->remove("/").error(), uapi::err::BUSY);
+
+    // Same-dir rename & shrink/regrow zeroing.
+    auto f = (*ns)->open("/dir/e1", OpenMode::ReadWrite);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_EQ(*write_str(**f, "0123456789"), 10ULL);
+
+    stat_update upd;
+    upd.name = NameBuf{"renamed"};
+    upd.length = 4ULL;
+    upd.mtime = 1234ULL;
+    upd.mode = static_cast<Mode>(0600U);
+    ASSERT_TRUE((*ns)->wstat("/dir/e1", upd).has_value());
+
+    auto st = (*ns)->stat("/dir/renamed");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->length, 4ULL);
+    EXPECT_EQ(st->mtime, 1234ULL);
+    EXPECT_EQ(perm_bits(st->mode), static_cast<Mode>(0600U));
+
+    // Regrowing must expose zeroes, not stale "456789".
+    stat_update grow;
+    grow.length = 10ULL;
+    ASSERT_TRUE((*ns)->wstat("/dir/renamed", grow).has_value());
+    EXPECT_EQ(pread_str(**f, 0, 10), std::string("0123\0\0\0\0\0\0", 10));
+
+    // Collision & atomic rollback on invalid mode flip.
+    stat_update collide;
+    collide.name = NameBuf{"e2"};
+    EXPECT_EQ((*ns)->wstat("/dir/renamed", collide).error(), uapi::err::EXIST);
+
+    stat_update bad;
+    bad.name = NameBuf{"should_not_apply"};
+    bad.mode = Mode::Dir | Mode::DefaultDir;
+    EXPECT_EQ((*ns)->wstat("/dir/renamed", bad).error(), uapi::err::INVAL);
+    EXPECT_TRUE((*ns)->stat("/dir/renamed").has_value());
+    EXPECT_EQ((*ns)->stat("/dir/should_not_apply").error(), uapi::err::NOENT);
+
+    // Resizing a dir fails with ISDIR; renaming root fails with INVAL.
+    stat_update dir_resize;
+    dir_resize.length = 0ULL;
+    EXPECT_EQ((*ns)->wstat("/dir", dir_resize).error(), uapi::err::ISDIR);
+    stat_update root_rename;
+    root_rename.name = NameBuf{"newroot"};
+    EXPECT_EQ((*ns)->wstat("/", root_rename).error(), uapi::err::INVAL);
+
+    // Open-then-remove stays readable/writable until closed.
+    ASSERT_TRUE((*ns)->remove("/dir/renamed").has_value());
+    EXPECT_EQ((*ns)->stat("/dir/renamed").error(), uapi::err::NOENT);
+    EXPECT_EQ(*pwrite_str(**f, 0, "LIVE"), 4ULL);
+    EXPECT_EQ(pread_str(**f, 0, 4), "LIVE");
+
+    // Access mode errors.
+    auto ro = (*ns)->open("/dir/e2", OpenMode::Read);
+    ASSERT_TRUE(ro.has_value());
+    EXPECT_EQ(write_str(**ro, "x").error(), uapi::err::BADF);
+    EXPECT_EQ((*ro)->read_dir({}).error(), uapi::err::NOTDIR);
+    auto wo = (*ns)->open("/dir/e2", OpenMode::Write);
+    ASSERT_TRUE(wo.has_value());
+    std::array<std::byte, 4> tmp_buf{};
+    EXPECT_EQ((*wo)->read(tmp_buf).error(), uapi::err::BADF);
+    EXPECT_EQ((*wo)->read_dir({}).error(), uapi::err::BADF);
+    EXPECT_EQ((*ns)->open("/dir", OpenMode::Write).error(), uapi::err::ISDIR);
+    auto dir_ro = (*ns)->open("/dir", OpenMode::Read);
+    ASSERT_TRUE(dir_ro.has_value());
+    EXPECT_EQ((*dir_ro)->read(tmp_buf).error(), uapi::err::ISDIR);
+    EXPECT_EQ((*dir_ro)->write(tmp_buf).error(), uapi::err::BADF);
+    EXPECT_EQ((*ns)->create("/dir/e2/sub", OpenMode::Read, Mode::DefaultFile).error(),
+              uapi::err::NOTDIR);
+    EXPECT_EQ((*ns)->create("/dir/e2", OpenMode::Read, Mode::DefaultFile).error(),
+              uapi::err::EXIST);
+}
+
+// ---------------------------------------------------------------------------
+// Namespace: symmetric root, nested mounts, bind, lexical .., detach, clone
+// ---------------------------------------------------------------------------
+
+TEST(FsNamespaceTest, NestedMountsCtlFsAndRootReplacement) {
+    auto root_fs = MemFs::make();
+    auto mnt_fs = MemFs::make();
+    auto deep_fs = MemFs::make();
+    auto overlay_root = MemFs::make();
+    auto ctl_fs = StaticCtlFs::make();
+
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    ASSERT_TRUE((*ns)->mkdir("/mnt").has_value());
+    ASSERT_TRUE((*ns)->create("/mnt/hidden", OpenMode::Write, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->create("/orig", OpenMode::Write, Mode::DefaultFile).has_value());
+
+    ASSERT_TRUE((*ns)->mount("/mnt", mnt_fs).has_value());
+    // MREPL hides underlying /mnt/hidden.
+    EXPECT_EQ((*ns)->stat("/mnt/hidden").error(), uapi::err::NOENT);
+    ASSERT_TRUE((*ns)->mkdir("/mnt/dev").has_value());
+    ASSERT_TRUE((*ns)->mkdir("/mnt/sub").has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt/dev", ctl_fs).has_value());
+
+    // Interact with CtlFs through the namespace.
+    EXPECT_EQ(list_names(**ns, "/mnt/dev"), (std::vector<std::string>{"ctl", "status"}));
+    {
+        auto ctl = (*ns)->open("/mnt/dev/ctl", OpenMode::Write);
+        ASSERT_TRUE(ctl.has_value());
+        EXPECT_TRUE(write_str(**ctl, "inc\n").has_value());
+        EXPECT_TRUE(write_str(**ctl, "set 42").has_value());
+        EXPECT_EQ(write_str(**ctl, "bogus").error(), uapi::err::INVAL);
+        auto st = (*ns)->open("/mnt/dev/status", OpenMode::Read);
+        ASSERT_TRUE(st.has_value());
+        EXPECT_EQ(read_all(**st), "count=42\n");
+    }
+    EXPECT_EQ(ctl_fs->value(), 42);
+
+    ASSERT_TRUE((*ns)->mkdir("/mnt/sub/deep").has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt/sub/deep", deep_fs).has_value());
+    ASSERT_TRUE(
+        (*ns)->create("/mnt/sub/deep/leaf", OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+
+    // Lexical .. crosses intermediate mounts cleanly.
+    auto deep_chan = (*ns)->walk("/mnt/sub/deep");
+    ASSERT_TRUE(deep_chan.has_value());
+    auto back_to_ctl = (*ns)->walk(**deep_chan, "../../dev/status");
+    ASSERT_TRUE(back_to_ctl.has_value());
+    EXPECT_EQ((*back_to_ctl)->path(), "/mnt/dev/status");
+    auto status_file = (*back_to_ctl)->open(OpenMode::Read);
+    ASSERT_TRUE(status_file.has_value());
+    EXPECT_EQ(read_all(**status_file), "count=42\n");
+
+    auto back_to_orig = (*ns)->walk(**deep_chan, "../../../orig");
+    ASSERT_TRUE(back_to_orig.has_value());
+    EXPECT_EQ((*back_to_orig)->path(), "/orig");
+
+    // Unmount rejects parents with nested child mounts.
+    EXPECT_EQ((*ns)->unmount("/mnt").error(), uapi::err::BUSY);
+    EXPECT_EQ((*ns)->unmount("/mnt/hidden").error(), uapi::err::NOENT);
+    EXPECT_EQ((*ns)->unmount("/orig").error(), uapi::err::INVAL);
+
+    // Detach semantics: open handle & forward walks inside detached FS still work.
+    auto detached_base = (*ns)->walk("/mnt/sub/deep");
+    auto detached_file = (*ns)->open("/mnt/sub/deep/leaf", OpenMode::ReadWrite);
+    ASSERT_TRUE(detached_base.has_value());
+    ASSERT_TRUE(detached_file.has_value());
+    ASSERT_TRUE((*ns)->unmount("/mnt/sub/deep").has_value());
+    EXPECT_EQ((*ns)->stat("/mnt/sub/deep/leaf").error(), uapi::err::NOENT);
+    EXPECT_EQ(*write_str(**detached_file, "still-alive"), 11ULL);
+    EXPECT_EQ(pread_str(**detached_file, 0, 11), "still-alive");
+    auto fwd = (*ns)->walk(**detached_base, "leaf");
+    ASSERT_TRUE(fwd.has_value());
+    auto fwd_open = (*fwd)->open(OpenMode::Read);
+    ASSERT_TRUE(fwd_open.has_value());
+    EXPECT_EQ(read_all(**fwd_open), "still-alive");
+
+    // Unmount remaining children before parent.
+    EXPECT_EQ((*ns)->unmount("/mnt").error(), uapi::err::BUSY);
+    ASSERT_TRUE((*ns)->unmount("/mnt/dev").has_value());
+    // Existing handles keep StaticCtlFs fids alive until closed.
+    EXPECT_EQ(ctl_fs->active_fids(), 2ULL);
+    back_to_ctl->reset();
+    status_file->reset();
+    // All StaticCtlFs fids are clunked once unmounted and handles dropped.
+    EXPECT_EQ(ctl_fs->active_fids(), 0ULL);
+    ASSERT_TRUE((*ns)->unmount("/mnt").has_value());
+    EXPECT_TRUE((*ns)->stat("/mnt/hidden").has_value());
+
+    // Mount and unmount over "/" symmetrically.
+    ASSERT_TRUE((*ns)->create("/top", OpenMode::Write, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->mount("/", overlay_root).has_value());
+    EXPECT_EQ((*ns)->stat("/orig").error(), uapi::err::NOENT);
+    ASSERT_TRUE((*ns)->create("/overlay_file", OpenMode::Write, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->unmount("/").has_value());
+    EXPECT_TRUE((*ns)->stat("/orig").has_value());
+    EXPECT_EQ((*ns)->stat("/overlay_file").error(), uapi::err::NOENT);
+    EXPECT_EQ((*ns)->unmount("/").error(), uapi::err::INVAL);
+}
+
+TEST(FsNamespaceTest, StackedMountsBindAndCloneIsolation) {
+    auto root_fs = MemFs::make();
+    auto layer1 = MemFs::make();
+    auto layer2 = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    // Unsupported mount flags.
+    EXPECT_EQ((*ns)->mount("/", layer1, MountFlags::Before).error(), uapi::err::NOTSUP);
+    EXPECT_EQ((*ns)->mount("/", layer1, MountFlags::After).error(), uapi::err::NOTSUP);
+    EXPECT_EQ((*ns)->mount("/", layer1, MountFlags::Create).error(), uapi::err::NOTSUP);
+
+    // Stacked mounts at /mnt unwind LIFO.
+    ASSERT_TRUE((*ns)->mkdir("/mnt").has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt", layer1).has_value());
+    ASSERT_TRUE((*ns)->create("/mnt/from1", OpenMode::Write, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt", layer2).has_value());
+    ASSERT_TRUE((*ns)->create("/mnt/from2", OpenMode::Write, Mode::DefaultFile).has_value());
+    EXPECT_TRUE((*ns)->stat("/mnt/from2").has_value());
+    EXPECT_EQ((*ns)->stat("/mnt/from1").error(), uapi::err::NOENT);
+
+    // Relative unmount(".") on a mount point chan works.
+    auto mnt_chan = (*ns)->walk("/mnt");
+    ASSERT_TRUE(mnt_chan.has_value());
+    ASSERT_TRUE((*ns)->unmount(**mnt_chan, ".").has_value());
+    EXPECT_TRUE((*ns)->stat("/mnt/from1").has_value());
+    ASSERT_TRUE((*ns)->unmount("/mnt").has_value());
+
+    // Dir & file bind, type mismatches, cycle rejection.
+    ASSERT_TRUE((*ns)->mkdir("/src").has_value());
+    ASSERT_TRUE((*ns)->mkdir("/dst").has_value());
+    ASSERT_TRUE((*ns)->create("/src/hello", OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->create("/f1", OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->create("/f2", OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+
+    EXPECT_EQ((*ns)->bind("/f1", "/dst").error(), uapi::err::NOTDIR);
+    EXPECT_EQ((*ns)->bind("/src", "/f2").error(), uapi::err::ISDIR);
+    EXPECT_EQ((*ns)->bind("/src", "/src").error(), uapi::err::INVAL);
+
+    ASSERT_TRUE((*ns)->bind("/src", "/dst").has_value());
+    EXPECT_TRUE((*ns)->stat("/dst/hello").has_value());
+    EXPECT_EQ((*ns)->bind("/dst", "/src").error(), uapi::err::INVAL);
+
+    // Nested mount under a bound path blocks unmounting the bind with BUSY.
+    ASSERT_TRUE((*ns)->mkdir("/dst/sub").has_value());
+    ASSERT_TRUE((*ns)->mount("/dst/sub", layer2).has_value());
+    EXPECT_EQ((*ns)->unmount("/dst").error(), uapi::err::BUSY);
+    ASSERT_TRUE((*ns)->unmount("/dst/sub").has_value());
+
+    // Unrelated mount on same backing FS must not block unmounting a bind.
+    ASSERT_TRUE((*ns)->mkdir("/other").has_value());
+    ASSERT_TRUE((*ns)->mount("/other", layer1).has_value());
+    ASSERT_TRUE((*ns)->unmount("/dst").has_value());
+    ASSERT_TRUE((*ns)->unmount("/other").has_value());
+
+    // File-to-file bind.
+    {
+        auto f1 = (*ns)->open("/f1", OpenMode::Write);
+        ASSERT_TRUE(f1.has_value());
+        EXPECT_EQ(*write_str(**f1, "bound-file"), 10ULL);
+    }
+    ASSERT_TRUE((*ns)->bind("/f1", "/f2").has_value());
+    auto f2 = (*ns)->open("/f2", OpenMode::Read);
+    ASSERT_TRUE(f2.has_value());
+    EXPECT_EQ(read_all(**f2), "bound-file");
+    ASSERT_TRUE((*ns)->unmount("/f2").has_value());
+
+    // Clone isolation: mounts/unmounts do not bleed across namespaces.
+    ASSERT_TRUE((*ns)->mount("/mnt", layer1).has_value());
+    auto cloned = (*ns)->clone();
+    ASSERT_TRUE(cloned->unmount("/mnt").has_value());
+    EXPECT_EQ(cloned->stat("/mnt/from1").error(), uapi::err::NOENT);
+    EXPECT_TRUE((*ns)->stat("/mnt/from1").has_value());
+
+    ASSERT_TRUE(cloned->mount("/dst", layer2).has_value());
+    EXPECT_TRUE(cloned->stat("/dst/from2").has_value());
+    EXPECT_EQ((*ns)->stat("/dst/from2").error(), uapi::err::NOENT);
+}
+
+TEST(FsOwnedFidTest, LifecycleMoveAndImmediateReset) {
+    auto ctl_fs = StaticCtlFs::make();
+    const uint64_t base_refs = ctl_fs->ref_count();
+
+    // Default empty handle must not retain `ctl_fs`.
+    {
+        OwnedFid empty{};
+        EXPECT_FALSE(static_cast<bool>(empty));
+        EXPECT_EQ(empty.id(), INVALID_FID);
+        EXPECT_EQ(empty.fs(), nullptr);
+        EXPECT_EQ(ctl_fs->ref_count(), base_refs);
+        EXPECT_EQ(ctl_fs->active_fids(), 0ULL);
+    }
+
+    // Move construction, move assignment replacement, and immediate reset.
+    auto a1 = ctl_fs->attach();
+    auto a2 = ctl_fs->attach();
+    ASSERT_TRUE(a1.has_value());
+    ASSERT_TRUE(a2.has_value());
+
+    OwnedFid f1{ctl_fs, a1->fid};
+    OwnedFid f2{ctl_fs, a2->fid};
+    EXPECT_EQ(ctl_fs->active_fids(), 2ULL);
+    EXPECT_EQ(ctl_fs->ref_count(), base_refs + 2);
+
+    OwnedFid moved = std::move(f1);
+    EXPECT_FALSE(static_cast<bool>(f1));
+    EXPECT_EQ(f1.fs(), nullptr);
+    EXPECT_TRUE(static_cast<bool>(moved));
+    EXPECT_EQ(moved.id(), a1->fid);
+    EXPECT_EQ(ctl_fs->active_fids(), 2ULL);
+    EXPECT_EQ(ctl_fs->ref_count(), base_refs + 2);
+
+    // Replacing `f2` must clunk `a2->fid` and drop its ref immediately.
+    f2 = std::move(moved);
+    EXPECT_FALSE(static_cast<bool>(moved));
+    EXPECT_EQ(f2.id(), a1->fid);
+    EXPECT_EQ(ctl_fs->active_fids(), 1ULL);
+    EXPECT_EQ(ctl_fs->ref_count(), base_refs + 1);
+
+    // Explicit reset() clunks and drops `RefPtr<Filesystem>` immediately.
+    f2.reset();
+    EXPECT_FALSE(static_cast<bool>(f2));
+    EXPECT_EQ(f2.fs(), nullptr);
+    EXPECT_EQ(ctl_fs->active_fids(), 0ULL);
+    EXPECT_EQ(ctl_fs->ref_count(), base_refs);
+}
+
+TEST(FsNamespaceTest, ReviewRegressionFixes) {
+    // 1. Self-mount cycle rejection.
+    auto root_fs = MemFs::make();
+    auto layer1 = MemFs::make();
+    auto layer2 = MemFs::make();
+    auto sub_fs = MemFs::make();
+    ASSERT_TRUE(root_fs && layer1 && layer2 && sub_fs);
+
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+    EXPECT_EQ((*ns)->mount("/", root_fs).error(), uapi::err::INVAL);
+
+    ASSERT_TRUE((*ns)->mkdir("/mnt").has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt", layer1).has_value());
+    EXPECT_EQ((*ns)->mount("/mnt", layer1).error(), uapi::err::INVAL);
+
+    // 2. Stacked mount over a dir with a child mount must not deadlock unmount.
+    ASSERT_TRUE((*ns)->mkdir("/mnt/sub").has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt/sub", sub_fs).has_value());
+    ASSERT_TRUE((*ns)->mount("/mnt", layer2).has_value());
+    ASSERT_TRUE((*ns)->unmount("/mnt").has_value());
+    EXPECT_EQ((*ns)->unmount("/mnt").error(), uapi::err::BUSY);
+    ASSERT_TRUE((*ns)->unmount("/mnt/sub").has_value());
+    ASSERT_TRUE((*ns)->unmount("/mnt").has_value());
+
+    // 3. bind("/a", "/b") then mount("/a", fs1): unmount("/b") detaches /b, not /a.
+    ASSERT_TRUE((*ns)->mkdir("/a").has_value());
+    ASSERT_TRUE((*ns)->mkdir("/b").has_value());
+    ASSERT_TRUE((*ns)->create("/a/in_a", OpenMode::Write, Mode::DefaultFile).has_value());
+    ASSERT_TRUE((*ns)->bind("/a", "/b").has_value());
+    ASSERT_TRUE((*ns)->mount("/a", layer1).has_value());
+    ASSERT_TRUE((*ns)->create("/a/in_layer1", OpenMode::Write, Mode::DefaultFile).has_value());
+
+    ASSERT_TRUE((*ns)->unmount("/b").has_value());
+    EXPECT_TRUE((*ns)->stat("/a/in_layer1").has_value());
+    EXPECT_EQ((*ns)->stat("/b/in_layer1").error(), uapi::err::NOENT);
+    ASSERT_TRUE((*ns)->unmount("/a").has_value());
+    EXPECT_TRUE((*ns)->stat("/a/in_a").has_value());
+
+    // 4. Invalid OpenMode access value (Write | ReadWrite == 3) and unknown bits.
+    const OpenMode bad_access = OpenMode::Write | OpenMode::ReadWrite;
+    const OpenMode bad_bits = static_cast<OpenMode>(0x1000U);
+    EXPECT_EQ((*ns)->open("/a/in_a", bad_access).error(), uapi::err::INVAL);
+    EXPECT_EQ((*ns)->open("/a/in_a", bad_bits).error(), uapi::err::INVAL);
+    EXPECT_EQ((*ns)->create("/a/bad1", bad_access, Mode::DefaultFile).error(), uapi::err::INVAL);
+    EXPECT_EQ((*ns)->create("/a/bad2", bad_bits, Mode::DefaultFile).error(), uapi::err::INVAL);
+}
+
+TEST(FsMemFsTest, DeepTreeIterativeTeardown) {
+    auto mem = MemFs::make();
+    auto att = mem->attach();
+    ASSERT_TRUE(att.has_value());
+    OwnedFid fid{mem, att->fid};
+    for(int depth = 0; depth < 64; ++depth) {
+        auto next_qid = mem->create(fid.id(), "d", OpenMode::Read, Mode::Dir | Mode::DefaultDir);
+        ASSERT_TRUE(next_qid.has_value()) << depth;
+        // Clone parent? create() transitions fid in place to opened dir; walk a fresh fid.
+        fid.reset();
+        auto fresh = mem->attach();
+        ASSERT_TRUE(fresh.has_value());
+        fid = OwnedFid{mem, fresh->fid};
+        for(int j = 0; j <= depth; ++j) {
+            auto w = mem->walk_one(fid.id(), "d");
+            ASSERT_TRUE(w.has_value()) << j;
+        }
+    }
+    fid.reset();
+    // Dropping `mem` runs iterative `destroy_subtree()` cleanly.
+    mem.reset();
+}
+
+TEST(FsConcurrencyTest, ConcurrentOperationsAcrossThreads) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+    ASSERT_TRUE((*ns)->mkdir("/work").has_value());
+    ASSERT_TRUE((*ns)->create("/work/shared", OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+
+    constexpr int THREADS = 4;
+    constexpr int ITERS = 80;
+    std::vector<std::thread> workers;
+    workers.reserve(THREADS);
+
+    for(int t = 0; t < THREADS; ++t) {
+        workers.emplace_back([&, t]() {
+            for(int i = 0; i < ITERS; ++i) {
+                const std::string path = "/work/t" + std::to_string(t) + "_" + std::to_string(i);
+                auto f = (*ns)->create(path, OpenMode::ReadWrite, Mode::DefaultFile);
+                if(f) {
+                    (void)write_str(**f, "payload");
+                    EXPECT_EQ((*f)->seek(0, SeekWhence::Set), 0ULL);
+                    EXPECT_EQ(read_all(**f), "payload");
+                }
+                (void)(*ns)->remove(path);
+
+                auto app = (*ns)->open("/work/shared", OpenMode::Write | OpenMode::Append);
+                if(app) {
+                    (void)write_str(**app, "x");
+                }
+
+                auto copy = (*ns)->clone();
+                auto sub_fs = MemFs::make();
+                const std::string mp = "/work/m" + std::to_string(t);
+                (void)copy->mkdir(mp);
+                if(copy->mount(mp, sub_fs)) {
+                    (void)copy->stat(mp);
+                    (void)copy->unmount(mp);
+                }
+                (void)copy->remove(mp);
+            }
+        });
+    }
+    for(auto& w: workers) {
+        w.join();
+    }
+
+    auto st = (*ns)->stat("/work/shared");
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->length, static_cast<uint64_t>(THREADS * ITERS));
+}

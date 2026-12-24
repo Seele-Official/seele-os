@@ -10,6 +10,7 @@
 // against concurrent destruction.
 
 #include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 
@@ -128,6 +129,49 @@ public:
         return *this;
     }
 
+    // Derived-to-base upcast conversions (intended for hierarchies rooted at
+    // `RefCounted<Base>` with a virtual destructor on `Base`).
+    template <typename U>
+        requires (!std::same_as<U, T> && std::convertible_to<U*, T*>)
+    RefPtr(const RefPtr<U>& other) noexcept : m_ptr(other.m_ptr) {
+        if(m_ptr != nullptr) {
+            m_ptr->retain();
+        }
+    }
+
+    template <typename U>
+        requires (!std::same_as<U, T> && std::convertible_to<U*, T*>)
+    RefPtr& operator= (const RefPtr<U>& other) noexcept {
+        T* const next = other.m_ptr;
+        if(next != nullptr) {
+            next->retain();
+        }
+        T* const prev = m_ptr;
+        m_ptr = next;
+        if(prev != nullptr) {
+            prev->release();
+        }
+        return *this;
+    }
+
+    template <typename U>
+        requires (!std::same_as<U, T> && std::convertible_to<U*, T*>)
+    RefPtr(RefPtr<U>&& other) noexcept : m_ptr(other.m_ptr) {
+        other.m_ptr = nullptr;
+    }
+
+    template <typename U>
+        requires (!std::same_as<U, T> && std::convertible_to<U*, T*>)
+    RefPtr& operator= (RefPtr<U>&& other) noexcept {
+        T* const prev = m_ptr;
+        m_ptr = other.m_ptr;
+        other.m_ptr = nullptr;
+        if(prev != nullptr) {
+            prev->release();
+        }
+        return *this;
+    }
+
     // Adopt an already-held reference (e.g. freshly constructed `RefCounted`
     // object with ref_count == 1, or after a successful `try_retain()`).
     [[nodiscard]] static RefPtr adopt(T* ptr) noexcept {
@@ -175,6 +219,9 @@ public:
     }
 
 private:
+    template <typename U>
+    friend class RefPtr;
+
     explicit RefPtr(T* ptr) noexcept : m_ptr(ptr) {}
 
     T* m_ptr = nullptr;

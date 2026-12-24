@@ -12,6 +12,7 @@
 
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
+#include "util/result.h"
 #include "util/unique_resource.h"
 
 extern "C" [[noreturn]] void __user_thread_start(uint64_t frame_addr) noexcept;
@@ -76,8 +77,8 @@ struct HandleCloser {
 using UniqueHandle = UniqueResource<uint64_t, HandleCloser, INVALID_HANDLE>;
 static_assert(sizeof(UniqueHandle) == sizeof(uint64_t));
 
-[[nodiscard]] inline std::expected<UniqueHandle, int64_t>
-    spawn(std::string_view name, uint64_t* pid_out = nullptr) noexcept {
+[[nodiscard]] inline Result<UniqueHandle> spawn(std::string_view name,
+                                                uint64_t* pid_out = nullptr) noexcept {
     const int64_t res = uapi::abi::sys_spawn(name.data(), name.size(), pid_out);
     if(res < 0) {
         return std::unexpected(res);
@@ -85,7 +86,7 @@ static_assert(sizeof(UniqueHandle) == sizeof(uint64_t));
     return UniqueHandle{static_cast<uint64_t>(res)};
 }
 
-[[nodiscard]] inline std::expected<UniqueHandle, int64_t> open_process(uint64_t pid) noexcept {
+[[nodiscard]] inline Result<UniqueHandle> open_process(uint64_t pid) noexcept {
     const int64_t res = uapi::abi::sys_open_process(pid);
     if(res < 0) {
         return std::unexpected(res);

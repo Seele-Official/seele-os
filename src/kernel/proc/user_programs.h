@@ -9,14 +9,13 @@
 // initial thread runs; `spawn_user_program()` loads and immediately starts it.
 
 #include <cstddef>
-#include <cstdint>
-#include <expected>
 #include <optional>
 #include <span>
 #include <string_view>
 
 #include "mm/addr.h"
 #include "proc/process.h"
+#include "util/result.h"
 
 namespace proc {
 
@@ -41,13 +40,11 @@ struct loaded_user_program {
 // Create a fresh user `Process` named `name` and load its embedded ELF64 image
 // and initial guarded stack without starting a thread yet. Returns negative
 // `uapi::err::*` (`NOENT` if unknown, `NOMEM` on load failure).
-[[nodiscard]] std::expected<loaded_user_program, int64_t>
-    load_user_program(std::string_view name) noexcept;
+[[nodiscard]] Result<loaded_user_program> load_user_program(std::string_view name) noexcept;
 
 // Load embedded user program `name` and enqueue its initial U-mode thread on
 // the current hart. Dropping the returned `ProcessHandle` lets the process run
 // detached and auto-reclaim on exit. Returns negative `uapi::err::*` on failure.
-[[nodiscard]] std::expected<ProcessHandle, int64_t>
-    spawn_user_program(std::string_view name) noexcept;
+[[nodiscard]] Result<ProcessHandle> spawn_user_program(std::string_view name) noexcept;
 
 }  // namespace proc

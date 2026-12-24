@@ -5,15 +5,22 @@ include(GoogleTest)
 
 add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/chan.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/memfs.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/namespace.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/open_file.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/proc/elf_format.cc"
     addr_test.cc
     elf_test.cc
     fdt_test.cc
+    fixed_string_test.cc
     format_test.cc
+    fs_test.cc
     interface_test.cc
     list_test.cc
     ref_ptr_test.cc
     reflection_test.cc
+    result_test.cc
     unique_ptr_test.cc
     unique_resource_test.cc
 )

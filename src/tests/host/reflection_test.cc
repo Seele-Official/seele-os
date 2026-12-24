@@ -33,6 +33,13 @@ enum class[[= enum_format{}]] OverriddenEnum : uint8_t {
     One = 1,
 };
 
+enum class[[= enum_bitmask{}]] PermFlags : uint8_t {
+    None = 0,
+    Read = 1,
+    Write = 2,
+    Exec = 4,
+};
+
 }  // namespace reflection_test_types
 
 template <>
@@ -253,6 +260,31 @@ TEST(ReflectionTest, EnumFormatters) {
                                             OverriddenEnum::One);
     static_assert(built == "busy|26|0x1a|<missing>|overridden");
     EXPECT_EQ(built.view(), "busy|26|0x1a|<missing>|overridden");
+}
+
+TEST(ReflectionTest, EnumBitmaskOperators) {
+    using reflection_test_types::PermFlags;
+
+    static_assert(BitmaskEnum<PermFlags>);
+    static_assert(!BitmaskEnum<PlainColor>);
+    static_assert((PermFlags::Read | PermFlags::Write) == static_cast<PermFlags>(3));
+    static_assert(((PermFlags::Read | PermFlags::Write) & PermFlags::Read) == PermFlags::Read);
+    static_assert((PermFlags::Read ^ PermFlags::Write) == static_cast<PermFlags>(3));
+    static_assert((~PermFlags::None) == static_cast<PermFlags>(0xffu));
+    static_assert(has_flag(PermFlags::Read | PermFlags::Exec, PermFlags::Exec));
+    static_assert(!has_flag(PermFlags::Read, PermFlags::Write));
+
+    PermFlags flags = PermFlags::None;
+    flags |= PermFlags::Read | PermFlags::Write;
+    EXPECT_TRUE(has_flag(flags, PermFlags::Read));
+    EXPECT_TRUE(has_flag(flags, PermFlags::Write));
+    EXPECT_FALSE(has_flag(flags, PermFlags::Exec));
+
+    flags &= ~PermFlags::Write;
+    EXPECT_EQ(flags, PermFlags::Read);
+
+    flags ^= PermFlags::Read | PermFlags::Exec;
+    EXPECT_EQ(flags, PermFlags::Exec);
 }
 
 }  // namespace

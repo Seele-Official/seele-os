@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -25,6 +24,7 @@
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
 #include "uapi/syscall_table.h"
+#include "util/result.h"
 #include "util/unique_resource.h"
 
 namespace {
@@ -125,17 +125,14 @@ extern "C" int64_t sys_read(uint64_t fd, uapi::UserPtr<void> buf, size_t count) 
     }
 
     char stage[READ_STAGE_SIZE]{};
-    const std::expected<size_t, int64_t> received = chr->read(std::span<char>{stage, chunk});
-    if(!received.has_value()) {
-        return received.error();
-    }
-    if(*received == 0) {
+    const size_t received = SEELE_TRY_ERRNO(chr->read(std::span<char>{stage, chunk}));
+    if(received == 0) {
         return 0;
     }
-    if(!vm::copy_to_user(pt, buf_va, stage, *received)) {
+    if(!vm::copy_to_user(pt, buf_va, stage, received)) {
         return uapi::err::FAULT;
     }
-    return static_cast<int64_t>(*received);
+    return static_cast<int64_t>(received);
 }
 
 extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t count) noexcept {
@@ -166,8 +163,7 @@ extern "C" int64_t sys_write(uint64_t fd, uapi::UserPtr<const void> buf, size_t 
         if(!vm::copy_from_user(pt, stage, buf_va + done, chunk)) {
             return done > 0 ? static_cast<int64_t>(done) : uapi::err::FAULT;
         }
-        const std::expected<size_t, int64_t> accepted =
-            chr->write(std::span<const char>{stage, chunk});
+        const Result<size_t> accepted = chr->write(std::span<const char>{stage, chunk});
         if(!accepted.has_value()) {
             return done > 0 ? static_cast<int64_t>(done) : accepted.error();
         }
@@ -242,13 +238,10 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> name,
         return uapi::err::FAULT;
     }
 
-    std::expected<proc::loaded_user_program, int64_t> loaded =
-        proc::load_user_program(std::string_view{name_buf, name_len});
-    if(!loaded.has_value()) {
-        return loaded.error();
-    }
+    proc::loaded_user_program loaded =
+        SEELE_TRY_ERRNO(proc::load_user_program(std::string_view{name_buf, name_len}));
 
-    proc::ProcessHandle child = std::move(loaded->process);
+    proc::ProcessHandle child = std::move(loaded.process);
     const uint64_t child_pid = child->pid();
     proc::ProcessHandle handle_ref = child;
 
@@ -265,7 +258,7 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> name,
         return uapi::err::FAULT;
     }
 
-    const std::optional<proc::Tid> tid = child->spawn_user_thread(loaded->entry, loaded->user_sp);
+    const std::optional<proc::Tid> tid = child->spawn_user_thread(loaded.entry, loaded.user_sp);
     if(tid.has_value()) {
         LOG_DEBUG("syscall: pid {} spawned '{}' pid {} tid {} as handle {}",
                   current_proc.pid(),

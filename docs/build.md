@@ -63,7 +63,7 @@ pixi run build build-custom
 
 ### 两套测试的定位
 
-- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境（避免宿主机编译器激活脚本污染交叉编译环境），使用 conda-forge 提供的 `gxx_linux-64`（GCC 16），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过定义 `SEELE_HOST=1`，使 [src/util/assert.h](../src/util/assert.h) 将断言失败直接格式化输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试。
+- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境（避免宿主机编译器激活脚本污染交叉编译环境），使用 conda-forge 提供的 `gxx_linux-64`（GCC 16），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过定义 `SEELE_HOST=1`，使 [src/util/assert.h](../src/util/assert.h) 将断言失败直接格式化输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试，并使 [src/kernel/fs/lock.h](../src/kernel/fs/lock.h) 将 `FsMutex` 切换为 `std::mutex` 以在宿主机直接验证 VFS 与 `MemFs`。
 - **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），与默认 Release 构建的优化级别和日志阈值不同。`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线

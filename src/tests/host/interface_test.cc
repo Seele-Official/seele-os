@@ -116,8 +116,7 @@ public:
 
 class CharOnlyDevice final : public Implements<dev::CharDevice> {
 public:
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        read(std::span<char> buffer) noexcept override {
+    [[nodiscard]] Result<std::size_t> read(std::span<char> buffer) noexcept override {
         if(buffer.empty()) {
             return std::size_t{0};
         }
@@ -125,8 +124,7 @@ public:
         return std::size_t{1};
     }
 
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        write(std::span<const char> data) noexcept override {
+    [[nodiscard]] Result<std::size_t> write(std::span<const char> data) noexcept override {
         stream_out.append(data.data(), data.size());
         return data.size();
     }
@@ -148,8 +146,7 @@ public:
 
     void enter_panic() noexcept override {}
 
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        read(std::span<char> buffer) noexcept override {
+    [[nodiscard]] Result<std::size_t> read(std::span<char> buffer) noexcept override {
         if(buffer.empty()) {
             return std::size_t{0};
         }
@@ -157,8 +154,7 @@ public:
         return std::size_t{1};
     }
 
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        write(std::span<const char> data) noexcept override {
+    [[nodiscard]] Result<std::size_t> write(std::span<const char> data) noexcept override {
         stream_out.append(data.data(), data.size());
         return data.size();
     }

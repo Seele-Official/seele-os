@@ -76,17 +76,29 @@ static_assert(sizeof(proc_info) == 40);
 
 namespace err {
 
-inline constexpr int64_t PERM = -1;    // EPERM: operation not permitted
-inline constexpr int64_t NOENT = -2;   // ENOENT: no such embedded program
-inline constexpr int64_t SRCH = -3;    // ESRCH: no such process
-inline constexpr int64_t INTR = -4;    // EINTR: interrupted system call
-inline constexpr int64_t BADF = -9;    // EBADF: invalid file descriptor or handle
-inline constexpr int64_t NOMEM = -12;  // ENOMEM: out of memory
-inline constexpr int64_t FAULT = -14;  // EFAULT: invalid or inaccessible user buffer
-inline constexpr int64_t NODEV = -19;  // ENODEV: backing device not attached
-inline constexpr int64_t INVAL = -22;  // EINVAL: invalid argument
-inline constexpr int64_t MFILE = -24;  // EMFILE: per-process handle table full
-inline constexpr int64_t NOSYS = -38;  // ENOSYS: unimplemented syscall number
+inline constexpr int64_t PERM = -1;          // EPERM: operation not permitted
+inline constexpr int64_t NOENT = -2;         // ENOENT: no such file, directory, or program
+inline constexpr int64_t SRCH = -3;          // ESRCH: no such process
+inline constexpr int64_t INTR = -4;          // EINTR: interrupted system call
+inline constexpr int64_t IO = -5;            // EIO: I/O error
+inline constexpr int64_t BADF = -9;          // EBADF: invalid file descriptor or handle
+inline constexpr int64_t NOMEM = -12;        // ENOMEM: out of memory
+inline constexpr int64_t ACCES = -13;        // EACCES: permission denied
+inline constexpr int64_t FAULT = -14;        // EFAULT: invalid or inaccessible user buffer
+inline constexpr int64_t BUSY = -16;         // EBUSY: device or resource busy
+inline constexpr int64_t EXIST = -17;        // EEXIST: file or directory already exists
+inline constexpr int64_t XDEV = -18;         // EXDEV: cross-device link or rename
+inline constexpr int64_t NODEV = -19;        // ENODEV: backing device not attached
+inline constexpr int64_t NOTDIR = -20;       // ENOTDIR: not a directory
+inline constexpr int64_t ISDIR = -21;        // EISDIR: is a directory
+inline constexpr int64_t INVAL = -22;        // EINVAL: invalid argument
+inline constexpr int64_t MFILE = -24;        // EMFILE: per-process handle table full
+inline constexpr int64_t NOSPC = -28;        // ENOSPC: no space left on device
+inline constexpr int64_t ROFS = -30;         // EROFS: read-only filesystem
+inline constexpr int64_t NAMETOOLONG = -36;  // ENAMETOOLONG: path or name too long
+inline constexpr int64_t NOSYS = -38;        // ENOSYS: unimplemented syscall number
+inline constexpr int64_t NOTEMPTY = -39;     // ENOTEMPTY: directory not empty
+inline constexpr int64_t NOTSUP = -95;       // EOPNOTSUPP: operation not supported
 
 }  // namespace err
 

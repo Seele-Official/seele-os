@@ -43,6 +43,7 @@
 #include "sched/sleep_mode.h"
 #include "uapi/syscall.h"
 #include "util/interface.h"
+#include "util/result.h"
 
 namespace drivers::uart {
 namespace {
@@ -129,8 +130,7 @@ public:
 
     // ---- dev::CharDevice (Path 3: schedulable bidirectional stream I/O) ----
 
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        read(std::span<char> buffer) noexcept override {
+    [[nodiscard]] Result<std::size_t> read(std::span<char> buffer) noexcept override {
         sched::might_sleep();
         const proc::Thread* const self = sched::current();
 
@@ -175,8 +175,7 @@ public:
         }
     }
 
-    [[nodiscard]] std::expected<std::size_t, int64_t>
-        write(std::span<const char> data) noexcept override {
+    [[nodiscard]] Result<std::size_t> write(std::span<const char> data) noexcept override {
         sched::might_sleep();
         const proc::Thread* const self = sched::current();
 

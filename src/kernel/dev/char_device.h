@@ -15,9 +15,9 @@
 // binding below borrows the probed object pointer for the rest of the kernel.
 
 #include <cstddef>
-#include <cstdint>
-#include <expected>
 #include <span>
+
+#include "util/result.h"
 
 namespace dev {
 
@@ -31,8 +31,7 @@ public:
     //
     // Preconditions: current thread is non-idle, interrupts enabled (SIE = 1),
     // and no spinlock held.
-    [[nodiscard]] virtual std::expected<std::size_t, int64_t>
-        read(std::span<char> buffer) noexcept = 0;
+    [[nodiscard]] virtual Result<std::size_t> read(std::span<char> buffer) noexcept = 0;
 
     // Schedulable thread-context write. Enqueues all bytes in `data` for
     // transmission, sleeping interruptibly on backpressure until buffer space
@@ -43,8 +42,7 @@ public:
     //
     // Preconditions: current thread is non-idle, interrupts enabled (SIE = 1),
     // and no spinlock held.
-    [[nodiscard]] virtual std::expected<std::size_t, int64_t>
-        write(std::span<const char> data) noexcept = 0;
+    [[nodiscard]] virtual Result<std::size_t> write(std::span<const char> data) noexcept = 0;
 
 protected:
     // Devices live in static storage or the driver arena and are never freed.

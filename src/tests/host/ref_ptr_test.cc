@@ -140,4 +140,93 @@ TEST(RefPtrTest, HostAssertFormattingAndNullDereference) {
     EXPECT_DEATH(SEELE_ASSERT(false, "code={} hex={:#x}", 42, 0x1au), "code=42 hex=0x1a");
 }
 
+class PolyBase : public RefCounted<PolyBase> {
+public:
+    explicit PolyBase(int* destroyed) noexcept : m_destroyed(destroyed) {}
+
+    virtual ~PolyBase() noexcept {
+        if(m_destroyed != nullptr) {
+            ++(*m_destroyed);
+        }
+    }
+
+    [[nodiscard]] virtual int tag() const noexcept {
+        return 1;
+    }
+
+private:
+    int* m_destroyed;
+};
+
+class PolyDerived final : public PolyBase {
+public:
+    explicit PolyDerived(int* base_destroyed, int* derived_destroyed) noexcept :
+        PolyBase(base_destroyed), m_derived_destroyed(derived_destroyed) {}
+
+    ~PolyDerived() noexcept override {
+        if(m_derived_destroyed != nullptr) {
+            ++(*m_derived_destroyed);
+        }
+    }
+
+    [[nodiscard]] int tag() const noexcept override {
+        return 2;
+    }
+
+private:
+    int* m_derived_destroyed;
+};
+
+TEST(RefPtrTest, DerivedToBaseConversion) {
+    int base_destroyed = 0;
+    int derived_destroyed = 0;
+
+    {
+        RefPtr<PolyDerived> d1 =
+            RefPtr<PolyDerived>::adopt(new PolyDerived{&base_destroyed, &derived_destroyed});
+        EXPECT_EQ(d1->ref_count(), uint64_t{1});
+
+        // Converting copy constructor.
+        RefPtr<PolyBase> b1 = d1;
+        EXPECT_EQ(b1->tag(), 2);
+        EXPECT_EQ(d1->ref_count(), uint64_t{2});
+
+        // Converting copy assignment to the same underlying object is safe.
+        b1 = d1;
+        EXPECT_EQ(d1->ref_count(), uint64_t{2});
+        EXPECT_EQ(base_destroyed, 0);
+        EXPECT_EQ(derived_destroyed, 0);
+
+        // Converting move constructor.
+        RefPtr<PolyBase> b2 = std::move(d1);
+        EXPECT_EQ(d1, nullptr);
+        EXPECT_EQ(b2->ref_count(), uint64_t{2});
+
+        // Converting copy & move assignment overwrite previous target cleanly.
+        int other_base_destroyed = 0;
+        int other_derived_destroyed = 0;
+        RefPtr<PolyDerived> d2 = RefPtr<PolyDerived>::adopt(
+            new PolyDerived{&other_base_destroyed, &other_derived_destroyed});
+        b1 = d2;
+        EXPECT_EQ(b1->ref_count(), uint64_t{2});
+        EXPECT_EQ(b2->ref_count(), uint64_t{1});
+
+        b2 = std::move(d2);
+        EXPECT_EQ(d2, nullptr);
+        EXPECT_EQ(base_destroyed, 1);
+        EXPECT_EQ(derived_destroyed, 1);
+        EXPECT_EQ(b2->ref_count(), uint64_t{2});
+        EXPECT_EQ(other_base_destroyed, 0);
+        EXPECT_EQ(other_derived_destroyed, 0);
+
+        b1.reset();
+        b2.reset();
+        EXPECT_EQ(other_base_destroyed, 1);
+        EXPECT_EQ(other_derived_destroyed, 1);
+    }
+
+    EXPECT_EQ(base_destroyed, 1);
+    EXPECT_EQ(derived_destroyed, 1);
+}
+
 }  // namespace

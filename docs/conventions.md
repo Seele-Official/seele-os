@@ -18,7 +18,7 @@
 默认遵循 [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)（RAII、值语义、`enum class`、显式初始化与转换、`constexpr`/`static_assert`、`[[nodiscard]]`/`noexcept`、头文件自包含等）。以下仅列出本内核在 freestanding 环境下的偏离与补充约束：
 
 - **无异常、无 RTTI**：编译约束见 [构建、测试与调试](build.md)；代码中不使用 `throw`/`try`、`dynamic_cast` 与 `typeid`。可恢复错误通过返回值、`std::optional` 或 `std::expected` 显式表达，不依赖 `abort()` 或终止路径做错误处理。
-- **错误处理分界**：内核不变量违反与调用方契约错误使用 `SEELE_ASSERT`/`panic`；可恢复的资源/分配失败返回失败值并明确是否留下部分修改，不静默修正非法输入。
+- **错误处理分界与传播**：内核小堆 `new` 耗尽时直接 panic（见 [new.cc](../src/kernel/cxx/new.cc)），不为普通内核对象分配使用 `new (std::nothrow)` 判空或返回 `NOMEM`。内核不变量违反与调用方契约错误一律使用 `SEELE_ASSERT`/`panic`；`Result<T>`（[result.h](../src/util/result.h) 的 `std::expected<T, int64_t>`、`to_errno()` 与 `SEELE_TRY*` 宏）仅用于真实运行期可恢复错误与用户态边界输入错误，并明确是否留下部分修改、不静默修正非法输入。
 - **静态存储优先与显式所有权**：内核生命周期对象优先使用静态存储或静态 arena（placement new），避免为永久对象分配堆页；裸指针不隐含所有权，动态资源优先由 [UniquePtr](../src/util/unique_ptr.h)、[UniqueResource](../src/util/unique_resource.h) 或 [RefPtr](../src/util/ref_ptr.h) 持有并明确释放者与生命周期。
 - **锁与并发**：锁优先使用 RAII（`Spinlock` + `LockGuard`），局部关中断区间使用 `IntrGuard`，避免手写配对的 `sstatus.SIE` 开关；锁序与睡眠/调度前提（如禁止持自旋锁睡眠或调度）见 [系统架构](architecture.md) 与 [schedule.h](../src/kernel/sched/schedule.h)。`std::atomic` 显式指定内存序并说明同步意图。
 - **强类型地址与段约束**：物理/虚拟地址统一使用 `Paddr`/`Vaddr`，经由 [addr.h](../src/kernel/mm/addr.h) 与 [vm.h](../src/kernel/mm/vm.h) 边界函数转换，不以裸整数替代。

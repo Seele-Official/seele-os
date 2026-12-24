@@ -9,6 +9,8 @@
 //   - `enum_cast<E>(raw_integer)`
 //   - Opt-in `formatter<E>` integration via `[[= enum_format{}]]` (or
 //     `[[= enum_format{"fallback"}]]`) and reusable `enum_formatter<E, Config>`.
+//   - Opt-in bitmask operators (`|`, `&`, `^`, `~`, `|=`, `&=`, `^=`, and
+//     `has_flag`) via `[[= enum_bitmask{}]]` and the `BitmaskEnum` concept.
 //
 // By default each enumerator's string representation is its C++ identifier
 // (`std::meta::identifier_of`). Individual enumerators may override their
@@ -80,6 +82,10 @@ struct enum_format {
     }
 };
 
+// Structural annotation opting an unsigned enum type into bitwise operators
+// (`|`, `&`, `^`, `~`, `|=`, `&=`, `^=`) and `has_flag()`.
+struct enum_bitmask {};
+
 namespace enum_detail {
 
 template <std::meta::info Enumerator>
@@ -120,7 +126,77 @@ consteval enum_format enum_format_config() noexcept {
     return std::meta::extract<enum_format>(anns[0]);
 }
 
+template <typename E>
+    requires std::is_enum_v<E>
+consteval bool has_enum_bitmask_fn() noexcept {
+    constexpr auto anns =
+        std::define_static_array(std::meta::annotations_of_with_type(^^E, ^^enum_bitmask));
+    static_assert(anns.size() <= 1, "enum_bitmask: at most one annotation allowed per enum");
+    if constexpr(anns.size() == 1) {
+        static_assert(std::is_unsigned_v<std::underlying_type_t<E>>,
+                      "enum_bitmask requires an unsigned underlying type");
+        return true;
+    } else {
+        return false;
+    }
+}
+
+template <typename E>
+    requires std::is_enum_v<E>
+inline constexpr bool HAS_ENUM_BITMASK = has_enum_bitmask_fn<E>();
+
 }  // namespace enum_detail
+
+// Concept matching enum types annotated with `[[= enum_bitmask{}]]`.
+template <typename E>
+concept BitmaskEnum = std::is_enum_v<E> && enum_detail::HAS_ENUM_BITMASK<E>;
+
+template <BitmaskEnum E>
+[[nodiscard]] constexpr E operator| (E lhs, E rhs) noexcept {
+    using U = std::underlying_type_t<E>;
+    return static_cast<E>(static_cast<U>(lhs) | static_cast<U>(rhs));
+}
+
+template <BitmaskEnum E>
+[[nodiscard]] constexpr E operator& (E lhs, E rhs) noexcept {
+    using U = std::underlying_type_t<E>;
+    return static_cast<E>(static_cast<U>(lhs) & static_cast<U>(rhs));
+}
+
+template <BitmaskEnum E>
+[[nodiscard]] constexpr E operator^ (E lhs, E rhs) noexcept {
+    using U = std::underlying_type_t<E>;
+    return static_cast<E>(static_cast<U>(lhs) ^ static_cast<U>(rhs));
+}
+
+template <BitmaskEnum E>
+[[nodiscard]] constexpr E operator~(E value) noexcept {
+    using U = std::underlying_type_t<E>;
+    return static_cast<E>(~static_cast<U>(value));
+}
+
+template <BitmaskEnum E>
+constexpr E& operator|= (E& lhs, E rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+
+template <BitmaskEnum E>
+constexpr E& operator&= (E& lhs, E rhs) noexcept {
+    lhs = lhs & rhs;
+    return lhs;
+}
+
+template <BitmaskEnum E>
+constexpr E& operator^= (E& lhs, E rhs) noexcept {
+    lhs = lhs ^ rhs;
+    return lhs;
+}
+
+template <BitmaskEnum E>
+[[nodiscard]] constexpr bool has_flag(E value, E flag) noexcept {
+    return (value & flag) == flag;
+}
 
 // Return the reflected label (or C++ identifier if unannotated) for `value`,
 // or `std::nullopt` when `value` does not match any declared enumerator.
