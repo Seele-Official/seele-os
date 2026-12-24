@@ -100,8 +100,8 @@ template <typename Pred>
     memcpy(spin_dst, spin_prog, sizeof(spin_prog));
     memcpy(exit_dst, exit_prog, sizeof(exit_prog));
 
-    if(!vm::u::map_page(pt.get(), SPIN_CODE_VA, std::move(spin_pa), riscv::PTE_R | riscv::PTE_X) ||
-       !vm::u::map_page(pt.get(), EXIT_CODE_VA, std::move(exit_pa), riscv::PTE_R | riscv::PTE_X)) {
+    if(!vm::u::map(pt.get(), SPIN_CODE_VA, std::move(spin_pa), riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map(pt.get(), EXIT_CODE_VA, std::move(exit_pa), riscv::PTE_R | riscv::PTE_X)) {
         return {};
     }
 
@@ -112,7 +112,7 @@ template <typename Pred>
         }
         memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
         const Vaddr page_va = thread_stack_top(i) - riscv::PGSIZE;
-        if(!vm::u::map_page(pt.get(), page_va, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W)) {
+        if(!vm::u::map(pt.get(), page_va, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W)) {
             return {};
         }
     }

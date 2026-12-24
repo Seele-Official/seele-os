@@ -1,11 +1,11 @@
 #include "mm/vm.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <source_location>
 #include <span>
-#include <utility>
 #include <string.h>
 
 #include "linker.h"
@@ -15,6 +15,7 @@
 #include "diag/panic.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
+#include "mm/sv39.h"
 
 namespace {
 
@@ -26,32 +27,29 @@ namespace {
 // page-table levels.
 riscv::PageTable* g_kernel_pagetable = nullptr;
 
+// Leaf/table statistics collected during `vm::k::init()`.
+vm::map_stats g_direct_map_stats{};
+
 // Serializes runtime mutation of shared kernel page-table subtrees (heap arenas
 // and the shared kernel-stack window). Every process root shares the same
-// level-1 tables under those reserved root entries, so walk<true>()'s
-// allocate-and-link step must not race between harts.
+// level-1 tables under those reserved root entries, so intermediate table
+// allocation and leaf insertion must not race between harts.
 Spinlock g_kernel_pt_lock{};
 
 constexpr uint64_t PTE_KERNEL_RW = riscv::PTE_R | riscv::PTE_W;
-constexpr uint64_t PTE_RWX = riscv::PTE_R | riscv::PTE_W | riscv::PTE_X;
-
-template <uint8_t level>
-constexpr uint64_t PX(Vaddr va) noexcept {
-    constexpr auto shift = riscv::PGSHIFT + (9 * (level));
-    return (to_uint64(va) >> shift) & 0x1FF;  // 9 bits
-}
+constexpr uint64_t SFENCE_LEAF_THRESHOLD = 16;
 
 // The shared kernel-stack window occupies Sv39 root entry 508 (one 1 GiB
 // level-2 entry backed by a single shared level-1 table). Every slot consists
 // of `STACK_SIZE` mapped bytes above an unmapped `STACK_GUARD_SIZE` guard page,
 // all contained within root entry 508.
-constexpr uint64_t KSTACK_ROOT_INDEX = PX<2>(vm::k::STACK_WINDOW_BASE);
+constexpr uint64_t KSTACK_ROOT_INDEX = vm::detail::vpn<2>(vm::k::STACK_WINDOW_BASE);
 static_assert(KSTACK_ROOT_INDEX == 508, "the kstack window must be root entry 508");
-static_assert(to_uint64(vm::k::STACK_WINDOW_BASE) % (1ull << 30) == 0,
+static_assert(to_uint64(vm::k::STACK_WINDOW_BASE) % riscv::sv39::PGSIZE_1G == 0,
               "the kstack window must start on an Sv39 level-2 boundary");
-static_assert(vm::k::STACK_WINDOW_SIZE == 1ull << 30,
+static_assert(vm::k::STACK_WINDOW_SIZE == riscv::sv39::PGSIZE_1G,
               "the kstack window must span one 1 GiB Sv39 root entry");
-static_assert(PX<2>(vm::k::STACK_TOP - 1) == KSTACK_ROOT_INDEX,
+static_assert(vm::detail::vpn<2>(vm::k::STACK_TOP - 1) == KSTACK_ROOT_INDEX,
               "the kstack window must stay inside root entry 508");
 static_assert(vm::k::STACK_SIZE % riscv::PGSIZE == 0, "a kernel stack must be page sized");
 static_assert(vm::k::STACK_GUARD_SIZE >= riscv::PGSIZE,
@@ -62,9 +60,10 @@ static_assert(vm::k::STACK_MAX_THREADS >= 2,
               "the kstack window must hold at least the idle and shell threads");
 static_assert(vm::k::STACK_MAX_THREADS * vm::k::STACK_SLOT_SIZE <= vm::k::STACK_WINDOW_SIZE,
               "thread stacks must not exceed the planned kstack window");
-static_assert(PX<2>(vm::k::STACK_BASE) == KSTACK_ROOT_INDEX,
+static_assert(vm::detail::vpn<2>(vm::k::STACK_BASE) == KSTACK_ROOT_INDEX,
               "slot 0's stack must start in the kstack window's root entry");
-static_assert(PX<2>(vm::k::stack_slot_base(vm::k::STACK_MAX_THREADS - 1)) == KSTACK_ROOT_INDEX,
+static_assert(vm::detail::vpn<2>(vm::k::stack_slot_base(vm::k::STACK_MAX_THREADS - 1)) ==
+                  KSTACK_ROOT_INDEX,
               "the lowest stack must stay in the kstack window's root entry");
 static_assert(to_uint64(vm::k::stack_slot_base(vm::k::STACK_MAX_THREADS - 1)) -
                       vm::k::STACK_GUARD_SIZE >=
@@ -72,15 +71,15 @@ static_assert(to_uint64(vm::k::stack_slot_base(vm::k::STACK_MAX_THREADS - 1)) -
               "the lowest stack's guard page must stay inside the kstack window");
 
 // Sv39 root-table partition:
-//   - 0..127:   direct map (128 GiB, frozen and copied into every process root)
+//   - 0..127:   direct map (128 GiB, frozen and copied; may hold 1 GiB leaves)
 //   - 128..255: private per-process user space (128 GiB, zero in kernel root)
-//   - 256..262: shared kernel heap arenas (7 GiB, frozen and copied)
-//   - 508:      shared kernel-stack window (1 GiB, frozen and copied)
-constexpr uint64_t DIRECT_MAP_ROOT_COUNT = PX<2>(vm::k::p2v(vm::k::DIRECT_MAP_END));
-constexpr uint64_t USER_ROOT_BEGIN = PX<2>(vm::u::BASE);
-constexpr uint64_t USER_ROOT_END = PX<2>(vm::u::TOP - 1) + 1;
-constexpr uint64_t HEAP_ROOT_BEGIN = PX<2>(vm::k::heap_arena(0));
-constexpr uint64_t HEAP_ROOT_END = PX<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT));
+//   - 256..262: shared kernel heap arenas (7 GiB, frozen table links)
+//   - 508:      shared kernel-stack window (1 GiB, frozen table link)
+constexpr uint64_t DIRECT_MAP_ROOT_COUNT = vm::detail::vpn<2>(vm::k::p2v(vm::k::DIRECT_MAP_END));
+constexpr uint64_t USER_ROOT_BEGIN = vm::detail::vpn<2>(vm::u::BASE);
+constexpr uint64_t USER_ROOT_END = vm::detail::vpn<2>(vm::u::TOP - 1) + 1;
+constexpr uint64_t HEAP_ROOT_BEGIN = vm::detail::vpn<2>(vm::k::heap_arena(0));
+constexpr uint64_t HEAP_ROOT_END = vm::detail::vpn<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT));
 
 static_assert(DIRECT_MAP_ROOT_COUNT == 128, "direct map must occupy root entries 0..127");
 static_assert(USER_ROOT_BEGIN == DIRECT_MAP_ROOT_COUNT,
@@ -97,8 +96,8 @@ static_assert(to_uint64(vm::k::HEAP_BASE) % vm::k::HEAP_ARENA_SIZE == 0,
               "heap arena 0 must start on an Sv39 level-2 boundary");
 static_assert(vm::k::HEAP_ARENA_SIZE % riscv::PGSIZE == 0,
               "a heap arena must be a whole number of pages");
-static_assert(PX<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT - 1)) ==
-                  PX<2>(vm::k::heap_arena(0)) + vm::k::HEAP_ARENA_COUNT - 1,
+static_assert(vm::detail::vpn<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT - 1)) ==
+                  vm::detail::vpn<2>(vm::k::heap_arena(0)) + vm::k::HEAP_ARENA_COUNT - 1,
               "the heap arenas must be consecutive Sv39 level-2 entries");
 static_assert(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT) <= vm::k::STACK_WINDOW_BASE,
               "the heap window must stay below the kstack window");
@@ -109,37 +108,7 @@ static_assert(to_uint64(vm::u::STACK_TOP) % 16 == 0,
 static_assert(vm::u::LOAD_LIMIT > vm::u::BASE && vm::u::STACK_BASE < vm::u::STACK_TOP,
               "user load region and user stack must be non-empty");
 
-// A page-table entry holds the physical page number in bits 53:10: the
-// page-aligned physical address with the low PGSHIFT bits dropped and the
-// result shifted up by PGFSHIFT, which leaves the ten flag bits free.
-//
-// An address at or above the end of the direct map has no PPN encoding here: it
-// is a Vaddr that reached a Paddr slot, or a corrupted address, and silently
-// truncating it would map a page nobody asked for.
-riscv::PageTableEntry PA2PTE(Paddr pa) noexcept {
-    SEELE_DASSERT(to_uint64(pa) < vm::k::DIRECT_MAP_SIZE,
-                  "PA2PTE: {:#x} is not a physical address",
-                  pa);
-    return (to_uint64(pa) >> riscv::PGSHIFT) << riscv::PGFSHIFT;
-}
-
-// The inverse. Only PPN[43:0] -- PTE bits 53:10 -- name the page; bits 54-63
-// are reserved (bit 63 is the N bit of Svnapot), so they are masked off instead
-// of becoming part of the address. Without the mask a stray reserved bit would
-// land in address bits 56-63 and turn the entry into a pointer into the heap or
-// kstack window rather than into RAM.
-[[nodiscard]] Paddr PTE2PA(riscv::PageTableEntry pte) noexcept {
-    const uint64_t ppn = (pte >> riscv::PGFSHIFT) & riscv::PTE_PPN_MASK;
-    return paddr(ppn << riscv::PGSHIFT);
-}
-
-// A table the kernel can write to is named by its direct-map alias. The PTE
-// stores the physical page number, so the two directions are exactly v2p() on
-// the way into a PTE and p2v() on the way out.
-//
-// A page table that is not inside the direct map has no alias to dereference, so
-// the assert below is what keeps this the one checked crossing: without it a bad
-// Paddr would become a pointer into the heap or kstack window.
+// Convert a page-table physical address to its writable direct-map pointer.
 [[nodiscard]] riscv::PageTable* PA2PT(Paddr pa) noexcept {
     SEELE_DASSERT(range_contains(vm::k::DIRECT_MAP_BASE, vm::k::DIRECT_MAP_END, pa),
                   "PA2PT: page table {:#x} is outside the direct map",
@@ -147,85 +116,60 @@ riscv::PageTableEntry PA2PTE(Paddr pa) noexcept {
     return to_pointer<riscv::PageTable>(vm::k::p2v(pa));
 }
 
-[[nodiscard]] riscv::PageTableEntry PT2PTE(riscv::PageTable* table) noexcept {
-    return PA2PTE(vm::k::v2p(vaddr(table)));
-}
-
-[[nodiscard]] riscv::PageTable* PTE2PT(riscv::PageTableEntry pte) noexcept {
-    return PA2PT(PTE2PA(pte));
-}
-
-// The level-0 entry for `va`, or where it would be. With alloc=true, a missing
-// intermediate level is allocated and linked in; the returned leaf entry is
-// never filled in, so the caller decides its permission and whether finding an
-// existing entry is an error.
-//
-// Superpages are not supported: a valid entry above level 0 must be a link to
-// the next level, never a leaf. A leaf there is a superpage this kernel never
-// creates, so walk() stops instead of treating its PPN as a table pointer.
-template <bool alloc>
-riscv::PageTableEntry* walk(riscv::PageTable* pagetable, Vaddr va) noexcept {
-    template for(constexpr auto level: {2, 1}) {
-        riscv::PageTableEntry* pte = &(*pagetable)[PX<level>(va)];
-        if((*pte & riscv::PTE_V) != 0) {
-            // A valid entry above level 0 that names a leaf is a superpage, and
-            // this kernel only creates 4 KiB leaves. Treating its PPN as a table
-            // pointer would dereference device memory, so stop instead.
-            SEELE_ASSERT((*pte & PTE_RWX) == 0, "walk: superpage at level {}, {:#x}", level, *pte);
-            pagetable = PTE2PT(*pte);
-        } else {
-            if constexpr(alloc) {
-                phymem::UniquePage page = phymem::alloc();
-                if(!page) {
-                    return nullptr;
-                }
-                // phymem::alloc() recycles pages, so clear the new table before
-                // it joins the tree: every entry that is not written below has
-                // to read as invalid, not as whatever the previous user left.
-                pagetable = PA2PT(page.release());
-                memset(pagetable, 0, riscv::PGSIZE);
-                *pte = PT2PTE(pagetable) | riscv::PTE_V;
-            } else {
-                return nullptr;
-            }
-        }
+struct KernelTableOps {
+    [[nodiscard]] static riscv::PageTable* pa_to_table(Paddr pa) noexcept {
+        return PA2PT(pa);
     }
-    return &(*pagetable)[PX<0>(va)];
-}
 
-// Fill [va, va + size) from `pa` with `perm`, allocating missing levels. With
-// `skip_mapped`, an existing leaf is left alone: the direct map is described by
-// independent passes (image sections, RAM, MMIO) and the image goes first.
-// Without it, an existing leaf is a caller bug.
-template <bool skip_mapped>
-bool map_pages_impl(riscv::PageTable* pagetable,
-                    Vaddr va,
-                    uint64_t size,
-                    Paddr pa,
-                    uint64_t perm) noexcept {
-    for(uint64_t offset = 0; offset < size; offset += riscv::PGSIZE) {
-        riscv::PageTableEntry* pte = walk<true>(pagetable, va + offset);
-        if(pte == nullptr) {
-            return false;
-        }
-        if constexpr(skip_mapped) {
-            if((*pte & riscv::PTE_V) != 0) {
-                continue;
-            }
-        } else {
-            SEELE_ASSERT((*pte & riscv::PTE_V) == 0,
-                         "map_pages: {:#x} is already mapped",
-                         va + offset);
-        }
-        *pte = PA2PTE(pa + offset) | perm | riscv::PTE_V;
+    [[nodiscard]] static Paddr table_to_pa(const riscv::PageTable* table) noexcept {
+        return vm::k::v2p(vaddr(table));
     }
-    return true;
+
+    [[nodiscard]] static riscv::PageTable* alloc_table() noexcept {
+        phymem::UniquePage page = phymem::alloc();
+        if(!page) {
+            return nullptr;
+        }
+        riscv::PageTable* const table = PA2PT(page.release().addr);
+        memset(table, 0, sizeof(riscv::PageTable));
+        return table;
+    }
+};
+
+static_assert(vm::detail::page_table_reader<KernelTableOps> &&
+              vm::detail::page_table_ops<KernelTableOps>);
+
+void flush_local_tlb(Vaddr va, uint64_t size, uint64_t leaf_step) noexcept {
+    if(size == 0) {
+        return;
+    }
+    if(size / leaf_step <= SFENCE_LEAF_THRESHOLD) {
+        for(uint64_t offset = 0; offset < size; offset += leaf_step) {
+            riscv::sfence_vma(to_uint64(va + offset));
+        }
+        return;
+    }
+    riscv::sfence_vma();
 }
 
-void copy_frozen_root_entry(riscv::PageTable* dst, uint64_t index) noexcept {
+[[nodiscard]] std::optional<vm::Translation>
+    to_public_translation(std::optional<vm::detail::Translation> tr) noexcept {
+    if(!tr.has_value()) {
+        return std::nullopt;
+    }
+    return vm::Translation{
+        .pa = tr->pa,
+        .page_size = tr->page_size,
+        .perm = tr->perm,
+    };
+}
+
+void copy_frozen_root_table(riscv::PageTable* dst, uint64_t index) noexcept {
     const riscv::PageTableEntry pte = (*g_kernel_pagetable)[index];
-    if((pte & riscv::PTE_V) != 0) {
-        SEELE_ASSERT((pte & PTE_RWX) == 0, "vm: kernel root entry {} is not a table link", index);
+    if(vm::detail::is_valid(pte)) {
+        SEELE_ASSERT(vm::detail::is_table(pte),
+                     "vm: kernel root entry {} is not a table link",
+                     index);
     }
     (*dst)[index] = pte;
 }
@@ -242,16 +186,13 @@ void enable(Paddr pagetable) noexcept {
                  pagetable);
 
     riscv::csrw(riscv::registers::satp, make_satp(pagetable));
-    // The root and the empty level-1 tables it links were written by ordinary
-    // stores; make them visible to the next translation and drop any stale
-    // entries the hart may have cached while satp was 0.
+    // Publish writes to the root and reserved level-1 tables and drop any stale
+    // translations cached while satp was 0.
     riscv::sfence_vma();
 }
 
 void switch_satp(uint64_t satp_value) noexcept {
     SEELE_ASSERT(satp_value != 0, "vm: switch_satp() with zero satp");
-    // The fence before csrw retires translations under the old root; the fence
-    // after publishes the new root and flushes stale entries from the old space.
     riscv::sfence_vma();
     riscv::csrw(riscv::registers::satp, satp_value);
     riscv::sfence_vma();
@@ -261,7 +202,7 @@ void ProcessPageTableDeleter::operator() (Paddr root_pa) const noexcept {
     SEELE_ASSERT(riscv::csrr(riscv::registers::satp) != make_satp(root_pa),
                  "vm: destroying process page table while still active on this hart");
     u::destroy_mappings(root_pa);
-    phymem::free(root_pa);
+    phymem::free(phymem::PageBlock{root_pa, riscv::PGSIZE});
 }
 
 UniquePageTable create_process_pagetable() noexcept {
@@ -271,49 +212,19 @@ UniquePageTable create_process_pagetable() noexcept {
     if(!root_pa) {
         SEELE_PANIC("vm: out of memory allocating a process page table");
     }
-    riscv::PageTable* root = PA2PT(root_pa.get());
-    memset(root, 0, riscv::PGSIZE);
+    riscv::PageTable* const root = PA2PT(root_pa.get());
+    memset(root, 0, sizeof(riscv::PageTable));
 
+    // Direct map entries 0..127 may be 1 GiB leaf PTEs or table links.
     for(uint64_t index = 0; index < DIRECT_MAP_ROOT_COUNT; ++index) {
-        copy_frozen_root_entry(root, index);
+        (*root)[index] = (*g_kernel_pagetable)[index];
     }
     for(uint64_t index = HEAP_ROOT_BEGIN; index < HEAP_ROOT_END; ++index) {
-        copy_frozen_root_entry(root, index);
+        copy_frozen_root_table(root, index);
     }
-    copy_frozen_root_entry(root, KSTACK_ROOT_INDEX);
+    copy_frozen_root_table(root, KSTACK_ROOT_INDEX);
 
-    return UniquePageTable{root_pa.release()};
-}
-
-bool map_pages(riscv::PageTable* pagetable,
-               Vaddr va,
-               uint64_t size,
-               Paddr pa,
-               uint64_t perm) noexcept {
-    // The hardware translates page-aligned addresses only, and every page in
-    // the run gets the same permission bits, so a misaligned range is a caller
-    // bug rather than something to round. Checking in every build, not just
-    // debug: a misaligned `size` otherwise maps one page too many, and a
-    // misaligned `va` silently rounds to the page below (PX drops the low bits).
-    SEELE_ASSERT(is_page_aligned(va) && is_page_aligned(pa) && is_page_multiple(size),
-                 "map_pages: va={:#x} pa={:#x} size={:#x} is not page aligned",
-                 va,
-                 pa,
-                 size);
-
-    // A leaf has to be readable, writable or executable. At level 0 an entry
-    // with V set and none of R/W/X is a reserved encoding, not an unmapped page,
-    // and W without R is reserved too; both would build a table that only faults
-    // at first access, far from here.
-    SEELE_ASSERT((perm & PTE_RWX) != 0, "map_pages: permission {:#x} sets none of R/W/X", perm);
-    SEELE_ASSERT((perm & riscv::PTE_W) == 0 || (perm & riscv::PTE_R) != 0,
-                 "map_pages: permission {:#x} sets W without R",
-                 perm);
-    SEELE_ASSERT((perm & ~riscv::PTE_LEAF_MASK) == 0,
-                 "map_pages: permission {:#x} has bits outside the leaf mask",
-                 perm);
-
-    return map_pages_impl<false>(pagetable, va, size, pa, perm);
+    return UniquePageTable{root_pa.release().addr};
 }
 
 bool copy_from_user(Paddr root_pa, void* dst, Vaddr src_va, size_t size) noexcept {
@@ -324,18 +235,16 @@ bool copy_from_user(Paddr root_pa, void* dst, Vaddr src_va, size_t size) noexcep
         return false;
     }
 
-    auto* out = static_cast<std::byte*>(dst);
+    auto* const out = static_cast<std::byte*>(dst);
     size_t done = 0;
     while(done < size) {
         const Vaddr cur = src_va + done;
-        const std::optional<Paddr> pa = u::translate(root_pa, cur, riscv::PTE_R);
-        if(!pa.has_value()) {
+        const std::optional<Translation> tr = u::translate(root_pa, cur, riscv::PTE_R);
+        if(!tr.has_value()) {
             return false;
         }
-        const uint64_t page_off = to_uint64(cur) & riscv::PGOFFSET_MASK;
-        const size_t avail = riscv::PGSIZE - page_off;
-        const size_t chunk = (size - done < avail) ? (size - done) : avail;
-        memcpy(out + done, to_pointer<const void>(k::p2v(*pa)), chunk);
+        const size_t chunk = std::min(size - done, static_cast<size_t>(tr->remaining()));
+        memcpy(out + done, to_pointer<const void>(k::p2v(tr->pa)), chunk);
         done += chunk;
     }
     return true;
@@ -349,18 +258,17 @@ bool copy_to_user(Paddr root_pa, Vaddr dst_va, const void* src, size_t size) noe
         return false;
     }
 
-    const auto* in = static_cast<const std::byte*>(src);
+    const auto* const in = static_cast<const std::byte*>(src);
     size_t done = 0;
     while(done < size) {
         const Vaddr cur = dst_va + done;
-        const std::optional<Paddr> pa = u::translate(root_pa, cur, riscv::PTE_R | riscv::PTE_W);
-        if(!pa.has_value()) {
+        const std::optional<Translation> tr =
+            u::translate(root_pa, cur, riscv::PTE_R | riscv::PTE_W);
+        if(!tr.has_value()) {
             return false;
         }
-        const uint64_t page_off = to_uint64(cur) & riscv::PGOFFSET_MASK;
-        const size_t avail = riscv::PGSIZE - page_off;
-        const size_t chunk = (size - done < avail) ? (size - done) : avail;
-        memcpy(to_pointer<void>(k::p2v(*pa)), in + done, chunk);
+        const size_t chunk = std::min(size - done, static_cast<size_t>(tr->remaining()));
+        memcpy(to_pointer<void>(k::p2v(tr->pa)), in + done, chunk);
         done += chunk;
     }
     return true;
@@ -371,8 +279,8 @@ namespace {
 
 // Intrusive free list + high-water mark for guarded kernel-stack slots.
 // Freed slots thread their link into the lowest mapped bytes of the stack
-// itself (identical to `phymem` and `heap`), keeping pages mapped so reuse is
-// O(1) and requires no cross-hart TLB shootdown.
+// itself, keeping pages mapped so reuse is O(1) and requires no cross-hart TLB
+// shootdown.
 struct stack_free_node {
     stack_free_node* next;
 };
@@ -382,7 +290,7 @@ stack_free_node* g_stack_free_list = nullptr;
 uint64_t g_stack_next_slot = 0;
 
 // Link a fresh, zeroed level-1 table into root entry `index`, with V only so
-// walk() sees a table pointer rather than a leaf. Called during init() before
+// walk sees a table pointer rather than a leaf. Called during init() before
 // paging is enabled; the entry is frozen afterwards so process root tables can
 // copy it without going stale.
 void reserve_empty_level1(riscv::PageTable* root, uint64_t index, const char* name) noexcept {
@@ -391,15 +299,13 @@ void reserve_empty_level1(riscv::PageTable* root, uint64_t index, const char* na
         SEELE_PANIC("vm: out of memory reserving the {} root entry {}", name, index);
     }
 
-    riscv::PageTable* table = PA2PT(page.release());
-    memset(table, 0, riscv::PGSIZE);
-    (*root)[index] = PT2PTE(table) | riscv::PTE_V;
+    riscv::PageTable* const table = PA2PT(page.release().addr);
+    memset(table, 0, sizeof(riscv::PageTable));
+    (*root)[index] = detail::pa_to_pte(v2p(vaddr(table))) | riscv::PTE_V;
 }
 
 // Assert every kernel root entry covering [va, va + size) was reserved by
-// init(): valid and V-only, i.e. a table, not a leaf. Runtime kernel mapping
-// must stay below these entries; creating or re-pointing one would leave every
-// process root table that copied it stale.
+// init(): valid and V-only (table link, not a leaf).
 void require_reserved_root(
     Vaddr va,
     uint64_t size,
@@ -411,10 +317,10 @@ void require_reserved_root(
                     va,
                     size);
     const Vaddr end = va + size;
-    for(uint64_t index = PX<2>(va); index <= PX<2>(end - 1); ++index) {
+    for(uint64_t index = detail::vpn<2>(va); index <= detail::vpn<2>(end - 1); ++index) {
         const riscv::PageTableEntry pte = (*g_kernel_pagetable)[index];
         SEELE_ASSERT_AT(location,
-                        (pte & riscv::PTE_V) != 0 && (pte & PTE_RWX) == 0,
+                        detail::is_table(pte),
                         "vm: root entry {} for [{:#x}, {:#x}) is not a reserved table",
                         index,
                         va,
@@ -422,17 +328,12 @@ void require_reserved_root(
     }
 }
 
-// The permission bits of the leaf that maps `va` in `table`, or 0 when it is
-// not mapped.
 [[nodiscard]] uint64_t leaf_perm(riscv::PageTable* table, Vaddr va) noexcept {
-    const riscv::PageTableEntry* pte = walk<false>(table, va);
-    return pte == nullptr ? 0 : (*pte & riscv::PTE_LEAF_MASK);
+    const auto tr = detail::translate<KernelTableOps>(table, va, 0, false);
+    return tr.has_value() ? tr->perm : 0;
 }
 
-// Round [base, base + size) out to whole pages and clamp it to the direct map.
-// Returns std::nullopt when there is nothing to map. Over-covering a partial
-// page is harmless: the bytes around the range may be accessed through the same
-// page, and map_ranges() merges the result with its neighbours.
+// Round [base, base + size) out to whole pages and clamp to the direct map.
 [[nodiscard]] std::optional<phys_range> direct_range(Paddr base, uint64_t size) noexcept {
     if(size == 0 || base >= DIRECT_MAP_END) {
         return std::nullopt;
@@ -440,160 +341,187 @@ void require_reserved_root(
     if(size > DIRECT_MAP_END - base) {
         size = DIRECT_MAP_END - base;
     }
-    // The clamped end is inside the direct map, so rounding up cannot wrap and
-    // the result always covers at least one page.
     const Paddr begin = align_down(base);
     const Paddr end = align_up(range_end(base, size));
     return phys_range{begin, end - begin};
 }
 
-// Map the union of `ranges` at its direct-map alias, read/write and
-// non-executable. Firmware describes the same memory more than once and in no
-// particular order, so sort and merge first.
-void map_ranges(std::span<phys_range> ranges) noexcept {
-    const size_t merged_count = normalize_ranges(ranges);
-    for(const phys_range& merged: ranges.first(merged_count)) {
-        if(!map_pages_impl<true>(g_kernel_pagetable,
-                                 p2v(merged.base),
-                                 merged.size,
-                                 merged.base,
-                                 PTE_KERNEL_RW)) {
-            SEELE_PANIC("vm: out of memory building the kernel page tables");
-        }
+void map_direct_section(std::byte* begin,
+                        std::byte* end,
+                        uint64_t perm,
+                        detail::map_stats& stats) noexcept {
+    if(begin == end) {
+        return;
     }
-}
-
-// Map one permission group of the kernel image into `table`. linker.ld asserts
-// that every group boundary is page aligned, so the range is a whole number of
-// pages and no page is shared between two permission groups.
-//
-// The caller passes the start of the *next* group as `end`, not the group's own
-// end symbol: the linker pads each group up to the next page boundary, and that
-// padding belongs to the group before it. Ending at the group's own end would
-// leave the padding unmapped, and the next instruction fetch or data access in
-// it would fault.
-void map_image(riscv::PageTable* table, std::byte* begin, std::byte* end, uint64_t perm) noexcept {
     const Vaddr va = vaddr(begin);
-    if(!vm::map_pages(table, va, static_cast<uint64_t>(end - begin), v2p(va), perm)) {
+    const uint64_t size = static_cast<uint64_t>(end - begin);
+    if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
+                                          va,
+                                          v2p(va),
+                                          size,
+                                          perm,
+                                          detail::PageLevel::L2,
+                                          &stats)) {
         SEELE_PANIC("vm: out of memory mapping the kernel image");
     }
 }
 
-// Direct map every physical range in `list` as RW/NX.
-void map_phys_list(std::span<const phys_range> list) noexcept {
-    phys_range ranges[platform::MAX_REGIONS];
-    size_t count = 0;
-    for(const phys_range& region: list) {
-        if(const auto range = direct_range(region.base, region.size)) {
-            SEELE_ASSERT(count < platform::MAX_REGIONS,
-                         "vm: physical region count exceeds MAX_REGIONS ({})",
-                         platform::MAX_REGIONS);
-            ranges[count++] = *range;
-        }
+[[nodiscard]] std::size_t largest_buddy_chunk(uint64_t remaining) noexcept {
+    std::size_t chunk = phymem::MIN_SIZE;
+    while(chunk < phymem::MAX_SIZE && (chunk << 1) <= remaining) {
+        chunk <<= 1;
     }
-    map_ranges(std::span{ranges, count});
-}
-
-// Direct map every usable and reserved physical range firmware described.
-void map_physical_memory(const platform::MemoryMap& memory) noexcept {
-    map_phys_list(memory.usable());
-    map_phys_list(memory.reserved());
-}
-
-// Map every device MMIO window read/write and non-executable.
-void map_devices(std::span<const platform::Device> devices) noexcept {
-    phys_range ranges[platform::MAX_RESOURCES];
-    size_t count = 0;
-    for(const platform::Device& entry: devices) {
-        for(const phys_range& mmio: entry.mmios()) {
-            if(const auto range = direct_range(mmio.base, mmio.size)) {
-                SEELE_ASSERT(count < platform::MAX_RESOURCES,
-                             "vm: device MMIO count exceeds MAX_RESOURCES ({})",
-                             platform::MAX_RESOURCES);
-                ranges[count++] = *range;
-            }
-        }
-    }
-    map_ranges(std::span{ranges, count});
+    return chunk;
 }
 
 }  // namespace
 
 void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices) {
-    // Allocate and zero the single shared kernel root page table.
     phymem::UniquePage root = phymem::alloc();
     if(!root) {
         SEELE_PANIC("vm: out of memory allocating the kernel page table");
     }
-    g_kernel_pagetable = PA2PT(root.release());
-    memset(g_kernel_pagetable, 0, riscv::PGSIZE);
+    g_kernel_pagetable = PA2PT(root.release().addr);
+    memset(g_kernel_pagetable, 0, sizeof(riscv::PageTable));
+    detail::map_stats stats{};
+    g_direct_map_stats = {};
     g_stack_free_list = nullptr;
     g_stack_next_slot = 0;
 
+    // Map kernel image permission groups (W^X) and boot stacks directly first:
     //   .text                          R+X
     //   .rodata                        R
     //   .data + .init_array + .bss     R+W
-    map_image(g_kernel_pagetable,
-              linker::TEXT.start,
-              linker::RODATA.start,
-              riscv::PTE_R | riscv::PTE_X);
-    map_image(g_kernel_pagetable, linker::RODATA.start, linker::DATA.start, riscv::PTE_R);
-    map_image(g_kernel_pagetable, linker::DATA.start, linker::IMAGE.end, PTE_KERNEL_RW);
+    //   .stack                         R+W
+    map_direct_section(linker::TEXT.start,
+                       linker::RODATA.start,
+                       riscv::PTE_R | riscv::PTE_X,
+                       stats);
+    map_direct_section(linker::RODATA.start, linker::DATA.start, riscv::PTE_R, stats);
+    map_direct_section(linker::DATA.start, linker::IMAGE.end, PTE_KERNEL_RW, stats);
+    map_direct_section(linker::BOOT_STACK.start, linker::BOOT_STACK.end, PTE_KERNEL_RW, stats);
 
-    // Boot stacks stay mapped in the direct map while harts switch into idle().
-    map_image(g_kernel_pagetable, linker::BOOT_STACK.start, linker::BOOT_STACK.end, PTE_KERNEL_RW);
+    // Collect and normalize all RAM, reserved, and device MMIO ranges, then
+    // subtract the already-mapped kernel image and boot stacks so the remainder
+    // can be greedily covered with 1 GiB / 2 MiB / 4 KiB leaves.
+    constexpr size_t MAX_RAW_RANGES = 2 * platform::MAX_REGIONS + platform::MAX_RESOURCES;
+    phys_range raw_ranges[MAX_RAW_RANGES]{};
+    size_t raw_count = 0;
 
-    map_physical_memory(memory);
-    map_devices(devices);
+    auto append_ranges = [&](std::span<const phys_range> list) noexcept {
+        for(const phys_range& region: list) {
+            if(const auto clamped = direct_range(region.base, region.size)) {
+                SEELE_ASSERT(raw_count < MAX_RAW_RANGES,
+                             "vm: direct-map range count exceeds capacity ({})",
+                             MAX_RAW_RANGES);
+                raw_ranges[raw_count++] = *clamped;
+            }
+        }
+    };
+
+    append_ranges(memory.usable());
+    append_ranges(memory.reserved());
+    for(const platform::Device& entry: devices) {
+        append_ranges(entry.mmios());
+    }
+
+    const size_t merged_count = normalize_ranges(std::span{raw_ranges, raw_count});
+
+    phys_range kernel_excl[2]{};
+    size_t excl_count = 0;
+    if(linker::IMAGE.size() != 0) {
+        kernel_excl[excl_count++] =
+            phys_range{v2p(vaddr(linker::IMAGE.start)), linker::IMAGE.size()};
+    }
+    if(linker::BOOT_STACK.size() != 0) {
+        kernel_excl[excl_count++] =
+            phys_range{v2p(vaddr(linker::BOOT_STACK.start)), linker::BOOT_STACK.size()};
+    }
+    const size_t merged_excl = normalize_ranges(std::span{kernel_excl, excl_count});
+
+    constexpr size_t MAX_FINAL_RANGES = MAX_RAW_RANGES + 4;
+    phys_range final_rw[MAX_FINAL_RANGES]{};
+    const size_t final_count = subtract_ranges(std::span{raw_ranges, merged_count},
+                                               std::span{kernel_excl, merged_excl},
+                                               std::span{final_rw, MAX_FINAL_RANGES});
+
+    for(const phys_range& range: std::span{final_rw, final_count}) {
+        if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
+                                              p2v(range.base),
+                                              range.base,
+                                              range.size,
+                                              PTE_KERNEL_RW,
+                                              detail::PageLevel::L2,
+                                              &stats)) {
+            SEELE_PANIC("vm: out of memory building the kernel page tables");
+        }
+    }
+
+    g_direct_map_stats = map_stats{
+        .leaf_1g = stats.leaf_1g,
+        .leaf_2m = stats.leaf_2m,
+        .leaf_4k = stats.leaf_4k,
+        .tables_allocated = stats.tables_allocated,
+    };
 
     // Reserve empty level-1 tables for all seven heap arenas (256..262) and for
     // the shared kernel-stack window (508) so every shared root entry is final
     // when init() returns. Root entries 128..255 stay empty for per-process
     // user mappings.
     for(uint64_t index = USER_ROOT_BEGIN; index < USER_ROOT_END; ++index) {
-        SEELE_ASSERT(((*g_kernel_pagetable)[index] & riscv::PTE_V) == 0,
+        SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[index]),
                      "vm: user root entry {} is unexpectedly occupied by the direct map",
                      index);
     }
     for(uint64_t index = 0; index < HEAP_ARENA_COUNT; ++index) {
-        SEELE_ASSERT(((*g_kernel_pagetable)[PX<2>(heap_arena(index))] & riscv::PTE_V) == 0,
+        SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[detail::vpn<2>(heap_arena(index))]),
                      "vm: the direct map already uses heap arena {}",
                      index);
     }
-    SEELE_ASSERT(((*g_kernel_pagetable)[KSTACK_ROOT_INDEX] & riscv::PTE_V) == 0,
+    SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[KSTACK_ROOT_INDEX]),
                  "vm: root entry {} is already in use",
                  KSTACK_ROOT_INDEX);
 
     for(uint64_t index = 0; index < HEAP_ARENA_COUNT; ++index) {
-        reserve_empty_level1(g_kernel_pagetable, PX<2>(heap_arena(index)), "heap");
+        reserve_empty_level1(g_kernel_pagetable, detail::vpn<2>(heap_arena(index)), "heap");
     }
     reserve_empty_level1(g_kernel_pagetable, KSTACK_ROOT_INDEX, "kstack");
 
-    SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::TEXT.start)) & PTE_RWX) ==
-                     (riscv::PTE_R | riscv::PTE_X),
+    SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::TEXT.start)) &
+                  riscv::sv39::PTE_RWX) == (riscv::PTE_R | riscv::PTE_X),
                  "vm: .text is not read/execute");
     if(linker::RODATA.size() != 0) {
-        SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::RODATA.start)) & PTE_RWX) ==
-                         riscv::PTE_R,
+        SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::RODATA.start)) &
+                      riscv::sv39::PTE_RWX) == riscv::PTE_R,
                      "vm: .rodata is not read-only");
     }
-    SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::DATA.start)) & PTE_RWX) ==
-                     (riscv::PTE_R | riscv::PTE_W),
+    SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::DATA.start)) &
+                  riscv::sv39::PTE_RWX) == (riscv::PTE_R | riscv::PTE_W),
                  "vm: .data is not read/write");
 
-    LOG_INFO(
-        "vm: kernel page table at {}, shared kstack window [{}, {}), " "{} slots of {} bytes",
-        v2p(vaddr(g_kernel_pagetable)),
-        STACK_WINDOW_BASE,
-        STACK_TOP,
-        STACK_MAX_THREADS,
-        STACK_SIZE);
-    LOG_INFO("vm: heap window [{}, {})", HEAP_BASE, heap_arena(HEAP_ARENA_COUNT));
+    LOG_INFO("vm: kernel page table at {}, direct map 1G={} 2M={} 4K={} (tables={})",
+             v2p(vaddr(g_kernel_pagetable)),
+             g_direct_map_stats.leaf_1g,
+             g_direct_map_stats.leaf_2m,
+             g_direct_map_stats.leaf_4k,
+             g_direct_map_stats.tables_allocated);
+    LOG_INFO("vm: shared kstack window [{}, {}), {} slots of {} bytes; heap window [{}, {})",
+             STACK_WINDOW_BASE,
+             STACK_TOP,
+             STACK_MAX_THREADS,
+             STACK_SIZE,
+             HEAP_BASE,
+             heap_arena(HEAP_ARENA_COUNT));
 }
 
 Paddr pagetable() noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::pagetable() before init()");
     return v2p(vaddr(g_kernel_pagetable));
+}
+
+const map_stats& direct_map_stats() noexcept {
+    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::direct_map_stats() before init()");
+    return g_direct_map_stats;
 }
 
 UniqueStack alloc_stack() noexcept {
@@ -610,19 +538,53 @@ UniqueStack alloc_stack() noexcept {
         return {};
     }
 
-    const uint64_t slot = g_stack_next_slot;
-    const Vaddr base = stack_slot_base(slot);
+    // Greedily gather buddy blocks covering STACK_SIZE (single allocation when
+    // STACK_SIZE is a power-of-two <= MAX_SIZE and unfragmented, otherwise
+    // degrading down to MIN_SIZE). On physical OOM, RAII returns every block
+    // without touching page tables or consuming a slot.
+    constexpr size_t MAX_STACK_BLOCKS = STACK_SIZE / riscv::PGSIZE;
+    phymem::UniquePage blocks[MAX_STACK_BLOCKS]{};
+    size_t block_count = 0;
+    uint64_t remaining = STACK_SIZE;
 
-    for(uint64_t offset = 0; offset < STACK_SIZE; offset += riscv::PGSIZE) {
-        phymem::UniquePage page = phymem::alloc();
-        if(!page || !map_page(base + offset, std::move(page))) {
-            if(offset != 0) {
-                // Retire a partially mapped slot rather than unmapping shared
-                // pages without cross-hart TLB shootdown.
-                ++g_stack_next_slot;
+    while(remaining > 0) {
+        std::size_t chunk = largest_buddy_chunk(remaining);
+        phymem::UniquePage blk{};
+        while(chunk >= phymem::MIN_SIZE) {
+            blk = phymem::alloc(chunk);
+            if(blk) {
+                break;
             }
+            chunk >>= 1;
+        }
+        if(!blk) {
             return {};
         }
+        SEELE_ASSERT(block_count < MAX_STACK_BLOCKS, "vm::k::alloc_stack: block list overflow");
+        remaining -= blk.size();
+        blocks[block_count++] = std::move(blk);
+    }
+
+    const Vaddr base = stack_slot_base(g_stack_next_slot);
+    {
+        LockGuard pt_guard{g_kernel_pt_lock};
+        uint64_t offset = 0;
+        for(size_t i = 0; i < block_count; ++i) {
+            const uint64_t blk_size = blocks[i].size();
+            const detail::PageLevel max_level =
+                blk_size >= riscv::sv39::PGSIZE_2M ? detail::PageLevel::L1 : detail::PageLevel::L0;
+            if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
+                                                  base + offset,
+                                                  blocks[i].get(),
+                                                  blk_size,
+                                                  PTE_KERNEL_RW,
+                                                  max_level)) {
+                SEELE_PANIC("vm::k::alloc_stack: out of memory mapping kernel stack page tables");
+            }
+            (void)blocks[i].release();
+            offset += blk_size;
+        }
+        flush_local_tlb(base, STACK_SIZE, riscv::PGSIZE);
     }
 
     ++g_stack_next_slot;
@@ -653,58 +615,55 @@ void StackDeleter::operator() (Vaddr base) const noexcept {
     g_stack_free_list = node;
 }
 
-bool map_page(Vaddr va, phymem::UniquePage page) noexcept {
-    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::map_page() before init()");
-    SEELE_ASSERT(static_cast<bool>(page), "vm::k::map_page() with empty page");
+void map(Vaddr va, phymem::UniquePage block) noexcept {
+    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::map() before init()");
+    SEELE_ASSERT(static_cast<bool>(block), "vm::k::map() with empty block");
 
-    // Runtime shared mappings must stay below the root entries init() reserved:
-    // creating or re-pointing one here would leave every process root table
-    // that copied it stale.
-    require_reserved_root(va, riscv::PGSIZE);
+    const Paddr pa = block.get();
+    const uint64_t size = block.size();
+    require_reserved_root(va, size);
+    SEELE_ASSERT(range_fits(pa, size) && range_end(pa, size) <= DIRECT_MAP_END,
+                 "vm::k::map: [{:#x}, +{:#x}) is outside the direct map",
+                 pa,
+                 size);
 
-    // Other harts grow shared subtrees concurrently, and the levels below each
-    // reserved entry are shared with every process root table: walk()'s
-    // allocate-and-link step must stay serialized.
+    const detail::PageLevel max_level =
+        size >= riscv::sv39::PGSIZE_2M ? detail::PageLevel::L1 : detail::PageLevel::L0;
+    const uint64_t leaf_step =
+        (max_level == detail::PageLevel::L1 &&
+         ((to_uint64(va) | to_uint64(pa)) & (riscv::sv39::PGSIZE_2M - 1)) == 0)
+            ? riscv::sv39::PGSIZE_2M
+            : riscv::PGSIZE;
+
     LockGuard guard{g_kernel_pt_lock};
-    if(!vm::map_pages(g_kernel_pagetable, va, riscv::PGSIZE, page.get(), PTE_KERNEL_RW)) {
-        // `guard` unlocks before parameter `page` drops and returns to phymem.
-        return false;
+    if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
+                                          va,
+                                          pa,
+                                          size,
+                                          PTE_KERNEL_RW,
+                                          max_level)) {
+        SEELE_PANIC("vm::k::map: out of memory mapping kernel page tables");
     }
-
-    (void)page.release();
-
-    // Flush this hart's TLB so it sees the mapping; the kernel has no TLB
-    // shootdown.
-    riscv::sfence_vma();
-    return true;
+    (void)block.release();
+    flush_local_tlb(va, size, leaf_step);
 }
 
-namespace {
-
-[[nodiscard]] constexpr bool is_canonical_sv39(Vaddr va) noexcept {
-    const uint64_t raw = to_uint64(va);
-    return static_cast<uint64_t>((static_cast<int64_t>(raw << 25)) >> 25) == raw;
-}
-
-}  // namespace
-
-std::optional<Paddr> translate(Vaddr va, uint64_t required_perm) noexcept {
+std::optional<Translation> translate(Vaddr va, uint64_t required_perm) noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::translate() before init()");
-    if(!is_canonical_sv39(va) || vm::u::contains(va, 1)) {
+    if(!detail::is_canonical(va) || vm::u::contains(va, 1)) {
         return std::nullopt;
     }
 
+    // Direct-map root entries 0..127 are frozen after init(), so translating
+    // them needs no page-table lock.
+    if(detail::vpn<2>(va) < DIRECT_MAP_ROOT_COUNT) {
+        return to_public_translation(
+            detail::translate<KernelTableOps>(g_kernel_pagetable, va, required_perm, false));
+    }
+
     LockGuard guard{g_kernel_pt_lock};
-    const riscv::PageTableEntry* const pte = walk<false>(g_kernel_pagetable, va);
-    if(pte == nullptr) {
-        return std::nullopt;
-    }
-    const uint64_t entry = *pte;
-    const uint64_t needed = riscv::PTE_V | required_perm;
-    if((entry & needed) != needed || (entry & riscv::PTE_U) != 0) {
-        return std::nullopt;
-    }
-    return PTE2PA(entry) + (to_uint64(va) & riscv::PGOFFSET_MASK);
+    return to_public_translation(
+        detail::translate<KernelTableOps>(g_kernel_pagetable, va, required_perm, false));
 }
 
 }  // namespace k
@@ -727,33 +686,37 @@ void
 
 }  // namespace
 
-bool map_page(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept {
+bool map(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept {
     require_process_root(root_pa);
-    SEELE_ASSERT(static_cast<bool>(page), "vm::u::map_page() with empty page");
+    SEELE_ASSERT(static_cast<bool>(page), "vm::u::map() with empty page");
+    SEELE_ASSERT(page.size() == riscv::PGSIZE,
+                 "vm::u::map: expected 4 KiB page, got {} bytes",
+                 page.size());
     SEELE_ASSERT(contains(va, riscv::PGSIZE),
-                 "vm::u::map_page: [{}, +{:#x}) is outside user space",
+                 "vm::u::map: [{}, +{:#x}) is outside user space",
                  va,
                  riscv::PGSIZE);
-    if(!vm::map_pages(PA2PT(root_pa), va, riscv::PGSIZE, page.get(), perm | riscv::PTE_U)) {
+    SEELE_ASSERT(range_contains(k::DIRECT_MAP_BASE, k::DIRECT_MAP_END, page.get()),
+                 "vm::u::map: {:#x} is outside the direct map",
+                 page.get());
+    if(!detail::map_range<KernelTableOps>(PA2PT(root_pa),
+                                          va,
+                                          page.get(),
+                                          riscv::PGSIZE,
+                                          perm | riscv::PTE_U,
+                                          detail::PageLevel::L0)) {
         return false;
     }
     (void)page.release();
     return true;
 }
 
-std::optional<Paddr> translate(Paddr root_pa, Vaddr va, uint64_t required_perm) noexcept {
+std::optional<Translation> translate(Paddr root_pa, Vaddr va, uint64_t required_perm) noexcept {
     if(!range_contains(BASE, TOP, va)) {
         return std::nullopt;
     }
-    const riscv::PageTableEntry* const pte = walk<false>(PA2PT(root_pa), va);
-    if(pte == nullptr) {
-        return std::nullopt;
-    }
-    const uint64_t needed = riscv::PTE_V | riscv::PTE_U | required_perm;
-    if((*pte & needed) != needed) {
-        return std::nullopt;
-    }
-    return PTE2PA(*pte) + (to_uint64(va) & riscv::PGOFFSET_MASK);
+    return to_public_translation(
+        detail::translate<KernelTableOps>(PA2PT(root_pa), va, required_perm, true));
 }
 
 bool is_mapped(Paddr root_pa, Vaddr va, size_t size, uint64_t required_perm) noexcept {
@@ -763,12 +726,11 @@ bool is_mapped(Paddr root_pa, Vaddr va, size_t size, uint64_t required_perm) noe
     size_t done = 0;
     while(done < size) {
         const Vaddr cur = va + done;
-        if(!translate(root_pa, cur, required_perm).has_value()) {
+        const std::optional<Translation> tr = translate(root_pa, cur, required_perm);
+        if(!tr.has_value()) {
             return false;
         }
-        const uint64_t page_off = to_uint64(cur) & riscv::PGOFFSET_MASK;
-        const size_t step = riscv::PGSIZE - page_off;
-        done += (size - done < step) ? (size - done) : step;
+        done += std::min(size - done, static_cast<size_t>(tr->remaining()));
     }
     return true;
 }
@@ -777,38 +739,38 @@ void destroy_mappings(Paddr root_pa) noexcept {
     require_process_root(root_pa);
 
     riscv::PageTable* const root = PA2PT(root_pa);
-    constexpr size_t ENTRIES_PER_TABLE = riscv::PGSIZE / sizeof(riscv::PageTableEntry);
+    constexpr size_t ENTRIES_PER_TABLE = riscv::sv39::ENTRIES_PER_TABLE;
 
     for(uint64_t l2 = USER_ROOT_BEGIN; l2 < USER_ROOT_END; ++l2) {
         const riscv::PageTableEntry l2_pte = (*root)[l2];
-        if((l2_pte & riscv::PTE_V) == 0) {
+        if(!detail::is_valid(l2_pte)) {
             continue;
         }
-        SEELE_ASSERT((l2_pte & PTE_RWX) == 0, "vm::u::destroy_mappings: superpage at l2 {}", l2);
-        const Paddr l1_pa = PTE2PA(l2_pte);
+        SEELE_ASSERT(detail::is_table(l2_pte), "vm::u::destroy_mappings: superpage at l2 {}", l2);
+        const Paddr l1_pa = detail::pte_to_pa(l2_pte);
         riscv::PageTable* const l1_table = PA2PT(l1_pa);
 
         for(size_t l1 = 0; l1 < ENTRIES_PER_TABLE; ++l1) {
             const riscv::PageTableEntry l1_pte = (*l1_table)[l1];
-            if((l1_pte & riscv::PTE_V) == 0) {
+            if(!detail::is_valid(l1_pte)) {
                 continue;
             }
-            SEELE_ASSERT((l1_pte & PTE_RWX) == 0,
+            SEELE_ASSERT(detail::is_table(l1_pte),
                          "vm::u::destroy_mappings: superpage at l1 {}",
                          l1);
-            const Paddr l0_pa = PTE2PA(l1_pte);
+            const Paddr l0_pa = detail::pte_to_pa(l1_pte);
             riscv::PageTable* const l0_table = PA2PT(l0_pa);
 
             for(size_t l0 = 0; l0 < ENTRIES_PER_TABLE; ++l0) {
                 const riscv::PageTableEntry leaf = (*l0_table)[l0];
-                if((leaf & riscv::PTE_V) == 0) {
+                if(!detail::is_valid(leaf)) {
                     continue;
                 }
-                phymem::free(PTE2PA(leaf));
+                phymem::free(phymem::PageBlock{detail::pte_to_pa(leaf), riscv::PGSIZE});
             }
-            phymem::free(l0_pa);
+            phymem::free(phymem::PageBlock{l0_pa, riscv::PGSIZE});
         }
-        phymem::free(l1_pa);
+        phymem::free(phymem::PageBlock{l1_pa, riscv::PGSIZE});
         (*root)[l2] = 0;
     }
 }

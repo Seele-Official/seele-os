@@ -210,15 +210,14 @@ private:
         std::size_t gathered = 0;
         while(gathered < remaining) {
             const Vaddr cur_va = base_va + gathered;
-            const std::size_t page_off = to_uint64(cur_va) & riscv::PGOFFSET_MASK;
-            std::size_t step = std::min(remaining - gathered, riscv::PGSIZE - page_off);
-            step = std::min(step, static_cast<std::size_t>(m_max_seg_bytes));
-
-            const auto pa = vm::k::translate(cur_va, required_perm);
-            SEELE_ASSERT(pa.has_value(),
+            const auto tr = vm::k::translate(cur_va, required_perm);
+            SEELE_ASSERT(tr.has_value(),
                          "virtio-blk: DMA buffer {:#x} is not mapped with required permissions",
                          cur_va);
-            const uint64_t phys = to_uint64(*pa);
+            std::size_t step =
+                std::min(remaining - gathered, static_cast<std::size_t>(tr->remaining()));
+            step = std::min(step, static_cast<std::size_t>(m_max_seg_bytes));
+            const uint64_t phys = to_uint64(tr->pa);
 
             if(seg_count > 0 &&
                out_segs[seg_count - 1].addr + out_segs[seg_count - 1].len == phys &&

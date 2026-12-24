@@ -113,13 +113,7 @@ constinit freelist g_lists[heap::CLASS_COUNT];
     }
 
     const Vaddr va = vm::k::heap_arena(index) + list.mapped_bytes;
-    if(!vm::k::map_page(va, std::move(page))) {
-        // Nothing was mapped, so `page` was already returned to phymem. (The
-        // page-table pages a half-finished walk may have allocated stay lost;
-        // that is the existing map_pages() boundary, and it only happens when
-        // phymem is already failing.)
-        return false;
-    }
+    vm::k::map(va, std::move(page));
     list.mapped_bytes += riscv::PGSIZE;
 
     // Every class size divides PGSIZE, so the page becomes exactly

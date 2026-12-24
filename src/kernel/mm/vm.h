@@ -15,9 +15,9 @@
 // Sv39 virtual memory layout, page-table operations, and cross-space copies.
 //
 //   - Direct map (root entries 0..127): identity-mapped image, RAM, and MMIO
-//     (see namespace `vm::k`).
-//   - Per-process user space (root entries 128..255): private U-mode mappings
-//     (see namespace `vm::u`).
+//     using greedy 1 GiB / 2 MiB / 4 KiB leaves (see namespace `vm::k`).
+//   - Per-process user space (root entries 128..255): private U-mode 4 KiB
+//     mappings (see namespace `vm::u`).
 //   - Heap window (root entries 256..262): seven 1 GiB arenas, grown on demand
 //     (see namespace `vm::k`).
 //   - Shared kernel-stack window (root entry 508): 1 GiB arena of guarded
@@ -31,8 +31,26 @@
 // keeping entries 128..255 private and zero-initialized.
 namespace vm {
 
-// One canonical half of Sv39 (256 GiB, root entries 0..255).
-constexpr uint64_t SV39_HALF_SIZE = 1ull << 38;
+// Result of translating a virtual byte address through an Sv39 page table.
+struct Translation {
+    Paddr pa = null_paddr();
+    uint64_t page_size = 0;
+    uint64_t perm = 0;
+
+    // Bytes remaining from `pa` to the end of the translated leaf page.
+    [[nodiscard]] constexpr uint64_t remaining() const noexcept {
+        return page_size - (to_uint64(pa) & (page_size - 1));
+    }
+
+    [[nodiscard]] constexpr bool operator== (const Translation&) const noexcept = default;
+};
+
+struct map_stats {
+    size_t leaf_1g = 0;
+    size_t leaf_2m = 0;
+    size_t leaf_4k = 0;
+    size_t tables_allocated = 0;
+};
 
 // Encode the Sv39 `satp` CSR value for root page table `pagetable`.
 [[nodiscard]] constexpr uint64_t make_satp(Paddr pagetable) noexcept {
@@ -62,18 +80,6 @@ static_assert(sizeof(UniquePageTable) == sizeof(Paddr));
 // user entries 128..255. Returns an owning handle to an inactive root table;
 // panics on OOM.
 [[nodiscard]] UniquePageTable create_process_pagetable() noexcept;
-
-// Low-level Sv39 mapper: map [va, va + size) onto [pa, pa + size) with `perm`
-// (PTE_R/W/X/U; PTE_V added here), allocating missing intermediate tables from
-// phymem. Panics if misaligned, invalid `perm`, or any page is already mapped.
-// Returns false on page-table OOM, leaving earlier pages mapped. Caller owns
-// locking, A/D bits, and `sfence.vma`; runtime kernel mappings must go through
-// `vm::k::map_page()` instead.
-[[nodiscard]] bool map_pages(riscv::PageTable* pagetable,
-                             Vaddr va,
-                             uint64_t size,
-                             Paddr pa,
-                             uint64_t perm) noexcept;
 
 // Cross-privilege copy helpers translate through the process page table and
 // copy via the kernel direct map rather than setting sstatus.SUM, so accidental
@@ -114,7 +120,7 @@ constexpr Paddr DIRECT_MAP_END = paddr(DIRECT_MAP_SIZE);
 // bytes above an unmapped STACK_GUARD_SIZE guard page, giving every thread a
 // globally unique kernel stack address across all harts and processes.
 constexpr Vaddr STACK_WINDOW_BASE = vaddr(0xffff'ffff'0000'0000ull);
-constexpr uint64_t STACK_WINDOW_SIZE = 1ull << 30;
+constexpr uint64_t STACK_WINDOW_SIZE = riscv::sv39::PGSIZE_1G;
 
 #ifndef SEELE_KSTACK_SIZE
 #error "SEELE_KSTACK_SIZE is not defined: build the kernel through CMake (see CMakeLists.txt)"
@@ -142,9 +148,9 @@ constexpr Vaddr STACK_BASE = STACK_TOP - STACK_SIZE;
 // Kernel heap window at the start of Sv39's high canonical half: one 1 GiB
 // level-2 entry per heap size class (matching heap::CLASS_COUNT), mapped on
 // demand so free() can derive the class directly from the address.
-constexpr Vaddr HEAP_BASE = vaddr(~(SV39_HALF_SIZE - 1));
-constexpr uint64_t HEAP_ARENA_SIZE = 1ull << 30;  // one Sv39 level-2 entry
-constexpr uint64_t HEAP_ARENA_COUNT = 7;          // 16, 32, 64, 128, 256, 512, 1024
+constexpr Vaddr HEAP_BASE = vaddr(~(riscv::sv39::HALF_SIZE - 1));
+constexpr uint64_t HEAP_ARENA_SIZE = riscv::sv39::PGSIZE_1G;  // one Sv39 level-2 entry
+constexpr uint64_t HEAP_ARENA_COUNT = 7;                      // 16, 32, 64, 128, 256, 512, 1024
 
 // Base address of heap arena `index` (index == HEAP_ARENA_COUNT gives the end).
 [[nodiscard]] constexpr Vaddr heap_arena(uint64_t index) noexcept {
@@ -152,16 +158,21 @@ constexpr uint64_t HEAP_ARENA_COUNT = 7;          // 16, 32, 64, 128, 256, 512, 
 }
 
 // Build the shared kernel root page table once on the boot hart after
-// phymem::init(), while paging is still off. Maps the kernel image (W^X), boot
-// stacks, RAM, and device MMIO, then reserves empty level-1 tables for all heap
-// arenas and the shared kernel-stack window so shared root entries freeze on
-// return. Panics on OOM.
+// phymem::init(), while paging is still off. Maps the kernel image (W^X) and
+// boot stacks, subtracts them from the normalized RAM/reserved/MMIO union,
+// greedily maps the remainder using 1 GiB / 2 MiB / 4 KiB leaves, and reserves
+// empty level-1 tables for all heap arenas and the shared kernel-stack window
+// so shared root entries freeze on return. Panics on OOM.
 void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices);
 
 // Physical address of the shared kernel root page table built by `init()`.
 // Serves directly as the system process's page table and as the parent template
 // copied by `vm::create_process_pagetable()`.
 [[nodiscard]] Paddr pagetable() noexcept;
+
+// Leaf and intermediate-table statistics recorded while building the direct map
+// in `vm::k::init()`.
+[[nodiscard]] const map_stats& direct_map_stats() noexcept;
 
 struct StackDeleter {
     // Returns a mapped slot base to the free list without unmapping its pages
@@ -174,26 +185,29 @@ static_assert(sizeof(UniqueStack) == sizeof(Vaddr));
 
 // Allocate or recycle a guarded `STACK_SIZE` kernel stack slot in the shared
 // root-508 window, returning an owning handle to its lowest mapped byte
-// (`base`; stack top is `base + STACK_SIZE`). Requires `vm::enable()` on the
-// calling hart; safe to call concurrently across harts. Returns an empty handle
-// on OOM or slot exhaustion.
+// (`base`; stack top is `base + STACK_SIZE`). Allocates backing physical memory
+// greedily from buddy (degrading to smaller blocks on fragmentation or
+// non-power-of-two `STACK_SIZE`) and maps the slot under one page-table lock
+// acquisition and TLB flush. Requires `vm::enable()` on the calling hart; safe
+// to call concurrently across harts. Returns an empty handle on physical OOM or
+// slot exhaustion; panics on kernel page-table OOM.
 [[nodiscard]] UniqueStack alloc_stack() noexcept;
 
-// Runtime RW/NX mapping of one 4 KiB physical page into a pre-reserved kernel
-// root subtree (used by mm/heap.cc and `alloc_stack()`), serialized by the
-// kernel page-table lock with local sfence.vma. `va` must be page aligned and
-// unmapped under reserved root entries; `page` must be non-empty and inside the
-// direct map. Takes ownership of `page`; on page-table OOM, returns `false` and
-// automatically returns `page` to `phymem` (intermediate tables allocated so
-// far remain linked).
-[[nodiscard]] bool map_page(Vaddr va, phymem::UniquePage page) noexcept;
+// Runtime RW/NX mapping of a `phymem::UniquePage` block (4 KiB or larger; uses
+// 2 MiB leaves when size and alignment permit) into a pre-reserved kernel root
+// subtree (used by mm/heap.cc and runtime kernel mappings), serialized by the
+// kernel page-table lock with local TLB flush. Takes ownership of `block`;
+// panics on invalid range or kernel page-table OOM.
+void map(Vaddr va, phymem::UniquePage block) noexcept;
 
 // Translate a kernel virtual byte address in the shared kernel page table
 // (direct map, heap arenas, or shared kernel-stack window), requiring a valid
-// supervisor leaf (`PTE_V | required_perm`, with `PTE_U == 0`). Returns
-// std::nullopt for non-canonical addresses, user addresses, unmapped pages, or
-// missing permission bits. Safe to call concurrently with heap/kstack growth.
-[[nodiscard]] std::optional<Paddr> translate(Vaddr va, uint64_t required_perm) noexcept;
+// supervisor leaf (`PTE_V | required_perm`, with `PTE_U == 0`). Frozen
+// direct-map entries (root 0..127) take a lock-free fast path; dynamic high
+// subtrees acquire the kernel page-table lock. Returns `std::nullopt` for
+// non-canonical addresses, user addresses, unmapped pages, or missing
+// permission bits.
+[[nodiscard]] std::optional<Translation> translate(Vaddr va, uint64_t required_perm) noexcept;
 
 }  // namespace k
 
@@ -223,18 +237,17 @@ constexpr Vaddr LOAD_LIMIT = STACK_BASE - STACK_GUARD_SIZE;
 
 // Map one 4 KiB page `va` -> `page` into a private user process root table with
 // `perm | PTE_U`. Panics if `root_pa` is the kernel root, misaligned, out of
-// [BASE, TOP), already mapped, or `page` is empty. Takes ownership of `page`
-// (reclaimed later by `destroy_mappings()`); on page-table OOM, returns `false`
-// and automatically returns `page` to `phymem`.
-[[nodiscard]] bool
-    map_page(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept;
+// [BASE, TOP), already mapped, empty, or `page.size() != riscv::PGSIZE`. Takes
+// ownership of `page` (reclaimed later by `destroy_mappings()`); on page-table
+// OOM, returns `false` and automatically returns `page` to `phymem`.
+[[nodiscard]] bool map(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexcept;
 
 // Translate a user virtual byte address in `root_pa`, requiring a valid leaf
-// with `PTE_U | required_perm`. Returns std::nullopt if out of range, unmapped,
-// or missing any required permission bit.
-[[nodiscard]] std::optional<Paddr> translate(Paddr root_pa,
-                                             Vaddr va,
-                                             uint64_t required_perm) noexcept;
+// with `PTE_U | required_perm`. Returns `std::nullopt` if out of range,
+// unmapped, or missing any required permission bit.
+[[nodiscard]] std::optional<Translation> translate(Paddr root_pa,
+                                                   Vaddr va,
+                                                   uint64_t required_perm) noexcept;
 
 // Verify that every page covering [va, va + size) is inside user space and
 // mapped with `PTE_U | required_perm`.

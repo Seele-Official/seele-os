@@ -60,17 +60,17 @@ secondary 完成 M-mode 交接后 acquire 等待 `g_started`，随后直接启�
 
 ## 虚拟地址空间布局（Sv39）
 
-内核采用 4 KiB 页 Sv39（不支持 superpage），恒等 direct map（`PAGE_OFFSET = 0`）；`vm::k::p2v()` / `v2p()` 仅限 direct-map 区间，不得用于用户地址、高位堆或内核栈。细节见 [vm.h](../src/kernel/mm/vm.h)、[kalloc.h](../src/kernel/mm/kalloc.h) 与 [heap.h](../src/kernel/mm/heap.h)。
+内核采用 Sv39（direct map 贪心使用 1 GiB / 2 MiB / 4 KiB 大页，用户态 `vm::u` 保持 4 KiB 页），恒等 direct map（`PAGE_OFFSET = 0`）；`vm::k::p2v()` / `v2p()` 仅限 direct-map 区间，不得用于用户地址、高位堆或内核栈。核心 Sv39 算法抽离在 [sv39.h](../src/kernel/mm/sv39.h)，其余细节见 [vm.h](../src/kernel/mm/vm.h)、[kalloc.h](../src/kernel/mm/kalloc.h) 与 [heap.h](../src/kernel/mm/heap.h)。
 
-| Sv39 根项        | 范围与用途                                                                                              |
-| ---------------- | ------------------------------------------------------------------------------------------------------- |
-| 0–127            | direct-map 窗口 `[0, 128 GiB)`：内核镜像（按段分权）、RAM、保留区与设备 MMIO                            |
-| 128–255          | 进程私有用户虚拟空间 `[0x0000_0020_0000_0000, 0x0000_0040_0000_0000)`（128 GiB，`PTE_U=1`，每进程独立） |
-| 256–262          | 共享内核堆（`HEAP_BASE`）：7 个 1 GiB 小对象 arena，每大小类别一个，按页增长                            |
-| 263–507、509–511 | 保留未用                                                                                                |
-| 508              | 共享线程内核栈窗口（`STACK_WINDOW_BASE`，1 GiB）：每线程独占全局唯一带 guard 页的栈槽                   |
+| Sv39 根项        | 范围与用途                                                                                                     |
+| ---------------- | -------------------------------------------------------------------------------------------------------------- |
+| 0–127            | direct-map 窗口 `[0, 128 GiB)`：内核镜像（按段分权 W^X），以及减去镜像与启动栈后贪心大页映射的 RAM/保留区/MMIO |
+| 128–255          | 进程私有用户虚拟空间 `[0x0000_0020_0000_0000, 0x0000_0040_0000_0000)`（128 GiB，`PTE_U=1`，4 KiB 页）          |
+| 256–262          | 共享内核堆（`HEAP_BASE`）：7 个 1 GiB 小对象 arena，每大小类别一个，按页增长                                   |
+| 263–507、509–511 | 保留未用                                                                                                       |
+| 508              | 共享线程内核栈窗口（`STACK_WINDOW_BASE`，1 GiB）：每线程独占全局唯一带 guard 页的栈槽                          |
 
-**根页表冻结规则**：`vm::k::init()` 为根项 256–262 与 508 预建共享 level-1 表后冻结所有共享内核根项（0–127、256–262、508）。用户进程通过 `vm::create_process_pagetable()` 原样复制共享根项并独享 128–255；运行期堆与内核栈扩展仅写入共享子树下级页表，避免跨进程同步根项。
+**根页表冻结规则**：`vm::k::init()` 构建 direct map（根项 0–127，允许 1 GiB 叶表项）并为根项 256–262 与 508 预建共享 level-1 表后冻结所有共享内核根项。用户进程通过 `vm::create_process_pagetable()` 原样复制共享根项并独享 128–255；运行期堆与内核栈扩展仅写入共享子树下级页表，避免跨进程同步根项。`vm::k::translate()` 对冻结的 direct-map 根项（0–127）走无锁快路径，仅对高位动态子树加 `g_kernel_pt_lock`。
 
 ## 核心设计取舍
 
@@ -102,7 +102,7 @@ secondary 完成 M-mode 交接后 acquire 等待 `g_started`，随后直接启�
 以下为当前演进阶段的明确边界（非疏漏）：
 
 - **硬件与中断**：仅面向 QEMU `virt`，boot hart 固定为硬件 hart 0；PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁；VirtIO 仅实现现代 MMIO v2 与 `virtio-blk`（`DeviceID == 2`）原始块设备驱动，其余空槽或未支持 `DeviceID` 标记为 `Status::Absent`，尚无块缓存、分区表或持久化磁盘文件系统。
-- **内存管理**：无跨 hart TLB shootdown、无按需分页、无栈溢出恢复；内核堆仅支持 ≤ 1024 字节且不归还数据页，物理页分配器无引用计数或重复释放检测。
+- **内存管理**：无跨 hart TLB shootdown、无按需分页、无栈溢出恢复；内核堆仅支持 ≤ 1024 字节且不归还数据页，物理页分配器（buddy）仅维护 `is_free` 位图，经 `phymem::UniquePage` / `PageBlock { addr, size }` 显式携带块大小并支持重复释放与对齐校验，无引用计数。
 - **进程与调度**：支持多用户线程、基于 trap 边界的协同退出、`Uninterruptible` / `Killable` / `Interruptible` 睡眠与阻塞打断（覆盖 `WaitQueue`、`Mutex`、`Semaphore`、`Latch`、`Process::wait_*` 与 `dev::CharDevice`/`Ns16550`），以及基于每进程句柄表的最小控制台 I/O、进程/线程管理与关机系统调用（完整列表见 [syscall_table.h](../src/uapi/syscall_table.h)）；尚无 POSIX 信号、睡眠超时、统一流/文件句柄表、命令行 `argv` 传参、`fork`/`exec`、优先级、跨 hart 调度迁移或唤醒 IPI；上下文切换不保存/恢复浮点寄存器。
 - **文件系统（VFS）**：已实现 9P 风格对称 VFS（`Filesystem`、`OwnedFid`、`Chan`、`OpenFile`、`Namespace`）与内存后端 `MemFs`，已通过宿主机 `test-host` 验证并编译链接进内核；尚未接入 `Process`/`HandleTable`/系统调用，亦未实现 union mount（当前仅支持 `MountFlags::Replace`）、设备/内核虚拟文件系统、持久化磁盘文件系统、符号链接/硬链接或路径权限鉴权。
 - **设备与诊断**：平台表与驱动 arena 为固定容量，不支持设备卸载或热插拔；日志级别仅支持编译期过滤（`SEELE_LOG_LEVEL`），无运行期调整；默认构建 panic 后仅停住当前 hart（无内核转储或跨特权级用户栈回溯）。

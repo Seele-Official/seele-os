@@ -11,9 +11,11 @@ add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/memfs.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/namespace.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/open_file.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/mm/buddy.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/proc/elf_format.cc"
     addr_test.cc
     block_device_test.cc
+    buddy_test.cc
     elf_test.cc
     fdt_test.cc
     fixed_string_test.cc
@@ -24,6 +26,7 @@ add_executable(seele_host_tests
     ref_ptr_test.cc
     reflection_test.cc
     result_test.cc
+    sv39_test.cc
     unique_ptr_test.cc
     unique_resource_test.cc
     virtqueue_test.cc

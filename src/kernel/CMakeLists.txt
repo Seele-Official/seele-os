@@ -42,6 +42,7 @@ add_executable(kernel
     drivers/virtio/virtqueue.cc
     drivers/virtio/mmio.cc
     drivers/virtio/blk.cc
+    mm/buddy.cc
     mm/kalloc.cc
     mm/heap.cc
     mm/vm.cc

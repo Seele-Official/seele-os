@@ -175,11 +175,11 @@ template <typename Pred>
     memset(to_pointer<void>(vm::k::p2v(stack_pa.get())), 0, riscv::PGSIZE);
     memcpy(code_dst, code.data(), code.size_bytes());
 
-    if(!vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X) ||
-       !vm::u::map_page(pt.get(),
-                        TEST_STACK_PAGE_VA,
-                        std::move(stack_pa),
-                        riscv::PTE_R | riscv::PTE_W)) {
+    if(!vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X) ||
+       !vm::u::map(pt.get(),
+                   TEST_STACK_PAGE_VA,
+                   std::move(stack_pa),
+                   riscv::PTE_R | riscv::PTE_W)) {
         return {};
     }
 
@@ -597,17 +597,15 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     KTEST_ASSERT(p.count * 4 <= static_cast<size_t>(WORKER_CODE_OFF));
 
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 TEST_STACK_PAGE_VA,
-                                 std::move(stack_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 WORKER_STACK_PAGE_VA,
-                                 std::move(worker_stack_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
+        vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(
+        vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map(pt.get(),
+                            WORKER_STACK_PAGE_VA,
+                            std::move(worker_stack_pa),
+                            riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
     proc::ProcessHandle uproc = proc::create_process(std::move(pt), "syscall_test");
@@ -727,13 +725,11 @@ KTEST_CASE(user, umode_syscalls_and_exit) {
     memcpy(code_dst, prog, sizeof(prog));
 
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 TEST_STACK_PAGE_VA,
-                                 std::move(stack_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
+        vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(
+        vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
     proc::ProcessHandle uproc = proc::create_process(std::move(pt));
@@ -940,13 +936,11 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
     p.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 TEST_STACK_PAGE_VA,
-                                 std::move(stack_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
+        vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(
+        vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
     proc::ProcessHandle waiter = proc::create_process(std::move(pt), "waiter");
@@ -1009,13 +1003,11 @@ KTEST_CASE(user, read_interrupted_by_kill) {
     p.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 TEST_STACK_PAGE_VA,
-                                 std::move(stack_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
+        vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(
+        vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
     proc::ProcessHandle reader = proc::create_process(std::move(pt), "reader");
@@ -1081,17 +1073,15 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
     exiter_prog.syscall(uapi::sys::EXIT_GROUP);
 
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
     KTEST_ASSERT(
-        vm::u::map_page(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 TEST_STACK_PAGE_VA,
-                                 std::move(stack1_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 STACK2_PAGE_VA,
-                                 std::move(stack2_pa),
-                                 riscv::PTE_R | riscv::PTE_W));
+        vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map(pt.get(),
+                            TEST_STACK_PAGE_VA,
+                            std::move(stack1_pa),
+                            riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(
+        vm::u::map(pt.get(), STACK2_PAGE_VA, std::move(stack2_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
     proc::ProcessHandle uproc = proc::create_process(std::move(pt), "mt_read_exit");
@@ -1167,18 +1157,14 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         p.li_small(A0, 0);
         p.syscall(uapi::sys::EXIT_GROUP);
 
-        KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                     TEST_CODE_VA,
-                                     std::move(code_pa),
-                                     riscv::PTE_R | riscv::PTE_X));
-        KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                     TEST_DATA_VA,
-                                     std::move(data_pa),
-                                     riscv::PTE_R | riscv::PTE_W));
-        KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                     TEST_STACK_PAGE_VA,
-                                     std::move(stack_pa),
-                                     riscv::PTE_R | riscv::PTE_W));
+        KTEST_ASSERT(
+            vm::u::map(pt.get(), TEST_CODE_VA, std::move(code_pa), riscv::PTE_R | riscv::PTE_X));
+        KTEST_ASSERT(
+            vm::u::map(pt.get(), TEST_DATA_VA, std::move(data_pa), riscv::PTE_R | riscv::PTE_W));
+        KTEST_ASSERT(vm::u::map(pt.get(),
+                                TEST_STACK_PAGE_VA,
+                                std::move(stack_pa),
+                                riscv::PTE_R | riscv::PTE_W));
         riscv::fence_i();
 
         waiter_holder = proc::create_process(std::move(pt), "smp_waiter");

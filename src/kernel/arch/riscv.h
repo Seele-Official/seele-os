@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "util/static_str.h"
@@ -16,18 +17,16 @@ using PageTable = PageTableEntry[PGSIZE / sizeof(PageTableEntry)];
 
 // PTE flag bits. A leaf entry (one with any of R/W/X set) needs at least one of
 // R/W/X, W implies R, and hardware or software sets A/D. Sv39 can update A/D in
-// hardware (menvcfg.ADUE), so a mapper may pass them explicitly instead. Bit 5
-// is reserved in Sv39 and must stay zero.
+// hardware (menvcfg.ADUE), so a mapper may pass them explicitly instead.
 //
 //   V[0]  valid: the entry is present
 //   R[1]  readable
 //   W[2]  writable (implies R)
 //   X[3]  executable
 //   U[4]  accessible from U-mode
+//   G[5]  global mapping (unused by this kernel; must remain zero)
 //   A[6]  accessed by a translation (read, write or execute)
 //   D[7]  dirtied by a store
-//
-// Bit 5 is reserved in Sv39 and must stay zero.
 constexpr uint64_t PTE_V = 0b1ull << 0;
 constexpr uint64_t PTE_R = 0b1ull << 1;
 constexpr uint64_t PTE_W = 0b1ull << 2;
@@ -43,9 +42,27 @@ constexpr uint64_t PTE_D = 0b1ull << 7;
 constexpr uint64_t PTE_PPN_MASK = (0b1ull << 44) - 1;
 
 // PTE_LEAF_MASK: every permission/status bit above, i.e. what a leaf may carry
-// in addition to V. Bits outside the mask are reserved and must be zero in a
-// PTE.
+// in addition to V. Bits outside the mask (including G[5]) must be zero in a
+// leaf PTE emitted by this kernel.
 constexpr uint64_t PTE_LEAF_MASK = PTE_R | PTE_W | PTE_X | PTE_U | PTE_A | PTE_D;
+
+// Sv39 paging geometry and leaf permission masks. Base 4 KiB page constants
+// (PGSIZE/PGSHIFT/PGOFFSET_MASK) and PTE_* bit definitions live in `riscv::`
+// above for shared use across subsystems.
+namespace sv39 {
+
+constexpr uint64_t PGSIZE_2M = 1ull << 21;
+constexpr uint64_t PGSIZE_1G = 1ull << 30;
+constexpr size_t LEVELS = 3;
+constexpr uint64_t VPN_BITS = 9;
+constexpr uint64_t VPN_MASK = (1ull << VPN_BITS) - 1;
+constexpr uint64_t VA_BITS = 39;
+constexpr uint64_t CANONICAL_SHIFT = 64 - VA_BITS;
+constexpr uint64_t HALF_SIZE = 1ull << (VA_BITS - 1);
+constexpr size_t ENTRIES_PER_TABLE = PGSIZE / sizeof(PageTableEntry);
+constexpr uint64_t PTE_RWX = PTE_R | PTE_W | PTE_X;
+
+}  // namespace sv39
 
 // A CSR or GPR named at the type level. Keeping them as distinct tag types
 // prevents passing a GPR to a CSR instruction or a CSR to read()/write() at
@@ -409,6 +426,12 @@ inline void fence_i() noexcept {
 // Flush address-translation caches after changing satp or a page table entry.
 inline void sfence_vma() noexcept {
     asm volatile("sfence.vma" : : : "memory");
+}
+
+// Flush address-translation cache entries covering virtual address `va` across
+// all ASIDs.
+inline void sfence_vma(uint64_t va) noexcept {
+    asm volatile("sfence.vma %0, zero" : : "r"(va) : "memory");
 }
 
 #endif  // __riscv

@@ -66,7 +66,7 @@ std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image)
                 memcpy(dst + dst_off, image.data() + src_off, copy_end - copy_begin);
             }
 
-            if(!vm::u::map_page(user_pt.get(), page_va, std::move(page), perm)) {
+            if(!vm::u::map(user_pt.get(), page_va, std::move(page), perm)) {
                 LOG_ERR("elf: out of memory mapping user segment page");
                 return std::nullopt;
             }
@@ -81,7 +81,7 @@ std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image)
             return std::nullopt;
         }
         memset(to_pointer<void>(vm::k::p2v(page.get())), 0, riscv::PGSIZE);
-        if(!vm::u::map_page(user_pt.get(), page_va, std::move(page), riscv::PTE_R | riscv::PTE_W)) {
+        if(!vm::u::map(user_pt.get(), page_va, std::move(page), riscv::PTE_R | riscv::PTE_W)) {
             LOG_ERR("elf: out of memory mapping user stack page");
             return std::nullopt;
         }

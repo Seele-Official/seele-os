@@ -48,7 +48,7 @@ static void free_boot_stack() noexcept {
     const Paddr base = vm::k::v2p(vaddr(linker::BOOT_STACK.start + boot::stack_offset(cpuid())));
     const size_t size = boot::stack_size(cpuid());
     for(size_t offset = 0; offset < size; offset += riscv::PGSIZE) {
-        phymem::free(base + offset);
+        phymem::free(phymem::PageBlock{base + offset, riscv::PGSIZE});
     }
 }
 

@@ -13,6 +13,7 @@
 #include <span>
 
 #include "arch/riscv.h"
+#include "util/assert.h"
 #include "util/format.h"
 
 enum class Paddr : uint64_t {};
@@ -218,4 +219,78 @@ template <address_like Address>
         ranges[out++] = candidate;
     }
     return out;
+}
+
+// Visit every non-empty half-open sub-range in the set difference `base \ cut`
+// for sorted, non-overlapping half-open interval lists (empty intervals in
+// either input are ignored).
+template <typename Fn>
+constexpr void for_each_subtracted_range(std::span<const phys_range> base,
+                                         std::span<const phys_range> cut,
+                                         Fn&& fn) noexcept {
+    size_t cut_idx = 0;
+
+    for(const phys_range& b: base) {
+        if(b.size == 0) {
+            continue;
+        }
+        Paddr cur = b.base;
+        const Paddr b_end = range_end(b.base, b.size);
+
+        while(cut_idx < cut.size()) {
+            const phys_range& c = cut[cut_idx];
+            if(c.size == 0) {
+                ++cut_idx;
+                continue;
+            }
+            const Paddr c_end = range_end(c.base, c.size);
+            if(c_end <= cur) {
+                ++cut_idx;
+                continue;
+            }
+            if(c.base >= b_end) {
+                break;
+            }
+            if(c.base > cur) {
+                fn(phys_range{cur, c.base - cur});
+            }
+            if(c_end >= b_end) {
+                cur = b_end;
+                break;
+            }
+            cur = c_end;
+            ++cut_idx;
+        }
+
+        if(cur < b_end) {
+            fn(phys_range{cur, b_end - cur});
+        }
+    }
+}
+
+// Convenience overload visiting every non-empty sub-range of `[first, last)`
+// not covered by the sorted, non-overlapping intervals in `cut`.
+template <typename Fn>
+constexpr void for_each_subtracted_range(Paddr first,
+                                         Paddr last,
+                                         std::span<const phys_range> cut,
+                                         Fn&& fn) noexcept {
+    if(first >= last) {
+        return;
+    }
+    const phys_range single{first, last - first};
+    for_each_subtracted_range(std::span<const phys_range>{&single, 1}, cut, fn);
+}
+
+// Materialize the set difference `base \ cut` into `out`, asserting sufficient
+// capacity, and return the number of written non-empty intervals.
+[[nodiscard]] constexpr size_t subtract_ranges(std::span<const phys_range> base,
+                                               std::span<const phys_range> cut,
+                                               std::span<phys_range> out) noexcept {
+    size_t out_count = 0;
+    for_each_subtracted_range(base, cut, [&](const phys_range& range) noexcept {
+        SEELE_ASSERT(out_count < out.size(), "addr: subtract_ranges output overflow");
+        out[out_count++] = range;
+    });
+    return out_count;
 }

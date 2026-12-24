@@ -50,6 +50,7 @@ KTEST_CASE(mm, addr_ranges) {
 
 KTEST_CASE(mm, phymem_alloc_free) {
     constexpr size_t BATCH = 8;
+    const size_t initial_free = phymem::free_pages();
     phymem::UniquePage pages[BATCH]{};
     Paddr saved[BATCH]{};
 
@@ -68,6 +69,8 @@ KTEST_CASE(mm, phymem_alloc_free) {
         }
     }
 
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free - BATCH);
+
     for(size_t i = 0; i < BATCH; ++i) {
         const auto* words = to_pointer<const uint64_t>(vm::k::p2v(saved[i]));
         KTEST_EXPECT_EQ(words[0], (uint64_t{0xa5a5'0000u} | i));
@@ -79,10 +82,94 @@ KTEST_CASE(mm, phymem_alloc_free) {
         pages[i - 1].reset();
     }
 
-    // LIFO free list returns the most recently freed page (`saved[0]`) next.
-    const phymem::UniquePage reused = phymem::alloc();
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free);
+
+    phymem::UniquePage reused = phymem::alloc();
     KTEST_ASSERT(static_cast<bool>(reused));
-    KTEST_EXPECT_EQ(reused.get(), saved[0]);
+    KTEST_EXPECT(is_page_aligned(reused.get()));
+    auto* reused_words = to_pointer<uint64_t>(vm::k::p2v(reused.get()));
+    reused_words[0] = 0x5a5a'1234'5678'9abcu;
+    KTEST_EXPECT_EQ(reused_words[0], 0x5a5a'1234'5678'9abcu);
+    reused.reset();
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free);
+}
+
+KTEST_CASE(mm, phymem_sized_alloc) {
+    const size_t initial_free = phymem::free_pages();
+    constexpr size_t REQUESTS[] = {
+        1,
+        riscv::PGSIZE + 1,
+        riscv::PGSIZE * 3,
+        riscv::PGSIZE * 8,
+        riscv::PGSIZE * 16,
+    };
+    constexpr size_t COUNT = sizeof(REQUESTS) / sizeof(REQUESTS[0]);
+
+    phymem::UniquePage blocks[COUNT]{};
+    uint64_t used_pages = 0;
+
+    for(size_t i = 0; i < COUNT; ++i) {
+        const size_t rounded = phymem::allocation_size(REQUESTS[i]);
+        blocks[i] = phymem::alloc(REQUESTS[i]);
+        KTEST_ASSERT(static_cast<bool>(blocks[i]));
+        KTEST_EXPECT_EQ(blocks[i].size(), rounded);
+        const Paddr pa = blocks[i].get();
+        KTEST_EXPECT_EQ(to_uint64(pa) & (rounded - 1), uint64_t{0});
+
+        const uint64_t pa_end = to_uint64(pa) + rounded;
+        for(size_t prev = 0; prev < i; ++prev) {
+            const uint64_t prev_start = to_uint64(blocks[prev].get());
+            const uint64_t prev_end = prev_start + phymem::allocation_size(REQUESTS[prev]);
+            KTEST_EXPECT(!ranges_overlap(paddr(prev_start), paddr(prev_end), pa, paddr(pa_end)));
+        }
+
+        auto* first_word = to_pointer<uint64_t>(vm::k::p2v(pa));
+        auto* last_word = to_pointer<uint64_t>(vm::k::p2v(pa + (rounded - sizeof(uint64_t))));
+        *first_word = 0xb0d1'0000'0000'0000ull | i;
+        *last_word = 0xb0d1'ffff'0000'0000ull | i;
+        used_pages += rounded / riscv::PGSIZE;
+    }
+
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free - used_pages);
+
+    for(size_t i = 0; i < COUNT; ++i) {
+        const Paddr pa = blocks[i].get();
+        const size_t rounded = phymem::allocation_size(REQUESTS[i]);
+        const auto* first_word = to_pointer<const uint64_t>(vm::k::p2v(pa));
+        const auto* last_word =
+            to_pointer<const uint64_t>(vm::k::p2v(pa + (rounded - sizeof(uint64_t))));
+        KTEST_EXPECT_EQ(*first_word, 0xb0d1'0000'0000'0000ull | i);
+        KTEST_EXPECT_EQ(*last_word, 0xb0d1'ffff'0000'0000ull | i);
+    }
+
+    // Release one block via raw phymem::free(PageBlock) and the rest via RAII.
+    const phymem::PageBlock raw = blocks[3].release();
+    phymem::free(raw);
+    for(size_t i = 0; i < COUNT; ++i) {
+        blocks[i].reset();
+    }
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free);
+
+    // Optional 2 MiB allocation check when RAM permits.
+    constexpr size_t TWO_MIB = 2 * 1024 * 1024;
+    phymem::UniquePage huge = phymem::alloc(TWO_MIB);
+    if(huge) {
+        KTEST_EXPECT_EQ(to_uint64(huge.get()) & (TWO_MIB - 1), uint64_t{0});
+        huge.reset();
+        KTEST_EXPECT_EQ(phymem::free_pages(), initial_free);
+    }
+
+    // Coalescing sanity: allocate, release, and re-allocate a 64 KiB block.
+    constexpr size_t SIXTY_FOUR_KIB = riscv::PGSIZE * 16;
+    phymem::UniquePage c0 = phymem::alloc(SIXTY_FOUR_KIB);
+    KTEST_ASSERT(static_cast<bool>(c0));
+    const Paddr c0_pa = c0.get();
+    c0.reset();
+    phymem::UniquePage c1 = phymem::alloc(SIXTY_FOUR_KIB);
+    KTEST_ASSERT(static_cast<bool>(c1));
+    KTEST_EXPECT_EQ(c1.get(), c0_pa);
+    c1.reset();
+    KTEST_EXPECT_EQ(phymem::free_pages(), initial_free);
 }
 
 KTEST_CASE(mm, heap_size_classes) {
@@ -216,13 +303,12 @@ KTEST_CASE(mm, user_memory_copy) {
 
     const Vaddr base_va = vm::u::BASE + 0x10000;
     const Vaddr ro_va = vm::u::BASE + 0x20000;
-    KTEST_ASSERT(
-        vm::u::map_page(pt.get(), base_va, std::move(rw_page0), riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(),
-                                 base_va + riscv::PGSIZE,
-                                 std::move(rw_page1),
-                                 riscv::PTE_R | riscv::PTE_W));
-    KTEST_ASSERT(vm::u::map_page(pt.get(), ro_va, std::move(ro_page), riscv::PTE_R));
+    KTEST_ASSERT(vm::u::map(pt.get(), base_va, std::move(rw_page0), riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map(pt.get(),
+                            base_va + riscv::PGSIZE,
+                            std::move(rw_page1),
+                            riscv::PTE_R | riscv::PTE_W));
+    KTEST_ASSERT(vm::u::map(pt.get(), ro_va, std::move(ro_page), riscv::PTE_R));
 
     // Cross-page copy_to_user and copy_from_user.
     char src[32]{};
@@ -257,9 +343,11 @@ KTEST_CASE(mm, kernel_translate) {
     // Direct-map sections enforce W^X permissions.
     static uint64_t s_data_var = 0x1234'5678ull;
     const Vaddr data_va = vaddr(&s_data_var) + 3;
-    const auto data_pa = vm::k::translate(data_va, riscv::PTE_R | riscv::PTE_W);
-    KTEST_ASSERT(data_pa.has_value());
-    KTEST_EXPECT_EQ(*data_pa, vm::k::v2p(data_va));
+    const auto data_tr = vm::k::translate(data_va, riscv::PTE_R | riscv::PTE_W);
+    KTEST_ASSERT(data_tr.has_value());
+    KTEST_EXPECT_EQ(data_tr->pa, vm::k::v2p(data_va));
+    KTEST_EXPECT((data_tr->perm & (riscv::PTE_R | riscv::PTE_W)) == (riscv::PTE_R | riscv::PTE_W));
+    KTEST_EXPECT_EQ(data_tr->perm & riscv::PTE_X, uint64_t{0});
 
     if(linker::RODATA.size() != 0) {
         const Vaddr rodata_va = vaddr(linker::RODATA.start);
@@ -271,13 +359,33 @@ KTEST_CASE(mm, kernel_translate) {
     KTEST_EXPECT(vm::k::translate(text_va, riscv::PTE_R | riscv::PTE_X).has_value());
     KTEST_EXPECT(!vm::k::translate(text_va, riscv::PTE_R | riscv::PTE_W).has_value());
 
+    // Direct map uses superpages (2 MiB / 1 GiB) with minimal page tables.
+    const vm::map_stats& stats = vm::k::direct_map_stats();
+    KTEST_EXPECT(stats.leaf_2m > 0 || stats.leaf_1g > 0);
+    KTEST_EXPECT(stats.tables_allocated > 0);
+
+    // Translating a RAM page in the direct map past the first 2 MiB reports a
+    // superpage leaf and accurate remaining byte count.
+    const phymem::UniquePage probe = phymem::alloc(riscv::sv39::PGSIZE_2M);
+    if(probe) {
+        const Vaddr probe_va = vm::k::p2v(probe.get()) + 0x123;
+        const auto probe_tr = vm::k::translate(probe_va, riscv::PTE_R | riscv::PTE_W);
+        KTEST_ASSERT(probe_tr.has_value());
+        KTEST_EXPECT_EQ(probe_tr->pa, probe.get() + 0x123);
+        KTEST_EXPECT(probe_tr->page_size >= riscv::sv39::PGSIZE_2M);
+        KTEST_EXPECT_EQ(probe_tr->remaining(),
+                        probe_tr->page_size -
+                            (to_uint64(probe_tr->pa) & (probe_tr->page_size - 1)));
+    }
+
     // High-half heap allocations preserve byte offset and allow R|W.
     auto* heap_obj = static_cast<uint8_t*>(heap::alloc(128));
     KTEST_ASSERT_NE(heap_obj, nullptr);
     const Vaddr heap_va = vaddr(heap_obj + 17);
-    const auto heap_pa = vm::k::translate(heap_va, riscv::PTE_R | riscv::PTE_W);
-    KTEST_ASSERT(heap_pa.has_value());
-    KTEST_EXPECT_EQ(to_uint64(*heap_pa) & riscv::PGOFFSET_MASK,
+    const auto heap_tr = vm::k::translate(heap_va, riscv::PTE_R | riscv::PTE_W);
+    KTEST_ASSERT(heap_tr.has_value());
+    KTEST_EXPECT_EQ(heap_tr->page_size, riscv::PGSIZE);
+    KTEST_EXPECT_EQ(to_uint64(heap_tr->pa) & riscv::PGOFFSET_MASK,
                     to_uint64(heap_va) & riscv::PGOFFSET_MASK);
     heap::free(heap_obj);
 
@@ -315,6 +423,11 @@ KTEST_SMP_CASE(mm, smp_allocators) {
         obj[0] = tag ^ 0x1234'5678ull;
         obj[size / sizeof(uint64_t) - 1] = ~(tag ^ 0x1234'5678ull);
 
+        const auto direct_tr =
+            vm::k::translate(vm::k::p2v(page.get()), riscv::PTE_R | riscv::PTE_W);
+        KTEST_ASSERT(direct_tr.has_value());
+        KTEST_EXPECT_EQ(direct_tr->pa, page.get());
+
         KTEST_EXPECT_EQ(page_words[0], tag);
         KTEST_EXPECT_EQ(page_words[511], ~tag);
         KTEST_EXPECT_EQ(obj[0], tag ^ 0x1234'5678ull);
@@ -322,6 +435,15 @@ KTEST_SMP_CASE(mm, smp_allocators) {
 
         heap::free(obj);
     }
+
+    // Concurrent kernel-stack slot allocation, translation, and recycle.
+    vm::k::UniqueStack slot = vm::k::alloc_stack();
+    KTEST_ASSERT(static_cast<bool>(slot));
+    const auto slot_tr = vm::k::translate(slot.get(), riscv::PTE_R | riscv::PTE_W);
+    KTEST_ASSERT(slot_tr.has_value());
+    auto* slot_words = to_pointer<uint64_t>(slot.get());
+    slot_words[0] = 0xcafe'0000'0000'0000ull | self;
+    KTEST_EXPECT_EQ(slot_words[0], 0xcafe'0000'0000'0000ull | self);
 }
 
 }  // namespace
