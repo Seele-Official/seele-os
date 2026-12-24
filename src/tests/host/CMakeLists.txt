@@ -4,6 +4,8 @@ find_library(LIBFDT_LIBRARY NAMES fdt REQUIRED)
 include(GoogleTest)
 
 add_executable(seele_host_tests
+    "${PROJECT_SOURCE_DIR}/src/kernel/dev/block_device.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/drivers/virtio/virtqueue.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/chan.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/memfs.cc"
@@ -11,6 +13,7 @@ add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/open_file.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/proc/elf_format.cc"
     addr_test.cc
+    block_device_test.cc
     elf_test.cc
     fdt_test.cc
     fixed_string_test.cc
@@ -23,6 +26,7 @@ add_executable(seele_host_tests
     result_test.cc
     unique_ptr_test.cc
     unique_resource_test.cc
+    virtqueue_test.cc
 )
 set_target_properties(seele_host_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
@@ -36,6 +40,7 @@ target_include_directories(seele_host_tests SYSTEM PRIVATE
 )
 target_compile_definitions(seele_host_tests PRIVATE
     SEELE_HOST=1
+    SEELE_MAX_BLOCK_DEVICES=8
     SEELE_FDT_MAX_DEPTH=32
     SEELE_LOG_LEVEL=0
 )

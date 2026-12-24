@@ -188,6 +188,13 @@ static_assert(sizeof(UniqueStack) == sizeof(Vaddr));
 // far remain linked).
 [[nodiscard]] bool map_page(Vaddr va, phymem::UniquePage page) noexcept;
 
+// Translate a kernel virtual byte address in the shared kernel page table
+// (direct map, heap arenas, or shared kernel-stack window), requiring a valid
+// supervisor leaf (`PTE_V | required_perm`, with `PTE_U == 0`). Returns
+// std::nullopt for non-canonical addresses, user addresses, unmapped pages, or
+// missing permission bits. Safe to call concurrently with heap/kstack growth.
+[[nodiscard]] std::optional<Paddr> translate(Vaddr va, uint64_t required_perm) noexcept;
+
 }  // namespace k
 
 // Per-process user virtual address space occupying Sv39 root entries 128..255

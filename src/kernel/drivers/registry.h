@@ -39,10 +39,47 @@ constexpr size_t PRIVATE_STATE_ALIGN = 16;
 // `priv` is the driver's zero-initialised state block (or nullptr when
 // priv_size is zero), aligned to 16 bytes -- the fundamental alignment. A
 // driver whose state is over-aligned must allocate that storage itself and
-// keep only a pointer here. Probe constructs and initialises an object, then
-// returns it on success, or nullptr on failure. The object and its interfaces
-// must live for the rest of the kernel; the core discovers and attaches them.
-using Probe = Queryable* (*)(platform::Device & device, void* priv) noexcept;
+// keep only a pointer here. Dispatchers that inspect hardware before deciding
+// a concrete object type may set `priv_size = 0` and call `alloc_private<T>()`
+// during probe(). Returning `Absent` marks an empty or unsupported slot without
+// treating it as a probe error; both `Absent` and `Failed` roll back any arena
+// storage taken during that probe call. Bound objects and their interfaces must
+// live for the rest of the kernel; the core discovers and attaches them.
+enum class ProbeStatus : uint8_t {
+    Bound,
+    Absent,
+    Failed,
+};
+
+struct probe_result {
+    ProbeStatus status = ProbeStatus::Failed;
+    Queryable* object = nullptr;
+
+    [[nodiscard]] static constexpr probe_result bound(Queryable* obj) noexcept {
+        return obj != nullptr ? probe_result{ProbeStatus::Bound, obj} : failed();
+    }
+
+    [[nodiscard]] static constexpr probe_result absent() noexcept {
+        return probe_result{ProbeStatus::Absent, nullptr};
+    }
+
+    [[nodiscard]] static constexpr probe_result failed() noexcept {
+        return probe_result{ProbeStatus::Failed, nullptr};
+    }
+};
+
+using Probe = probe_result (*)(platform::Device& device, void* priv) noexcept;
+
+// Allocate a zero-initialised block from the driver private-state arena during
+// probe(). `align` must be a power of two. Returns nullptr when the arena is
+// exhausted. Allocations made during a probe that returns `Absent` or `Failed`
+// are automatically rolled back.
+[[nodiscard]] void* alloc_private(size_t size, size_t align = PRIVATE_STATE_ALIGN) noexcept;
+
+template <typename T>
+[[nodiscard]] void* alloc_private() noexcept {
+    return alloc_private(sizeof(T), alignof(T));
+}
 
 struct descriptor {
     const char* name;

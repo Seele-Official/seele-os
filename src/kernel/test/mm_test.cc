@@ -5,6 +5,7 @@
 #include <utility>
 #include <string.h>
 
+#include "linker.h"
 #include "arch/hart.h"
 #include "arch/riscv.h"
 #include "mm/addr.h"
@@ -250,6 +251,50 @@ KTEST_CASE(mm, user_memory_copy) {
     // Teardown frees all user leaf pages and private page-table levels cleanly.
     vm::u::destroy_mappings(pt.get());
     KTEST_EXPECT(!vm::u::translate(pt.get(), base_va, riscv::PTE_R).has_value());
+}
+
+KTEST_CASE(mm, kernel_translate) {
+    // Direct-map sections enforce W^X permissions.
+    static uint64_t s_data_var = 0x1234'5678ull;
+    const Vaddr data_va = vaddr(&s_data_var) + 3;
+    const auto data_pa = vm::k::translate(data_va, riscv::PTE_R | riscv::PTE_W);
+    KTEST_ASSERT(data_pa.has_value());
+    KTEST_EXPECT_EQ(*data_pa, vm::k::v2p(data_va));
+
+    if(linker::RODATA.size() != 0) {
+        const Vaddr rodata_va = vaddr(linker::RODATA.start);
+        KTEST_EXPECT(vm::k::translate(rodata_va, riscv::PTE_R).has_value());
+        KTEST_EXPECT(!vm::k::translate(rodata_va, riscv::PTE_R | riscv::PTE_W).has_value());
+    }
+
+    const Vaddr text_va = vaddr(linker::TEXT.start);
+    KTEST_EXPECT(vm::k::translate(text_va, riscv::PTE_R | riscv::PTE_X).has_value());
+    KTEST_EXPECT(!vm::k::translate(text_va, riscv::PTE_R | riscv::PTE_W).has_value());
+
+    // High-half heap allocations preserve byte offset and allow R|W.
+    auto* heap_obj = static_cast<uint8_t*>(heap::alloc(128));
+    KTEST_ASSERT_NE(heap_obj, nullptr);
+    const Vaddr heap_va = vaddr(heap_obj + 17);
+    const auto heap_pa = vm::k::translate(heap_va, riscv::PTE_R | riscv::PTE_W);
+    KTEST_ASSERT(heap_pa.has_value());
+    KTEST_EXPECT_EQ(to_uint64(*heap_pa) & riscv::PGOFFSET_MASK,
+                    to_uint64(heap_va) & riscv::PGOFFSET_MASK);
+    heap::free(heap_obj);
+
+    // Current thread kernel stack variable translates as R|W; guard page fails.
+    volatile uint64_t stack_local = 42;
+    const Vaddr stack_va = vaddr(const_cast<const uint64_t*>(&stack_local));
+    KTEST_EXPECT(range_contains(vm::k::STACK_WINDOW_BASE, vm::k::STACK_TOP, stack_va));
+    KTEST_EXPECT(vm::k::translate(stack_va, riscv::PTE_R | riscv::PTE_W).has_value());
+
+    const uint64_t offset_from_top = vm::k::STACK_TOP - stack_va;
+    const uint64_t slot_index = offset_from_top / vm::k::STACK_SLOT_SIZE;
+    const Vaddr guard_va = vm::k::stack_slot_base(slot_index) - riscv::PGSIZE;
+    KTEST_EXPECT(!vm::k::translate(guard_va, riscv::PTE_R).has_value());
+
+    // User addresses and non-canonical Sv39 addresses are rejected.
+    KTEST_EXPECT(!vm::k::translate(vm::u::BASE, riscv::PTE_R).has_value());
+    KTEST_EXPECT(!vm::k::translate(vaddr(0x0000'8000'0000'0000ull), riscv::PTE_R).has_value());
 }
 
 KTEST_SMP_CASE(mm, smp_allocators) {

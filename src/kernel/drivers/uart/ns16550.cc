@@ -360,14 +360,14 @@ private:
 
 static_assert(alignof(Ns16550) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(platform::Device& device, void* priv) noexcept {
+drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     const auto region = mmio::map(device);
     if(!region) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     const uint32_t clock = device.u32_property("clock-frequency").value_or(0);
@@ -375,7 +375,7 @@ Queryable* probe(platform::Device& device, void* priv) noexcept {
     const uint32_t width = device.u32_property("reg-io-width").value_or(1);
     const auto port = Port::create(*region, shift, width);
     if(!port) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     auto* self = ::new (priv) Ns16550{*port, clock};
@@ -386,7 +386,7 @@ Queryable* probe(platform::Device& device, void* priv) noexcept {
                  device.name());
     LOG_DEBUG("uart: {} interrupt-driven, irq {}", device.name(), line->number);
 
-    return self;
+    return drivers::probe_result::bound(self);
 }
 
 }  // namespace

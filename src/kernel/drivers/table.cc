@@ -14,6 +14,7 @@
 #include "drivers/power/sifive_test.h"
 #include "drivers/registry.h"
 #include "drivers/uart/ns16550.h"
+#include "drivers/virtio/mmio.h"
 
 namespace {
 
@@ -21,6 +22,7 @@ constinit const drivers::descriptor* const DRIVERS[] = {
     &drivers::irq::PLIC_DRIVER,
     &drivers::power::SIFIVE_TEST_DRIVER,
     &drivers::uart::NS16550_DRIVER,
+    &drivers::virtio::VIRTIO_MMIO_DRIVER,
 };
 
 }  // namespace

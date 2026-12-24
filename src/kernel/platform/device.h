@@ -53,6 +53,7 @@ public:
     enum class Status : uint8_t {
         Unbound,
         Bound,
+        Absent,
         Failed,
     };
 

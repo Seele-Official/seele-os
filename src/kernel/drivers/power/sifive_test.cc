@@ -48,17 +48,17 @@ private:
 
 static_assert(alignof(SifiveTest) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(platform::Device& device, void* priv) noexcept {
+drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     const auto region = mmio::map(device);
     if(!region || region->size() < MIN_REGION_SIZE) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
-    return ::new (priv) SifiveTest{*region};
+    return drivers::probe_result::bound(::new (priv) SifiveTest{*region});
 }
 
 }  // namespace

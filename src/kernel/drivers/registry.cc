@@ -9,13 +9,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string.h>
 
 #include "arch/trap.h"
+#include "dev/block_device.h"
 #include "dev/char_device.h"
 #include "dev/power.h"
 #include "diag/console.h"
 #include "diag/console_sink.h"
 #include "platform/device.h"
+#include "util/assert.h"
 #include "util/interface.h"
 
 namespace drivers {
@@ -41,30 +44,32 @@ constexpr size_t MAX_DRIVERS = SEELE_MAX_DRIVERS;
 // to hand out a single 40-byte object, while the arena's bytes are already in
 // the image's .bss.
 //
-// The current PLIC and UART objects fit comfortably in 1 KiB, including their
-// interface subobjects and alignment padding. Growing a driver's state or the
-// table means rechecking this budget; exhaustion is a warning and a Failed
-// device, not a panic.
-constexpr size_t ARENA_SIZE = 1024;
+// The arena holds permanent driver state (PLIC, UART, power finisher, and
+// dynamically dispatched VirtIO device objects). Returning Absent or Failed
+// rolls back the bump counter so empty MMIO slots consume zero bytes.
+// Exhaustion is a warning and a Failed device, not a panic.
+constexpr size_t ARENA_SIZE = 16384;
 constexpr size_t ARENA_ALIGN = PRIVATE_STATE_ALIGN;
 
 alignas(ARENA_ALIGN) std::byte g_arena[ARENA_SIZE];
 size_t g_arena_used = 0;
 
-// Take `size` bytes out of the arena, or nullptr when it is full. The storage
-// is already zeroed: kmain() clears .bss before the first probe, and a block
-// is never handed out twice. The block is never returned either, because a
-// probed driver lives for the rest of the kernel.
+// Take `size` bytes aligned to `align` out of the arena, or nullptr when full.
+// Always zeroes the returned block because a rolled-back probe may have written
+// into these bytes before failing.
 //
 // probe() is called by the boot hart before the secondaries are released, so
 // the bump counter needs no lock today; a multi-hart probe path would have to
 // add one.
-[[nodiscard]] void* arena_alloc(size_t size) noexcept {
-    const size_t aligned = (g_arena_used + ARENA_ALIGN - 1) & ~(ARENA_ALIGN - 1);
-    if(aligned + size > ARENA_SIZE) {
+[[nodiscard]] void* arena_alloc(size_t size, size_t align) noexcept {
+    SEELE_ASSERT(align != 0 && (align & (align - 1)) == 0,
+                 "driver: arena alignment must be a power of two");
+    const size_t aligned = (g_arena_used + align - 1) & ~(align - 1);
+    if(aligned > ARENA_SIZE || size > ARENA_SIZE - aligned) {
         return nullptr;
     }
     void* block = g_arena + aligned;
+    memset(block, 0, size);
     g_arena_used = aligned + size;
     return block;
 }
@@ -85,6 +90,23 @@ void wire_device(Queryable& object) noexcept {
     if(auto* pwr = interface_cast<dev::PowerDevice>(&object)) {
         dev::attach(*pwr);
     }
+    if(auto* blk = interface_cast<dev::BlockDevice>(&object)) {
+        const auto name = dev::attach(*blk);
+        if(console::attached()) {
+            if(name.has_value()) {
+                const dev::block_info& meta = blk->info();
+                LOG_INFO("block: {} ({} blocks x {}B = {} KiB{}{})",
+                         *name,
+                         meta.block_count,
+                         meta.block_size,
+                         meta.total_bytes() / 1024,
+                         meta.read_only ? ", ro" : "",
+                         meta.supports_flush ? ", flush" : "");
+            } else {
+                LOG_WARN("block: device table full, ignoring block device");
+            }
+        }
+    }
 }
 
 void log_probe(const descriptor& descriptor, const platform::Device& device) noexcept {
@@ -97,17 +119,29 @@ void log_probe(const descriptor& descriptor, const platform::Device& device) noe
 }
 
 // Probe once. Only successful, fully wired objects are published on the node;
-// failed probes leave it without an object and never fall back to another driver.
-void run_probe(platform::Device& device, const descriptor& descriptor, void* priv) noexcept {
-    Queryable* object = descriptor.probe != nullptr ? descriptor.probe(device, priv) : nullptr;
-    if(object != nullptr) {
-        wire_device(*object);
-        device.set_object(object);
+// absent or failed probes roll back any private-arena storage and never fall
+// back to another driver.
+void run_probe(platform::Device& device,
+               const descriptor& descriptor,
+               void* priv,
+               size_t arena_checkpoint) noexcept {
+    const probe_result result =
+        descriptor.probe != nullptr ? descriptor.probe(device, priv) : probe_result::failed();
+    if(result.status == ProbeStatus::Bound && result.object != nullptr) {
+        wire_device(*result.object);
+        device.set_object(result.object);
         device.set_status(platform::Device::Status::Bound);
+        log_probe(descriptor, device);
+        return;
+    }
+
+    g_arena_used = arena_checkpoint;
+    if(result.status == ProbeStatus::Absent) {
+        device.set_status(platform::Device::Status::Absent);
     } else {
         device.set_status(platform::Device::Status::Failed);
+        log_probe(descriptor, device);
     }
-    log_probe(descriptor, device);
 }
 
 // Sort this level's descriptors by (priority descending, registration order).
@@ -138,6 +172,13 @@ void order_level(InitLevel level, const descriptor** order, size_t& order_count)
 }
 
 }  // namespace
+
+void* alloc_private(size_t size, size_t align) noexcept {
+    if(size == 0) {
+        return nullptr;
+    }
+    return arena_alloc(size, align);
+}
 
 const descriptor* match(const platform::Device& device) noexcept {
     const descriptor* best = nullptr;
@@ -184,9 +225,10 @@ void probe(InitLevel level, std::span<platform::Device> devices) noexcept {
                 continue;
             }
 
+            const size_t arena_checkpoint = g_arena_used;
             void* priv = nullptr;
             if(descriptor.priv_size != 0) {
-                priv = arena_alloc(descriptor.priv_size);
+                priv = arena_alloc(descriptor.priv_size, ARENA_ALIGN);
                 if(priv == nullptr) {
                     // No state means no probe. Mark the device failed instead of
                     // leaving it Unbound: a later level must not silently bind a
@@ -197,7 +239,7 @@ void probe(InitLevel level, std::span<platform::Device> devices) noexcept {
                     continue;
                 }
             }
-            run_probe(device, descriptor, priv);
+            run_probe(device, descriptor, priv, arena_checkpoint);
         }
     }
 }

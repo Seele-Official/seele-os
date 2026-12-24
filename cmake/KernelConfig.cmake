@@ -36,6 +36,7 @@ set(SEELE_MAX_REGIONS 32 CACHE STRING "Platform physical memory region capacity"
 set(SEELE_MAX_DEVICES 48 CACHE STRING "Platform bus device capacity")
 set(SEELE_MAX_RESOURCES 128 CACHE STRING "Platform bus resource capacity")
 set(SEELE_MAX_DRIVERS 32 CACHE STRING "Driver probe order capacity")
+set(SEELE_MAX_BLOCK_DEVICES 8 CACHE STRING "Maximum number of registered block devices")
 # One entry per interrupt source the kernel routes to a driver. This is trap's
 # linear external-handler table (arch/trap.cc), not the controller's source count
 # (riscv,ndev): only sources some driver registers need a slot, and a full
@@ -97,6 +98,7 @@ foreach(parameter
         SEELE_MAX_DEVICES
         SEELE_MAX_RESOURCES
         SEELE_MAX_DRIVERS
+        SEELE_MAX_BLOCK_DEVICES
         SEELE_MAX_IRQ_HANDLERS
         SEELE_FDT_MAX_DEPTH
         SEELE_UART_BAUD)
@@ -159,6 +161,7 @@ set(SEELE_KERNEL_DEFINITIONS
     SEELE_MAX_DEVICES=${SEELE_MAX_DEVICES}
     SEELE_MAX_RESOURCES=${SEELE_MAX_RESOURCES}
     SEELE_MAX_DRIVERS=${SEELE_MAX_DRIVERS}
+    SEELE_MAX_BLOCK_DEVICES=${SEELE_MAX_BLOCK_DEVICES}
     SEELE_MAX_IRQ_HANDLERS=${SEELE_MAX_IRQ_HANDLERS}
     SEELE_FDT_MAX_DEPTH=${SEELE_FDT_MAX_DEPTH}
     SEELE_UART_BAUD=${SEELE_UART_BAUD}
@@ -174,5 +177,6 @@ message(STATUS
 message(STATUS
     "seele-os capacity: regions=${SEELE_MAX_REGIONS} devices=${SEELE_MAX_DEVICES} "
     "resources=${SEELE_MAX_RESOURCES} drivers=${SEELE_MAX_DRIVERS} "
+    "block_devices=${SEELE_MAX_BLOCK_DEVICES} "
     "irq_handlers=${SEELE_MAX_IRQ_HANDLERS} fdt_depth=${SEELE_FDT_MAX_DEPTH} "
     "uart_baud=${SEELE_UART_BAUD} log_level=${_seele_log_level_name} tests=${SEELE_TESTS}")

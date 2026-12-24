@@ -139,26 +139,26 @@ private:
 
 static_assert(alignof(Plic) <= drivers::PRIVATE_STATE_ALIGN);
 
-Queryable* probe(platform::Device& device, void* priv) noexcept {
+drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
     if(priv == nullptr) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     const auto region = mmio::map(device);
     if(!region || region->size() < MIN_REGION_SIZE) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     const std::optional<uint32_t> sources = device.u32_property("riscv,ndev");
     if(!sources.has_value() || *sources == 0 || *sources > MAX_SOURCES) {
-        return nullptr;
+        return drivers::probe_result::failed();
     }
 
     auto* self = ::new (priv) Plic{*region, *sources, BOOT_HART_S_CONTEXT};
     self->init();
 
     LOG_DEBUG("plic: {} sources on S-mode context {}", self->source_count(), self->context());
-    return self;
+    return drivers::probe_result::bound(self);
 }
 
 }  // namespace

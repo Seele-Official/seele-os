@@ -15,6 +15,7 @@ add_executable(kernel
     arch/hart.cc
     arch/trap.cc
     arch/tvec.S
+    dev/block_device.cc
     dev/char_device.cc
     dev/power.cc
     diag/console.cc
@@ -38,6 +39,9 @@ add_executable(kernel
     drivers/irq/plic.cc
     drivers/power/sifive_test.cc
     drivers/uart/ns16550.cc
+    drivers/virtio/virtqueue.cc
+    drivers/virtio/mmio.cc
+    drivers/virtio/blk.cc
     mm/kalloc.cc
     mm/heap.cc
     mm/vm.cc
@@ -57,6 +61,7 @@ add_executable(kernel
 
 if(SEELE_TESTS)
     target_sources(kernel PRIVATE
+        test/block_test.cc
         test/ktest.cc
         test/mm_test.cc
         test/platform_test.cc

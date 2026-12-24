@@ -679,6 +679,34 @@ bool map_page(Vaddr va, phymem::UniquePage page) noexcept {
     return true;
 }
 
+namespace {
+
+[[nodiscard]] constexpr bool is_canonical_sv39(Vaddr va) noexcept {
+    const uint64_t raw = to_uint64(va);
+    return static_cast<uint64_t>((static_cast<int64_t>(raw << 25)) >> 25) == raw;
+}
+
+}  // namespace
+
+std::optional<Paddr> translate(Vaddr va, uint64_t required_perm) noexcept {
+    SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::translate() before init()");
+    if(!is_canonical_sv39(va) || vm::u::contains(va, 1)) {
+        return std::nullopt;
+    }
+
+    LockGuard guard{g_kernel_pt_lock};
+    const riscv::PageTableEntry* const pte = walk<false>(g_kernel_pagetable, va);
+    if(pte == nullptr) {
+        return std::nullopt;
+    }
+    const uint64_t entry = *pte;
+    const uint64_t needed = riscv::PTE_V | required_perm;
+    if((entry & needed) != needed || (entry & riscv::PTE_U) != 0) {
+        return std::nullopt;
+    }
+    return PTE2PA(entry) + (to_uint64(va) & riscv::PGOFFSET_MASK);
+}
+
 }  // namespace k
 
 namespace u {
