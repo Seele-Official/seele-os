@@ -8,6 +8,10 @@
 #include "arch/hart.h"
 #include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
+#include "fs/namespace.h"
+#include "fs/open_file.h"
+#include "fs/types.h"
+#include "fs/vfs.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
@@ -427,10 +431,91 @@ KTEST_CASE(proc, reflection_metadata) {
                     "blocked(interruptible)");
     KTEST_EXPECT_EQ(enum_name(static_cast<proc::ThreadState>(999u), "unknown"), "unknown");
 
-    KTEST_EXPECT_EQ(uapi::SYSCALL_COUNT, size_t{15});
+    KTEST_EXPECT_EQ(uapi::SYSCALL_COUNT, size_t{31});
     KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::READ).value_or(""), "sys_read");
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::CLOSE).value_or(""), "sys_close");
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::OPEN).value_or(""), "sys_open");
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::DUP2).value_or(""), "sys_dup2");
+    KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::GETCWD).value_or(""), "sys_getcwd");
     KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::SPAWN).value_or(""), "sys_spawn");
     KTEST_EXPECT(!uapi::syscall_name(999999).has_value());
+}
+
+KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
+    const size_t baseline_user = proc::user_process_count();
+
+    // PID 0 has no VFS namespace or cwd.
+    KTEST_EXPECT(!proc::kernel_proc()->ns());
+    KTEST_EXPECT(!proc::kernel_proc()->cwd());
+
+    RefPtr<fs::Namespace> root_ns = fs::root_namespace();
+    KTEST_ASSERT(static_cast<bool>(root_ns));
+    KTEST_ASSERT(root_ns->mkdir("/proc_vfs_test").has_value());
+    auto sub_chan = root_ns->walk("/proc_vfs_test");
+    KTEST_ASSERT(sub_chan.has_value());
+
+    // 1. Default VFS inheritance & 0-thread terminate() synchronous cleanup.
+    {
+        proc::ProcessHandle p_def = proc::create_process(vm::create_process_pagetable(), "vfs_def");
+        KTEST_ASSERT(static_cast<bool>(p_def->ns()));
+        KTEST_ASSERT(static_cast<bool>(p_def->cwd()));
+        KTEST_EXPECT_EQ(p_def->ns().get(), root_ns.get());
+        KTEST_EXPECT_EQ(p_def->cwd()->path(), std::string_view{"/"});
+
+        p_def->set_cwd(*sub_chan);
+        KTEST_EXPECT_EQ(p_def->cwd()->path(), std::string_view{"/proc_vfs_test"});
+
+        auto ephem = root_ns->create("/proc_vfs_test/ephem0",
+                                     fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
+                                     fs::Mode::DefaultFile);
+        KTEST_ASSERT(ephem.has_value());
+        KTEST_ASSERT(p_def->fds().insert(std::move(*ephem)).has_value());
+        KTEST_EXPECT(root_ns->stat("/proc_vfs_test/ephem0").has_value());
+
+        p_def->terminate(0);
+        KTEST_EXPECT_EQ(p_def->fds().count(), size_t{0});
+        KTEST_EXPECT(!p_def->ns());
+        KTEST_EXPECT(!p_def->cwd());
+        KTEST_EXPECT_EQ(root_ns->stat("/proc_vfs_test/ephem0").error(), uapi::err::NOENT);
+
+        // set_cwd() after Exited must remain a no-op.
+        p_def->set_cwd(*sub_chan);
+        KTEST_EXPECT(!p_def->cwd());
+    }
+
+    // 2. Explicit ns/cwd inheritance & last-thread retirement synchronous cleanup.
+    {
+        RefPtr<fs::Namespace> cloned_ns = root_ns->clone();
+        vm::UniquePageTable pt = make_multithread_pagetable(11, 1);
+        KTEST_ASSERT(static_cast<bool>(pt));
+
+        proc::ProcessHandle child =
+            proc::create_process(std::move(pt), "vfs_inh", cloned_ns, *sub_chan);
+        KTEST_EXPECT_EQ(child->ns().get(), cloned_ns.get());
+        KTEST_ASSERT(static_cast<bool>(child->cwd()));
+        KTEST_EXPECT_EQ(child->cwd()->path(), std::string_view{"/proc_vfs_test"});
+
+        auto ephem = cloned_ns->create("/proc_vfs_test/ephem1",
+                                       fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
+                                       fs::Mode::DefaultFile);
+        KTEST_ASSERT(ephem.has_value());
+        KTEST_ASSERT(child->fds().insert(std::move(*ephem)).has_value());
+        KTEST_EXPECT(root_ns->stat("/proc_vfs_test/ephem1").has_value());
+
+        const std::optional<proc::Tid> tid =
+            child->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(0));
+        KTEST_ASSERT(tid.has_value());
+
+        const proc::exit_status st = child->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{11});
+        KTEST_EXPECT_EQ(child->fds().count(), size_t{0});
+        KTEST_EXPECT(!child->ns());
+        KTEST_EXPECT(!child->cwd());
+        KTEST_EXPECT_EQ(root_ns->stat("/proc_vfs_test/ephem1").error(), uapi::err::NOENT);
+    }
+
+    KTEST_ASSERT(root_ns->remove("/proc_vfs_test").has_value());
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
 }
 
 }  // namespace

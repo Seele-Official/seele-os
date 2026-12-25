@@ -17,14 +17,14 @@ extern "C" {
     extern init_fn __init_array_start[];
     extern init_fn __init_array_end[];
 
-    int main();
+    int main(int argc, char** argv);
 
-    [[noreturn]] void __user_start() noexcept {
+    [[noreturn]] void __user_start(int argc, char** argv) noexcept {
         for(init_fn* fn = __init_array_start; fn != __init_array_end; ++fn) {
             (*fn)();
         }
 
-        const int status = main();
+        const int status = main(argc, argv);
         user::sys::exit(static_cast<int64_t>(status));
     }
 

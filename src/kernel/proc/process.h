@@ -5,8 +5,9 @@
 //
 // `PID 0` is the single kernel-lifetime system process (`kernel_proc()`),
 // borrowing the shared kernel root page table (`vm::k::pagetable()`). User
-// processes (`PID >= 1`) own a private Sv39 user address space, track all of
-// their threads in `m_threads`, support multi-threaded U-mode execution with
+// processes (`PID >= 1`) own a private Sv39 user address space, a unified
+// 0-based `FdTable`, VFS namespace/cwd references, track all of their
+// threads in `m_threads`, support multi-threaded U-mode execution with
 // cooperative exit, and are lifetime-managed via `RefPtr<Process>`.
 //
 // Ownership invariant:
@@ -16,10 +17,15 @@
 // - User threads are created and enqueued atomically via `spawn_user_thread()`
 //   (no unstarted `Created` user threads sit in `m_threads`), preventing any
 //   reference cycle between `Process` and `Thread`.
+// - Every user thread calls `retire_current_thread()` in interrupts-enabled
+//   thread context before `sched::exit_current()`. When `m_active_threads`
+//   drops to zero, the retiring thread synchronously cleans up `m_fds`,
+//   `m_cwd`, and `m_ns` outside any spinlock so `reap_thread()` (`SIE == 0` /
+//   possibly in `idle`) never invokes sleepable `FsMutex::lock()`.
 //
 // Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> per-hart scheduler lock.
-// `HandleTable::m_lock` is a strict leaf lock (never nests with other locks or
-// drops references while held). `Latch::m_lock` and memory/page-table/handle
+// `FdTable::m_lock` is a strict leaf lock (never nests with other locks or
+// drops references while held). `Latch::m_lock` and memory/page-table/fd/VFS
 // reclamation always run outside `Process::m_lock`.
 
 #include <cstddef>
@@ -32,15 +38,19 @@
 #include "concurrency/latch.h"
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
+#include "diag/panic.h"
+#include "fs/chan.h"
+#include "fs/namespace.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
-#include "proc/handle_table.h"
+#include "proc/fd_table.h"
 #include "proc/thread.h"
 #include "sched/sleep_mode.h"
 #include "uapi/syscall.h"
 #include "util/list.h"
 #include "util/rbtree.h"
 #include "util/ref_ptr.h"
+#include "util/unique_ptr.h"
 
 namespace proc {
 
@@ -141,13 +151,28 @@ public:
         return m_pid == KERNEL_PID;
     }
 
-    [[nodiscard]] HandleTable& handles() noexcept {
-        return m_handles;
+    [[nodiscard]] FdTable& fds() noexcept {
+        SEELE_ASSERT(m_fds != nullptr, "proc: kernel process has no FdTable");
+        return *m_fds;
     }
 
-    [[nodiscard]] const HandleTable& handles() const noexcept {
-        return m_handles;
+    [[nodiscard]] const FdTable& fds() const noexcept {
+        SEELE_ASSERT(m_fds != nullptr, "proc: kernel process has no FdTable");
+        return *m_fds;
     }
+
+    // Snapshot of a user process's mount namespace and working directory.
+    struct vfs_context {
+        RefPtr<fs::Namespace> ns{};
+        RefPtr<fs::Chan> cwd{};
+    };
+
+    [[nodiscard]] RefPtr<fs::Namespace> ns() const noexcept;
+    [[nodiscard]] RefPtr<fs::Chan> cwd() const noexcept;
+    [[nodiscard]] vfs_context vfs() const noexcept;
+
+    // Replace `m_cwd` if `Alive` (dropping the replaced reference outside `m_lock`).
+    void set_cwd(RefPtr<fs::Chan> next) noexcept;
 
     [[nodiscard]] Paddr pagetable() const noexcept;
 
@@ -220,9 +245,15 @@ public:
     // First termination reason wins (`Alive -> Exiting`); active threads
     // observe `is_exiting()` and retire at their next U-mode entry/return
     // boundary. If no threads remain, transitions immediately to `Exited`,
-    // frees the user address space, and wakes `wait()` callers. Must not be
-    // called on `PID 0`.
+    // frees the user address space, clears fds/VFS refs, and wakes
+    // `wait()` callers. Must not be called on `PID 0`.
     void terminate(int64_t code, uint64_t fault_cause = 0) noexcept;
+
+    // Retire the calling user thread before `sched::exit_current()`. Must run
+    // in interrupts-enabled non-idle context with no spinlocks held. When the
+    // last active thread retires, transitions `Alive -> Exiting` (`{0, 0}`) and
+    // synchronously clears `m_fds`, `m_cwd`, and `m_ns` outside `m_lock`.
+    void retire_current_thread() noexcept;
 
     // Block the calling non-idle thread until this process reaches
     // `ProcessState::Exited` and return its final `exit_status`. Requires local
@@ -247,9 +278,15 @@ private:
     friend class ProcessManager;
     friend void reap_thread(Thread* dead) noexcept;
 
-    Process(Pid pid, AddressSpace address_space, std::string_view name) noexcept;
+    Process(Pid pid,
+            AddressSpace address_space,
+            std::string_view name,
+            RefPtr<fs::Namespace> ns,
+            RefPtr<fs::Chan> cwd,
+            UniquePtr<FdTable> fds = {}) noexcept;
 
     void on_zero_refs() noexcept;
+    void cleanup_vfs_and_fds() noexcept;
     [[nodiscard]] bool try_complete_exit_locked(AddressSpace& reclaimed_as) noexcept;
     void reap_thread(Thread* dead) noexcept;
     [[nodiscard]] std::optional<exit_status> wait_impl(sched::SleepMode mode) noexcept;
@@ -264,11 +301,14 @@ private:
     mutable Spinlock m_lock{};
     AddressSpace m_address_space;
     Thread::ProcList m_threads{};
+    RefPtr<fs::Namespace> m_ns{};
+    RefPtr<fs::Chan> m_cwd{};
+    size_t m_active_threads = 0;
     ProcessState m_state = ProcessState::Alive;
     exit_status m_exit_status{};
 
-    // Self-synchronized per-process handle table (cleared upon reaching Exited).
-    HandleTable m_handles{};
+    // Self-synchronized per-process fd table (`nullptr` for `PID 0`).
+    UniquePtr<FdTable> m_fds{};
 
     // Self-synchronized completion latch (signaled outside `m_lock`).
     Latch m_exited{};

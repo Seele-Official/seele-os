@@ -49,6 +49,9 @@ Result<std::size_t> OpenFile::read(std::span<std::byte> out) noexcept {
     if(is_dir(m_qid)) {
         return std::unexpected(uapi::err::ISDIR);
     }
+    if(fs::is_stream(m_qid)) {
+        return m_fid.fs()->read(m_fid.id(), 0, out);
+    }
     LockGuard guard{m_lock};
     const std::size_t n = SEELE_TRY(m_fid.fs()->read(m_fid.id(), m_offset, out));
     m_offset += n;
@@ -62,6 +65,9 @@ Result<std::size_t> OpenFile::pread(uint64_t offset, std::span<std::byte> out) n
     if(is_dir(m_qid)) {
         return std::unexpected(uapi::err::ISDIR);
     }
+    if(fs::is_stream(m_qid)) {
+        return std::unexpected(uapi::err::SPIPE);
+    }
     return m_fid.fs()->read(m_fid.id(), offset, out);
 }
 
@@ -71,6 +77,9 @@ Result<std::size_t> OpenFile::write(std::span<const std::byte> data) noexcept {
     }
     if(is_dir(m_qid)) {
         return std::unexpected(uapi::err::ISDIR);
+    }
+    if(fs::is_stream(m_qid)) {
+        return m_fid.fs()->write(m_fid.id(), 0, data);
     }
     LockGuard guard{m_lock};
     const std::size_t n = SEELE_TRY(m_fid.fs()->write(m_fid.id(), m_offset, data));
@@ -93,6 +102,9 @@ Result<std::size_t> OpenFile::pwrite(uint64_t offset, std::span<const std::byte>
     if(is_dir(m_qid)) {
         return std::unexpected(uapi::err::ISDIR);
     }
+    if(fs::is_stream(m_qid)) {
+        return std::unexpected(uapi::err::SPIPE);
+    }
     return m_fid.fs()->write(m_fid.id(), offset, data);
 }
 
@@ -109,7 +121,10 @@ Result<std::size_t> OpenFile::read_dir(std::span<dir_entry> out) noexcept {
     return n;
 }
 
-Result<uint64_t> OpenFile::seek(int64_t delta, SeekWhence whence) noexcept {
+Result<uint64_t> OpenFile::seek(int64_t delta, SeekWhence whence, uint64_t max_offset) noexcept {
+    if(fs::is_stream(m_qid)) {
+        return std::unexpected(uapi::err::SPIPE);
+    }
     LockGuard guard{m_lock};
     uint64_t target = 0;
     switch(whence) {
@@ -126,6 +141,9 @@ Result<uint64_t> OpenFile::seek(int64_t delta, SeekWhence whence) noexcept {
             break;
         }
         default: SEELE_ASSERT(false, "OpenFile::seek() invalid SeekWhence");
+    }
+    if(target > max_offset) {
+        return std::unexpected(uapi::err::INVAL);
     }
     m_offset = target;
     return target;

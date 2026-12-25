@@ -22,7 +22,9 @@ constexpr size_t MAX_ENTRIES = 64;
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
     uapi::proc_info entries[MAX_ENTRIES]{};
     const int64_t count = user::sys::proc_list(entries, MAX_ENTRIES);
     if(count < 0) {

@@ -37,7 +37,9 @@ void worker_entry(uint64_t index) noexcept {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc;
+    (void)argv;
     const uint64_t pid = user::sys::getpid();
     const uint64_t main_tid = user::sys::gettid();
     user::println("[mtdemo] main started (pid={} tid={})", pid, main_tid);

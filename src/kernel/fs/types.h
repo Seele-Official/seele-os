@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 
+#include "uapi/syscall.h"
 #include "util/enum.h"
 #include "util/fixed_string.h"
 
@@ -42,6 +44,7 @@ using PathBuf = FixedString<PATH_MAX>;
 // Plan 9 qid type flags.
 enum class[[= enum_bitmask{}]] QidType : uint8_t {
     File = 0x00,
+    Stream = 0x10,
     Excl = 0x20,
     Append = 0x40,
     Dir = 0x80,
@@ -58,6 +61,10 @@ struct qid {
 
 [[nodiscard]] constexpr bool is_dir(const qid& id) noexcept {
     return has_flag(id.type, QidType::Dir);
+}
+
+[[nodiscard]] constexpr bool is_stream(const qid& id) noexcept {
+    return has_flag(id.type, QidType::Stream);
 }
 
 // Permission and node-type bits (Plan 9 DM* style).
@@ -153,5 +160,45 @@ struct stat_update {
     std::optional<uint64_t> length{};
     std::optional<uint64_t> mtime{};
 };
+
+// Parity checks against UAPI wire constants and layouts.
+static_assert(NAME_MAX == uapi::NAME_MAX);
+static_assert(PATH_MAX == uapi::PATH_MAX);
+
+static_assert(static_cast<uint8_t>(QidType::File) == uapi::QID_FILE);
+static_assert(static_cast<uint8_t>(QidType::Stream) == uapi::QID_STREAM);
+static_assert(static_cast<uint8_t>(QidType::Excl) == uapi::QID_EXCL);
+static_assert(static_cast<uint8_t>(QidType::Append) == uapi::QID_APPEND);
+static_assert(static_cast<uint8_t>(QidType::Dir) == uapi::QID_DIR);
+
+static_assert(static_cast<uint32_t>(OpenMode::Read) == uapi::O_RDONLY);
+static_assert(static_cast<uint32_t>(OpenMode::Write) == uapi::O_WRONLY);
+static_assert(static_cast<uint32_t>(OpenMode::ReadWrite) == uapi::O_RDWR);
+static_assert(static_cast<uint32_t>(OpenMode::AccessMask) == uapi::O_ACCMODE);
+static_assert(static_cast<uint32_t>(OpenMode::Trunc) == uapi::O_TRUNC);
+static_assert(static_cast<uint32_t>(OpenMode::Append) == uapi::O_APPEND);
+static_assert(static_cast<uint32_t>(OpenMode::RemoveOnClose) == uapi::O_RMCLOSE);
+
+static_assert(static_cast<uint32_t>(SeekWhence::Set) == uapi::SEEK_SET);
+static_assert(static_cast<uint32_t>(SeekWhence::Cur) == uapi::SEEK_CUR);
+static_assert(static_cast<uint32_t>(SeekWhence::End) == uapi::SEEK_END);
+
+static_assert(static_cast<uint32_t>(Mode::PermMask) == uapi::MODE_PERM_MASK);
+static_assert(static_cast<uint32_t>(Mode::DefaultFile) == uapi::MODE_DEFAULT_FILE);
+static_assert(static_cast<uint32_t>(Mode::DefaultDir) == uapi::MODE_DEFAULT_DIR);
+static_assert(static_cast<uint32_t>(Mode::Excl) == uapi::MODE_EXCL);
+static_assert(static_cast<uint32_t>(Mode::Append) == uapi::MODE_APPEND);
+static_assert(static_cast<uint32_t>(Mode::Dir) == uapi::MODE_DIR);
+
+static_assert(sizeof(uapi::qid) == sizeof(qid));
+static_assert(alignof(uapi::qid) == alignof(qid));
+static_assert(sizeof(uapi::stat_info) == 112);
+static_assert(std::is_standard_layout_v<uapi::stat_info>);
+static_assert(sizeof(uapi::stat_info::name) == NAME_MAX + 1);
+static_assert(offsetof(uapi::stat_info, id) == 0);
+static_assert(offsetof(uapi::stat_info, mode) == 16);
+static_assert(offsetof(uapi::stat_info, length) == 24);
+static_assert(offsetof(uapi::stat_info, mtime) == 32);
+static_assert(offsetof(uapi::stat_info, name) == 40);
 
 }  // namespace fs

@@ -12,6 +12,7 @@
 #include "concurrency/spinlock.h"
 #include "diag/console.h"
 #include "diag/panic.h"
+#include "fs/vfs.h"
 
 namespace proc {
 
@@ -42,7 +43,7 @@ public:
         SEELE_ASSERT(!is_null(kernel_pagetable), "proc: null kernel pagetable");
 
         Process* const kproc = new (kernel_storage)
-            Process{KERNEL_PID, AddressSpace::borrow_kernel(kernel_pagetable), "kernel"};
+            Process{KERNEL_PID, AddressSpace::borrow_kernel(kernel_pagetable), "kernel", {}, {}};
 
         {
             LockGuard guard{m_lock};
@@ -62,8 +63,18 @@ public:
     }
 
     [[nodiscard]] ProcessHandle create_process(vm::UniquePageTable pagetable,
-                                               std::string_view name) noexcept {
+                                               std::string_view name,
+                                               RefPtr<fs::Namespace> ns,
+                                               RefPtr<fs::Chan> cwd,
+                                               UniquePtr<FdTable> fds) noexcept {
         SEELE_ASSERT(m_kernel_process != nullptr, "proc: create_process() before init()");
+
+        if(!ns) {
+            ns = fs::root_namespace();
+        }
+        if(!cwd && ns) {
+            cwd = ns->root();
+        }
 
         const Paddr root_pa = pagetable.get();
         AddressSpace space = AddressSpace::own_user(std::move(pagetable));
@@ -73,7 +84,8 @@ public:
             pid = m_next_pid++;
         }
 
-        Process* const created = new Process{pid, std::move(space), name};
+        Process* const created =
+            new Process{pid, std::move(space), name, std::move(ns), std::move(cwd), std::move(fds)};
         {
             LockGuard guard{m_lock};
             SEELE_ASSERT(m_processes.insert(created), "proc: duplicate pid {}", pid);
@@ -162,6 +174,9 @@ public:
     void unregister_process(Process& proc) noexcept {
         SEELE_ASSERT(!proc.is_kernel(), "proc: cannot unregister kernel process (pid 0)");
         LockGuard guard{m_lock};
+        SEELE_ASSERT(m_processes.find(proc.pid()) == &proc,
+                     "proc: unregister_process() called on unregistered process pid {}",
+                     proc.pid());
         m_processes.erase(&proc);
     }
 
@@ -210,8 +225,16 @@ Process* kernel_proc() noexcept {
     return g_process_manager.kernel_process();
 }
 
-ProcessHandle create_process(vm::UniquePageTable pagetable, std::string_view name) noexcept {
-    return g_process_manager.create_process(std::move(pagetable), name);
+ProcessHandle create_process(vm::UniquePageTable pagetable,
+                             std::string_view name,
+                             RefPtr<fs::Namespace> ns,
+                             RefPtr<fs::Chan> cwd,
+                             UniquePtr<FdTable> fds) noexcept {
+    return g_process_manager.create_process(std::move(pagetable),
+                                            name,
+                                            std::move(ns),
+                                            std::move(cwd),
+                                            std::move(fds));
 }
 
 ProcessHandle find(Pid pid) noexcept {

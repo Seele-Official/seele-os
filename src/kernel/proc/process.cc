@@ -43,8 +43,19 @@ void AddressSpace::reset() noexcept {
     m_owned.reset();
 }
 
-Process::Process(Pid pid, AddressSpace address_space, std::string_view name) noexcept :
-    m_pid(pid), m_address_space(std::move(address_space)) {
+Process::Process(Pid pid,
+                 AddressSpace address_space,
+                 std::string_view name,
+                 RefPtr<fs::Namespace> ns,
+                 RefPtr<fs::Chan> cwd,
+                 UniquePtr<FdTable> fds) noexcept :
+    m_pid(pid), m_address_space(std::move(address_space)),
+    m_ns(pid != KERNEL_PID ? std::move(ns) : RefPtr<fs::Namespace>{}),
+    m_cwd(pid != KERNEL_PID ? std::move(cwd) : RefPtr<fs::Chan>{}),
+    m_fds(pid != KERNEL_PID ? (fds ? std::move(fds) : make_unique<FdTable>())
+                            : UniquePtr<FdTable>{}) {
+    SEELE_ASSERT(pid != KERNEL_PID || !fds,
+                 "proc: kernel process (pid 0) must not receive an FdTable");
     const size_t copy_len =
         (name.size() < uapi::PROC_NAME_MAX - 1) ? name.size() : (uapi::PROC_NAME_MAX - 1);
     if(copy_len > 0) {
@@ -60,14 +71,60 @@ Process::~Process() noexcept {
                  "proc: destroying process pid {} with {} attached thread(s)",
                  m_pid,
                  m_threads.size());
+    SEELE_ASSERT(m_active_threads == 0,
+                 "proc: destroying process pid {} with {} active thread(s)",
+                 m_pid,
+                 m_active_threads);
+}
+
+void Process::cleanup_vfs_and_fds() noexcept {
+    if(m_fds) {
+        m_fds->clear();
+    }
+    RefPtr<fs::Chan> old_cwd{};
+    RefPtr<fs::Namespace> old_ns{};
+    {
+        LockGuard guard{m_lock};
+        old_cwd = std::move(m_cwd);
+        old_ns = std::move(m_ns);
+    }
 }
 
 void Process::on_zero_refs() noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: kernel process ref_count reached zero");
-    m_handles.clear();
+    cleanup_vfs_and_fds();
     detail::unregister_process(*this);
     LOG_DEBUG("proc: destroy pid {} ({})", m_pid, vaddr(this));
     delete this;
+}
+
+RefPtr<fs::Namespace> Process::ns() const noexcept {
+    LockGuard guard{m_lock};
+    return m_ns;
+}
+
+RefPtr<fs::Chan> Process::cwd() const noexcept {
+    LockGuard guard{m_lock};
+    return m_cwd;
+}
+
+Process::vfs_context Process::vfs() const noexcept {
+    LockGuard guard{m_lock};
+    return vfs_context{m_ns, m_cwd};
+}
+
+void Process::set_cwd(RefPtr<fs::Chan> next) noexcept {
+    SEELE_ASSERT(!is_kernel(), "proc: cannot set cwd on kernel process (pid 0)");
+    RefPtr<fs::Chan> dropped{};
+    {
+        LockGuard guard{m_lock};
+        if(m_state == ProcessState::Alive) {
+            dropped = std::move(m_cwd);
+            m_cwd = std::move(next);
+        } else {
+            dropped = std::move(next);
+        }
+    }
 }
 
 Paddr Process::pagetable() const noexcept {
@@ -149,6 +206,7 @@ std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
         if(m_state == ProcessState::Alive) {
             Thread* const raw = created.release();
             m_threads.push_back(raw);
+            ++m_active_threads;
             live_threads = m_threads.size();
             sched::enqueue(raw);
         }
@@ -200,8 +258,35 @@ void Process::terminate(int64_t code, uint64_t fault_cause) noexcept {
     reclaimed_as.reset();
 
     if(became_exited) {
-        m_handles.clear();
+        cleanup_vfs_and_fds();
         m_exited.count_down();
+    }
+}
+
+void Process::retire_current_thread() noexcept {
+    SEELE_ASSERT(!is_kernel(), "proc: cannot retire kernel thread");
+    SEELE_ASSERT(Spinlock::held_depth() == 0,
+                 "proc: retire_current_thread() while holding a spinlock");
+    SEELE_ASSERT(riscv::is_intr_on(), "proc: retire_current_thread() with interrupts disabled");
+
+    bool last_active = false;
+    {
+        LockGuard guard{m_lock};
+        SEELE_ASSERT(m_active_threads > 0,
+                     "proc: retire_current_thread() underflow on pid {}",
+                     m_pid);
+        --m_active_threads;
+        if(m_active_threads == 0) {
+            last_active = true;
+            if(m_state == ProcessState::Alive) {
+                m_state = ProcessState::Exiting;
+                m_exit_status = exit_status{0, 0};
+            }
+        }
+    }
+
+    if(last_active) {
+        cleanup_vfs_and_fds();
     }
 }
 
@@ -256,7 +341,7 @@ void Process::reap_thread(Thread* dead) noexcept {
 
     // Declared first so reverse-order destruction destroys `dead` last: its
     // `ProcessHandle` keeps `this` alive through address-space reclamation,
-    // handle cleanup, and latch wakeup, and destroys a detached process when
+    // fd cleanup, and latch wakeup, and destroys a detached process when
     // the last thread's reference drops at function exit.
     UniquePtr<Thread> owned_dead{dead};
 
@@ -275,31 +360,37 @@ void Process::reap_thread(Thread* dead) noexcept {
 
     // `satp` has already switched away from this process before `reap_thread()`
     // ran, and no other thread remains in this process when `reclaimed_as` is
-    // populated.
+    // populated. Fd/VFS cleanup already ran in `retire_current_thread()`
+    // with interrupts enabled before `sched::exit_current()`.
     reclaimed_as.reset();
 
     if(became_exited) {
-        m_handles.clear();
         m_exited.count_down();
     }
 }
 
 [[noreturn]] void exit_current_thread() noexcept {
+    SEELE_ASSERT(riscv::is_intr_on(), "proc: exit_current_thread() with interrupts disabled");
     Thread* const current = sched::current();
     SEELE_ASSERT(current != nullptr, "proc: exit_current_thread() without current thread");
-    SEELE_ASSERT(!current->process().is_kernel(), "proc: cannot exit kernel thread via user exit");
+    Process& owner = current->process();
+    SEELE_ASSERT(!owner.is_kernel(), "proc: cannot exit kernel thread via user exit");
+
+    owner.retire_current_thread();
 
     riscv::intr_off();
     sched::exit_current();
 }
 
 [[noreturn]] void exit_current_process(int64_t code, uint64_t fault_cause) noexcept {
+    SEELE_ASSERT(riscv::is_intr_on(), "proc: exit_current_process() with interrupts disabled");
     Thread* const current = sched::current();
     SEELE_ASSERT(current != nullptr, "proc: exit_current_process() without current thread");
     Process& owner = current->process();
     SEELE_ASSERT(!owner.is_kernel(), "proc: cannot exit kernel process (pid 0)");
 
     owner.terminate(code, fault_cause);
+    owner.retire_current_thread();
 
     riscv::intr_off();
     sched::exit_current();

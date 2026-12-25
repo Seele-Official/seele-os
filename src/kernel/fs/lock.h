@@ -13,42 +13,25 @@
 
 #ifdef SEELE_HOST
 #include <mutex>
+#include <type_traits>
 
 namespace fs {
 
-class FsMutex {
-public:
-    FsMutex() noexcept = default;
-    ~FsMutex() noexcept = default;
+using FsMutex = std::mutex;
 
-    FsMutex(const FsMutex&) = delete;
-    FsMutex& operator= (const FsMutex&) = delete;
-    FsMutex(FsMutex&&) = delete;
-    FsMutex& operator= (FsMutex&&) = delete;
-
-    void lock() noexcept {
-        m_mutex.lock();
-    }
-
-    [[nodiscard]] bool try_lock() noexcept {
-        return m_mutex.try_lock();
-    }
-
-    void unlock() noexcept {
-        m_mutex.unlock();
-    }
-
-private:
-    std::mutex m_mutex{};
-};
+static_assert(std::is_trivially_destructible_v<FsMutex>, "FsMutex must be trivially destructible");
 
 }  // namespace fs
 #else
+#include <type_traits>
+
 #include "concurrency/mutex.h"
 
 namespace fs {
 
 using FsMutex = ::Mutex;
+
+static_assert(std::is_trivially_destructible_v<FsMutex>, "FsMutex must be trivially destructible");
 
 }  // namespace fs
 #endif

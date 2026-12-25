@@ -26,6 +26,8 @@ namespace fs {
 
 class MemFs final : public Filesystem {
 public:
+    static constexpr uint64_t MAX_FILE_SIZE = 16ULL * 1024 * 1024;
+
     ~MemFs() noexcept override;
 
     MemFs(const MemFs&) = delete;

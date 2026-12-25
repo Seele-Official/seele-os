@@ -2,6 +2,7 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,7 +13,9 @@
 #include <thread>
 #include <vector>
 
+#include "dev/char_device.h"
 #include "fs/chan.h"
+#include "fs/devfs.h"
 #include "fs/filesystem.h"
 #include "fs/memfs.h"
 #include "fs/namespace.h"
@@ -1010,4 +1013,334 @@ TEST(FsTest, MemFsSortedReadDirAndRenameReindex) {
     rename_same.name = NameBuf{"m"};
     ASSERT_TRUE((*ns)->wstat("/sort/m", rename_same).has_value());
     EXPECT_EQ(read_raw_order(), (std::vector<std::string>{"a", "aa", "b", "m"}));
+}
+
+namespace {
+
+class MockCharDevice final : public dev::CharDevice {
+public:
+    void set_read_input(std::string input) {
+        std::lock_guard guard{m_mutex};
+        m_input = std::move(input);
+    }
+
+    void set_block_read(bool block) {
+        {
+            std::lock_guard guard{m_mutex};
+            m_block_read = block;
+        }
+        m_cv.notify_all();
+    }
+
+    void wait_until_read_entered() {
+        std::unique_lock lock{m_mutex};
+        m_cv.wait(lock, [&]() { return m_read_entered; });
+    }
+
+    std::string written_output() const {
+        std::lock_guard guard{m_mutex};
+        return m_output;
+    }
+
+    Result<std::size_t> read(std::span<char> buffer) noexcept override {
+        if(buffer.empty()) {
+            return 0;
+        }
+        std::unique_lock lock{m_mutex};
+        m_read_entered = true;
+        m_cv.notify_all();
+        m_cv.wait(lock, [&]() { return !m_block_read; });
+        const std::size_t n = std::min(buffer.size(), m_input.size());
+        if(n > 0) {
+            std::memcpy(buffer.data(), m_input.data(), n);
+            m_input.erase(0, n);
+        }
+        return n;
+    }
+
+    Result<std::size_t> write(std::span<const char> data) noexcept override {
+        std::lock_guard guard{m_mutex};
+        m_output.append(data.data(), data.size());
+        return data.size();
+    }
+
+private:
+    mutable std::mutex m_mutex{};
+    std::condition_variable m_cv{};
+    std::string m_input{};
+    std::string m_output{};
+    bool m_block_read = false;
+    bool m_read_entered = false;
+};
+
+}  // namespace
+
+TEST(FsDevFsTest, TreeLayoutDevicesAndErrors) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+    ASSERT_TRUE((*ns)->mkdir("/dev").has_value());
+
+    // 1. DevFs with null console returns NODEV on /dev/console I/O.
+    auto null_devfs = DevFs::make(nullptr);
+    ASSERT_TRUE((*ns)->mount("/dev", null_devfs).has_value());
+
+    // Verify exact directory listing order ("console", "null", "zero").
+    {
+        auto dev_dir = (*ns)->open("/dev", OpenMode::Read);
+        ASSERT_TRUE(dev_dir.has_value());
+        std::array<dir_entry, 8> entries{};
+        auto n = (*dev_dir)->read_dir(entries);
+        ASSERT_TRUE(n.has_value());
+        ASSERT_EQ(*n, 3ULL);
+        EXPECT_EQ(entries[0].name.view(), "console");
+        EXPECT_EQ(entries[1].name.view(), "null");
+        EXPECT_EQ(entries[2].name.view(), "zero");
+        for(std::size_t i = 0; i < 3; ++i) {
+            EXPECT_TRUE(is_stream(entries[i].id));
+            EXPECT_FALSE(is_dir(entries[i].id));
+            EXPECT_EQ(perm_bits(entries[i].mode), static_cast<Mode>(0666U));
+        }
+    }
+
+    {
+        auto con = (*ns)->open("/dev/console", OpenMode::ReadWrite);
+        ASSERT_TRUE(con.has_value());
+        EXPECT_TRUE((*con)->is_stream());
+        std::array<std::byte, 8> buf{};
+        EXPECT_EQ((*con)->read(buf).error(), uapi::err::NODEV);
+        EXPECT_EQ(write_str(**con, "hi").error(), uapi::err::NODEV);
+    }
+
+    // 2. /dev/null and /dev/zero semantics + Trunc/Append no-op on open.
+    {
+        auto devnull =
+            (*ns)->open("/dev/null", OpenMode::ReadWrite | OpenMode::Trunc | OpenMode::Append);
+        ASSERT_TRUE(devnull.has_value());
+        EXPECT_TRUE((*devnull)->is_stream());
+        std::array<std::byte, 16> buf{};
+        EXPECT_EQ(*(*devnull)->read(buf), 0ULL);
+        EXPECT_EQ(*write_str(**devnull, "discarded"), 9ULL);
+
+        auto devzero =
+            (*ns)->open("/dev/zero", OpenMode::ReadWrite | OpenMode::Trunc | OpenMode::Append);
+        ASSERT_TRUE(devzero.has_value());
+        EXPECT_TRUE((*devzero)->is_stream());
+        std::fill(buf.begin(), buf.end(), std::byte{0xAA});
+        EXPECT_EQ(*(*devzero)->read(buf), buf.size());
+        EXPECT_TRUE(
+            std::all_of(buf.begin(), buf.end(), [](std::byte b) { return b == std::byte{0}; }));
+        EXPECT_EQ(*write_str(**devzero, "ignored"), 7ULL);
+    }
+
+    // 3. ROFS and directory/path error semantics.
+    EXPECT_EQ((*ns)->open("/dev", OpenMode::Write).error(), uapi::err::ISDIR);
+    EXPECT_EQ((*ns)->open("/dev", OpenMode::Read | OpenMode::Trunc).error(), uapi::err::ISDIR);
+    EXPECT_EQ((*ns)->open("/dev", OpenMode::Read | OpenMode::Append).error(), uapi::err::ISDIR);
+    EXPECT_EQ((*ns)->create("/dev/newfile", OpenMode::Write, Mode::DefaultFile).error(),
+              uapi::err::ROFS);
+    EXPECT_EQ((*ns)->remove("/dev/null").error(), uapi::err::ROFS);
+    EXPECT_EQ((*ns)->wstat("/dev/null", stat_update{.mtime = 123ULL}).error(), uapi::err::ROFS);
+    EXPECT_EQ((*ns)->stat("/dev/missing").error(), uapi::err::NOENT);
+    EXPECT_EQ((*ns)->stat("/dev/null/child").error(), uapi::err::NOTDIR);
+
+    // 4. Mount DevFs backed by a mock CharDevice.
+    MockCharDevice mock_uart;
+    mock_uart.set_read_input("hello-uart");
+    auto live_devfs = DevFs::make(&mock_uart);
+    ASSERT_TRUE((*ns)->unmount("/dev").has_value());
+    ASSERT_TRUE((*ns)->mount("/dev", live_devfs).has_value());
+
+    {
+        auto con = (*ns)->open("/dev/console", OpenMode::ReadWrite | OpenMode::Trunc);
+        ASSERT_TRUE(con.has_value());
+        EXPECT_EQ(*write_str(**con, "out-bytes"), 9ULL);
+        EXPECT_EQ(mock_uart.written_output(), "out-bytes");
+        EXPECT_EQ(read_all(**con), "hello-uart");
+    }
+}
+
+TEST(FsDevFsTest, HeapFreeFidExhaustionAndGenerationReuse) {
+    auto devfs = DevFs::make(nullptr);
+    auto root = devfs->attach();
+    ASSERT_TRUE(root.has_value());
+
+    std::vector<OwnedFid> fids;
+    fids.reserve(DevFs::MAX_FIDS);
+    fids.emplace_back(devfs, root->fid);
+
+    for(std::size_t i = 1; i < DevFs::MAX_FIDS; ++i) {
+        auto cloned = devfs->clone(fids.front().id());
+        ASSERT_TRUE(cloned.has_value()) << i;
+        fids.emplace_back(devfs, *cloned);
+    }
+
+    // Slot table is full: both clone() and attach() must return NOMEM.
+    EXPECT_EQ(devfs->clone(fids.front().id()).error(), uapi::err::NOMEM);
+    EXPECT_EQ(devfs->attach().error(), uapi::err::NOMEM);
+
+    // Release one fid and verify stale FidId is rejected while slot is reused
+    // with a fresh generation.
+    const FidId stale_fid = fids.back().id();
+    fids.pop_back();
+    EXPECT_EQ(devfs->stat(stale_fid).error(), uapi::err::BADF);
+
+    auto reallocated = devfs->clone(fids.front().id());
+    ASSERT_TRUE(reallocated.has_value());
+    EXPECT_NE(*reallocated, stale_fid);
+    EXPECT_EQ(devfs->stat(stale_fid).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(stale_fid, OpenMode::Read).error(), uapi::err::BADF);
+
+    fids.emplace_back(devfs, *reallocated);
+    EXPECT_TRUE(devfs->stat(fids.back().id()).has_value());
+    EXPECT_EQ(devfs->clone(fids.front().id()).error(), uapi::err::NOMEM);
+}
+
+TEST(FsOpenFileStreamTest, SeekPreadPwriteReturnSpipeAndConcurrentReadWrite) {
+    MockCharDevice mock_uart;
+    mock_uart.set_read_input("pong");
+    mock_uart.set_block_read(true);
+
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+    ASSERT_TRUE((*ns)->mkdir("/dev").has_value());
+    ASSERT_TRUE((*ns)->mount("/dev", DevFs::make(&mock_uart)).has_value());
+
+    auto reg = (*ns)->create("/reg.txt", OpenMode::ReadWrite, Mode::DefaultFile);
+    ASSERT_TRUE(reg.has_value());
+    EXPECT_FALSE((*reg)->is_stream());
+
+    auto con = (*ns)->open("/dev/console", OpenMode::ReadWrite);
+    ASSERT_TRUE(con.has_value());
+    EXPECT_TRUE((*con)->is_stream());
+
+    // Stream OpenFile rejects seek, pread, and pwrite with SPIPE.
+    EXPECT_EQ((*con)->seek(0, SeekWhence::Set).error(), uapi::err::SPIPE);
+    EXPECT_EQ((*con)->seek(0, SeekWhence::Cur).error(), uapi::err::SPIPE);
+    EXPECT_EQ((*con)->seek(0, SeekWhence::End).error(), uapi::err::SPIPE);
+    std::array<std::byte, 4> buf{};
+    EXPECT_EQ((*con)->pread(0, buf).error(), uapi::err::SPIPE);
+    EXPECT_EQ(pwrite_str(**con, 0, "ab").error(), uapi::err::SPIPE);
+
+    // Concurrent read + write on the SAME stream OpenFile must not deadlock on
+    // OpenFile::m_lock or DevFs::m_lock.
+    std::string read_result;
+    std::thread reader([&]() { read_result = read_all(**con); });
+
+    mock_uart.wait_until_read_entered();
+    EXPECT_EQ(*write_str(**con, "ping"), 4ULL);
+    EXPECT_EQ(mock_uart.written_output(), "ping");
+
+    mock_uart.set_block_read(false);
+    reader.join();
+    EXPECT_EQ(read_result, "pong");
+}
+
+TEST(FsDevFsTest, FidGenerationWraparoundAndInvalidOpenedFidErrors) {
+    auto devfs = DevFs::make(nullptr);
+
+    // Cycle attach + clunk on slot 0 across the full 16-bit generation range
+    // (0xFFFF -> 1, skipping 0 so FidId never collides with INVALID_FID).
+    FidId prev_fid = INVALID_FID;
+    bool saw_max_gen = false;
+    bool saw_wrapped_gen_one = false;
+    for(uint32_t iter = 1; iter <= 65536U; ++iter) {
+        auto att = devfs->attach();
+        ASSERT_TRUE(att.has_value()) << iter;
+        const FidId fid = att->fid;
+        EXPECT_NE(fid, INVALID_FID);
+        const uint16_t gen = static_cast<uint16_t>((fid >> 16) & 0xFFFFU);
+        EXPECT_NE(gen, 0U);
+        if(gen == 0xFFFFU) {
+            saw_max_gen = true;
+        }
+        if(iter == 65536U) {
+            saw_wrapped_gen_one = (gen == 1U);
+        }
+        devfs->clunk(fid);
+        prev_fid = fid;
+    }
+    EXPECT_TRUE(saw_max_gen);
+    EXPECT_TRUE(saw_wrapped_gen_one);
+    EXPECT_EQ(devfs->stat(prev_fid).error(), uapi::err::BADF);
+
+    // Error handling on unknown/opened/invalid fids for open, clone, walk_one.
+    EXPECT_EQ(devfs->open(INVALID_FID, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(INVALID_FID).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(INVALID_FID, "null").error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(prev_fid, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(prev_fid).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(prev_fid, "null").error(), uapi::err::BADF);
+
+    auto att = devfs->attach();
+    ASSERT_TRUE(att.has_value());
+    OwnedFid root{devfs, att->fid};
+    EXPECT_EQ(devfs->walk_one(root.id(), "..").error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->walk_one(root.id(), "").error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->open(root.id(), static_cast<OpenMode>(0x3U)).error(), uapi::err::INVAL);
+
+    ASSERT_TRUE(devfs->open(root.id(), OpenMode::Read).has_value());
+    // Already-opened fid rejects repeat open(), clone(), and walk_one().
+    EXPECT_EQ(devfs->open(root.id(), OpenMode::Read).error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->clone(root.id()).error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->walk_one(root.id(), "null").error(), uapi::err::INVAL);
+}
+
+TEST(FsOpenFileSeekTest, MaxOffsetCheckPreservesCursor) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    auto f = (*ns)->create("/seek_cap.bin", OpenMode::ReadWrite, Mode::DefaultFile);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_EQ(*write_str(**f, "0123456789"), 10ULL);
+    ASSERT_EQ(*(*f)->seek(4, SeekWhence::Set), 4ULL);
+
+    constexpr uint64_t MAX_OFF = 100ULL;
+    // Set, Cur, and End exceeding max_offset must return INVAL and preserve tell() == 4.
+    EXPECT_EQ((*f)->seek(101, SeekWhence::Set, MAX_OFF).error(), uapi::err::INVAL);
+    EXPECT_EQ((*f)->tell(), 4ULL);
+    EXPECT_EQ((*f)->seek(97, SeekWhence::Cur, MAX_OFF).error(), uapi::err::INVAL);
+    EXPECT_EQ((*f)->tell(), 4ULL);
+    EXPECT_EQ((*f)->seek(91, SeekWhence::End, MAX_OFF).error(), uapi::err::INVAL);
+    EXPECT_EQ((*f)->tell(), 4ULL);
+
+    // Exact max_offset succeeds.
+    EXPECT_EQ(*(*f)->seek(100, SeekWhence::Set, MAX_OFF), 100ULL);
+    EXPECT_EQ((*f)->tell(), 100ULL);
+}
+
+TEST(FsMemFsTest, MaxFileSizeEnforcedWithNospc) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+
+    auto f = (*ns)->create("/cap.bin", OpenMode::ReadWrite, Mode::DefaultFile);
+    ASSERT_TRUE(f.has_value());
+    EXPECT_EQ(*write_str(**f, "ok"), 2ULL);
+
+    // wstat length > MemFs::MAX_FILE_SIZE -> NOSPC without mutating length.
+    stat_update huge{};
+    huge.length = MemFs::MAX_FILE_SIZE + 1;
+    EXPECT_EQ((*f)->wstat(huge).error(), uapi::err::NOSPC);
+    auto st = (*f)->stat();
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->length, 2ULL);
+
+    // pwrite crossing MemFs::MAX_FILE_SIZE -> NOSPC without mutating length.
+    EXPECT_EQ(pwrite_str(**f, MemFs::MAX_FILE_SIZE, "x").error(), uapi::err::NOSPC);
+    EXPECT_EQ(pwrite_str(**f, MemFs::MAX_FILE_SIZE - 1, "xy").error(), uapi::err::NOSPC);
+    st = (*f)->stat();
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->length, 2ULL);
+
+    // Sequential write from seek offset at MemFs::MAX_FILE_SIZE -> NOSPC.
+    ASSERT_EQ(*(*f)->seek(static_cast<int64_t>(MemFs::MAX_FILE_SIZE), SeekWhence::Set),
+              MemFs::MAX_FILE_SIZE);
+    EXPECT_EQ(write_str(**f, "z").error(), uapi::err::NOSPC);
+    EXPECT_EQ((*f)->tell(), MemFs::MAX_FILE_SIZE);
+    st = (*f)->stat();
+    ASSERT_TRUE(st.has_value());
+    EXPECT_EQ(st->length, 2ULL);
 }

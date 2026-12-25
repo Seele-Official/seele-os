@@ -3,7 +3,8 @@
 // Shared C-linkage (`extern "C"`) raw syscall declarations for kernel and
 // user space, grouped in `uapi::abi` and annotated with `uapi::syscall_nr`.
 //
-// Pointer arguments cross the user/kernel boundary through `USER_PTR(T)`:
+// Pointer arguments cross the user/kernel boundary through `USER_PTR(T)`
+// (defined in `src/uapi/syscall.h`):
 //   - User space sees ordinary C pointers (`T*`).
 //   - Kernel space (`SEELE_KERNEL`) sees `uapi::UserPtr<T>`, an opaque
 //     register-width wrapper that cannot be dereferenced directly and must be
@@ -12,12 +13,11 @@
 // Both sides share the exact RV64 LP64D register ABI (`a0..a5` args, `a0`
 // return value). `src/uapi/syscall_table.h` reflects over `uapi::abi` to
 // discover every syscall's number, symbol, name, and ABI signature:
-//   - Kernel code implements `uapi::abi::sys_*` in `src/kernel/proc/syscall.cc`.
+//   - Kernel code implements `uapi::abi::sys_*` in `src/kernel/syscall/`.
 //   - User-space `ecall` stubs are emitted in `src/user/crt/syscall.cc`.
 
 #include <cstddef>
 #include <cstdint>
-#include <type_traits>
 
 #include "uapi/syscall.h"
 
@@ -29,61 +29,76 @@ struct syscall_nr {
     uint64_t value;
 };
 
-#ifdef SEELE_KERNEL
-
-// Opaque, non-dereferenceable user-space pointer passed across the syscall ABI.
-// Holds the raw user virtual address with the same single-register layout as
-// `T*`, while preventing accidental direct dereference in S-mode.
-template <typename T>
-class UserPtr {
-public:
-    using value_type = T;
-
-    constexpr UserPtr() noexcept = default;
-
-    explicit constexpr UserPtr(uintptr_t raw) noexcept : m_raw(raw) {}
-
-    [[nodiscard]] constexpr uintptr_t raw() const noexcept {
-        return m_raw;
-    }
-
-    [[nodiscard]] constexpr bool is_null() const noexcept {
-        return m_raw == 0;
-    }
-
-    [[nodiscard]] explicit constexpr operator bool() const noexcept {
-        return m_raw != 0;
-    }
-
-private:
-    uintptr_t m_raw = 0;
-};
-
-static_assert(sizeof(UserPtr<void>) == sizeof(uintptr_t));
-static_assert(alignof(UserPtr<void>) == alignof(uintptr_t));
-static_assert(std::is_trivially_copyable_v<UserPtr<void>>);
-static_assert(std::is_standard_layout_v<UserPtr<void>>);
-
-#endif
-
 }  // namespace uapi
-
-#ifdef SEELE_KERNEL
-#define USER_PTR(T) uapi::UserPtr<T>
-#else
-#define USER_PTR(T) T*
-#endif
 
 namespace uapi::abi {
 
 extern "C" {
 
-    [[= uapi::syscall_nr{uapi::sys::READ}]] [[nodiscard]] int64_t sys_read(uint64_t fd,
+    [[= uapi::syscall_nr{uapi::sys::READ}]] [[nodiscard]] int64_t sys_read(uapi::Fd fd,
                                                                            USER_PTR(void) buf,
                                                                            size_t count) noexcept;
 
     [[= uapi::syscall_nr{uapi::sys::WRITE}]] [[nodiscard]] int64_t
-        sys_write(uint64_t fd, USER_PTR(const void) buf, size_t count) noexcept;
+        sys_write(uapi::Fd fd, USER_PTR(const void) buf, size_t count) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::PREAD}]] [[nodiscard]] int64_t
+        sys_pread(uapi::Fd fd, USER_PTR(void) buf, size_t count, int64_t offset) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::PWRITE}]] [[nodiscard]] int64_t
+        sys_pwrite(uapi::Fd fd, USER_PTR(const void) buf, size_t count, int64_t offset) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::LSEEK}]] [[nodiscard]] int64_t
+        sys_lseek(uapi::Fd fd, int64_t offset, uint32_t whence) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::CLOSE}]] [[nodiscard]] int64_t sys_close(uapi::Fd fd) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::DUP}]] [[nodiscard]] int64_t sys_dup(uapi::Fd oldfd) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::DUP2}]] [[nodiscard]] int64_t sys_dup2(uapi::Fd oldfd,
+                                                                           uapi::Fd newfd) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::OPEN}]] [[nodiscard]] int64_t sys_open(USER_PTR(const char)
+                                                                               path,
+                                                                           size_t path_len,
+                                                                           uint32_t flags,
+                                                                           uint32_t mode) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::MKDIR}]] [[nodiscard]] int64_t
+        sys_mkdir(USER_PTR(const char) path, size_t path_len, uint32_t mode) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::STAT}]] [[nodiscard]] int64_t sys_stat(USER_PTR(const char)
+                                                                               path,
+                                                                           size_t path_len,
+                                                                           USER_PTR(uapi::stat_info)
+                                                                               out) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::FSTAT}]] [[nodiscard]] int64_t
+        sys_fstat(uapi::Fd fd, USER_PTR(uapi::stat_info) out) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::READDIR}]] [[nodiscard]] int64_t
+        sys_readdir(uapi::Fd fd, USER_PTR(uapi::dir_entry) buf, size_t capacity) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::REMOVE}]] [[nodiscard]] int64_t
+        sys_remove(USER_PTR(const char) path, size_t path_len) noexcept;
+
+    [[= uapi::syscall_nr{
+        uapi::sys::RENAME}]] [[nodiscard]] int64_t sys_rename(USER_PTR(const char) old_path,
+                                                              size_t old_len,
+                                                              USER_PTR(const char) new_path,
+                                                              size_t new_len) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::TRUNCATE}]] [[nodiscard]] int64_t
+        sys_truncate(USER_PTR(const char) path, size_t path_len, int64_t length) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::FTRUNCATE}]] [[nodiscard]] int64_t
+        sys_ftruncate(uapi::Fd fd, int64_t length) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::CHDIR}]] [[nodiscard]] int64_t
+        sys_chdir(USER_PTR(const char) path, size_t path_len) noexcept;
+
+    [[= uapi::syscall_nr{uapi::sys::GETCWD}]] [[nodiscard]] int64_t
+        sys_getcwd(USER_PTR(char) buf, size_t size) noexcept;
 
     [[= uapi::syscall_nr{uapi::sys::EXIT}]] [[noreturn]] void sys_exit() noexcept;
 
@@ -99,20 +114,19 @@ extern "C" {
     [[= uapi::syscall_nr{
         uapi::sys::SHUTDOWN}]] [[nodiscard]] int64_t sys_shutdown(uint16_t code) noexcept;
 
-    [[= uapi::syscall_nr{
-        uapi::sys::CLOSE}]] [[nodiscard]] int64_t sys_close(uint64_t handle) noexcept;
-
     [[= uapi::syscall_nr{uapi::sys::SPAWN}]] [[nodiscard]] int64_t
-        sys_spawn(USER_PTR(const char) name, size_t name_len, USER_PTR(uint64_t) pid_out) noexcept;
+        sys_spawn(USER_PTR(const char) path,
+                  size_t path_len,
+                  USER_PTR(const uapi::spawn_opts) opts) noexcept;
 
     [[= uapi::syscall_nr{
         uapi::sys::OPEN_PROCESS}]] [[nodiscard]] int64_t sys_open_process(uint64_t pid) noexcept;
 
     [[= uapi::syscall_nr{uapi::sys::WAIT}]] [[nodiscard]] int64_t
-        sys_wait(uint64_t handle, USER_PTR(uapi::wait_status) status) noexcept;
+        sys_wait(uapi::Fd fd, USER_PTR(uapi::wait_status) status) noexcept;
 
-    [[= uapi::syscall_nr{uapi::sys::KILL}]] [[nodiscard]] int64_t
-        sys_kill(uint64_t handle, int64_t exit_code) noexcept;
+    [[= uapi::syscall_nr{
+        uapi::sys::KILL}]] [[nodiscard]] int64_t sys_kill(uapi::Fd fd, int64_t exit_code) noexcept;
 
     [[= uapi::syscall_nr{uapi::sys::THREAD_CREATE}]] [[nodiscard]] int64_t
         sys_thread_create(uintptr_t entry, uintptr_t user_sp, uint64_t arg) noexcept;

@@ -44,7 +44,7 @@ inline void assert_abs_path(std::string_view path) noexcept {
         if(i == start) {
             break;
         }
-        const std::string_view seg = raw_path.substr(start, i - start);
+        const std::string_view seg{raw_path.data() + start, i - start};
         if(seg == ".") {
             continue;
         }
@@ -114,6 +114,11 @@ RefPtr<Namespace> Namespace::clone() const noexcept {
         copy->m_heads.push_back(head);
     }
     return RefPtr<Namespace>::adopt(copy);
+}
+
+RefPtr<Chan> Namespace::root() const noexcept {
+    LockGuard guard{m_lock};
+    return m_root;
 }
 
 Namespace::mount_head* Namespace::find_head_locked(const Filesystem* fs,
@@ -497,8 +502,8 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
             }
             return base->create(trimmed, mode, perm);
         }
-        const std::string_view parent_rel = trimmed.substr(0, slash);
-        const std::string_view name = trimmed.substr(slash + 1);
+        const std::string_view parent_rel{trimmed.data(), slash};
+        const std::string_view name{trimmed.data() + slash + 1, trimmed.size() - slash - 1};
         if(!is_valid_name(name)) {
             return std::unexpected(uapi::err::INVAL);
         }

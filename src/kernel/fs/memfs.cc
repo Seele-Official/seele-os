@@ -102,6 +102,8 @@ MemFs::MemNode* MemFs::find_child_locked(MemNode& dir, std::string_view name) no
 }
 
 void MemFs::resize_chunks_locked(MemNode& node, uint64_t new_length) noexcept {
+    SEELE_ASSERT(new_length <= MAX_FILE_SIZE,
+                 "MemFs::resize_chunks_locked() exceeds MAX_FILE_SIZE");
     constexpr uint64_t CS = mem_chunk::DATA_SIZE;
     const uint64_t needed_chunks = (new_length == 0) ? 0 : ((new_length - 1) / CS + 1);
     const std::size_t current_chunks = node.chunks.size();
@@ -304,6 +306,9 @@ Result<std::size_t> MemFs::write(FidId fid,
         return std::unexpected(uapi::err::INVAL);
     }
     const uint64_t end = offset + data.size();
+    if(end > MAX_FILE_SIZE) {
+        return std::unexpected(uapi::err::NOSPC);
+    }
     if(end > node.length) {
         resize_chunks_locked(node, end);
     }
@@ -393,6 +398,9 @@ Result<void> MemFs::wstat(FidId fid, const stat_update& update) noexcept {
     if(update.length.has_value()) {
         if(fs::is_dir(node.id)) {
             return std::unexpected(uapi::err::ISDIR);
+        }
+        if(*update.length > MAX_FILE_SIZE) {
+            return std::unexpected(uapi::err::NOSPC);
         }
         resize_chunks_locked(node, *update.length);
     }

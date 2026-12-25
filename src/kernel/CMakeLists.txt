@@ -28,9 +28,11 @@ add_executable(kernel
     concurrency/semaphore.cc
     fdt/fdt.cc
     fs/chan.cc
+    fs/devfs.cc
     fs/memfs.cc
     fs/namespace.cc
     fs/open_file.cc
+    fs/vfs.cc
     platform/early_console.cc
     platform/platform.cc
     platform/device.cc
@@ -48,14 +50,18 @@ add_executable(kernel
     mm/vm.cc
     proc/elf_format.cc
     proc/elf_loader.cc
-    proc/handle_table.cc
+    proc/fd_table.cc
     proc/process.cc
     proc/process_manager.cc
-    proc/syscall.cc
     proc/thread.cc
     proc/user_programs.cc
     sched/switch.S
     sched/schedule.cc
+    syscall/dispatch.cc
+    syscall/sys_fs.cc
+    syscall/sys_io.cc
+    syscall/sys_misc.cc
+    syscall/sys_proc.cc
     cxx/new.cc
     cxx/runtime.cc
 )
@@ -69,6 +75,7 @@ if(SEELE_TESTS)
         test/proc_test.cc
         test/sync_test.cc
         test/user_test.cc
+        test/vfs_test.cc
     )
 endif()
 

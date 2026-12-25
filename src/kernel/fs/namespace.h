@@ -44,6 +44,9 @@ public:
     // Deep-copy this namespace's mount table into an independent `Namespace`.
     [[nodiscard]] RefPtr<Namespace> clone() const noexcept;
 
+    // Return a retained handle to the namespace's root `Chan`.
+    [[nodiscard]] RefPtr<Chan> root() const noexcept;
+
     // Core path resolution and mount table primitives.
     [[nodiscard]] Result<RefPtr<Chan>> walk(const Chan& base, std::string_view path) const noexcept;
     [[nodiscard]] Result<RefPtr<Chan>> walk(std::string_view abs_path) const noexcept;

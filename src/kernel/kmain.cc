@@ -14,6 +14,7 @@
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "drivers/registry.h"
+#include "fs/vfs.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "platform/device.h"
@@ -94,6 +95,30 @@ static void free_boot_stack() noexcept {
     }
 }
 
+// First runnable kernel thread on the boot hart. Runs with interrupts enabled
+// and a real current thread so late initialization (`fs::init()`, initial user
+// process startup, or the ktest runner) can use sleepable synchronization
+// primitives such as `Mutex` without boot-phase special cases.
+static void kernel_init() noexcept {
+    intr_on();
+    fs::init();
+
+#if SEELE_TESTS
+    ktest::runner_entry();
+#else
+    // Spawn the embedded user-mode shell process when an interactive
+    // character device is attached; an output-only early sink leaves this
+    // hart running idle silently. Dropping the returned handle runs the
+    // shell detached until its thread exits.
+    if(dev::active_char() != nullptr) {
+        auto shell = proc::spawn_user_program("shell");
+        if(!shell.has_value()) {
+            SEELE_PANIC("proc: failed to spawn embedded user shell (err={})", shell.error());
+        }
+    }
+#endif
+}
+
 extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 
     proc::Thread* idle_thread = nullptr;
@@ -152,21 +177,10 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // the installed external-interrupt controller.
         drivers::probe_all(platform::devices());
 
-#if SEELE_TESTS
-        (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::runner_entry);
-#else
-        // Spawn the embedded user-mode shell process when an interactive
-        // character device is attached; an output-only early sink leaves this
-        // hart running idle silently. Dropping the returned handle runs the
-        // shell detached until its thread exits.
-        if(dev::active_char() != nullptr) {
-            auto shell = proc::spawn_user_program("shell");
-            if(!shell.has_value()) {
-                SEELE_PANIC("proc: failed to spawn embedded user shell (err={})", shell.error());
-            }
-        }
-#endif
-
+        // Defer VFS setup and initial workload launch to a runnable kernel
+        // thread so sleepable primitives (`Mutex` / `FsMutex`) always see a
+        // real, interrupt-enabled thread context.
+        (void)proc::kernel_proc()->spawn_kernel_thread(&kernel_init);
         g_started.store(true, std::memory_order_release);
     } else {
         // Wait until the boot hart has initialized the shared kernel page

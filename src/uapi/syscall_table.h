@@ -7,7 +7,7 @@
 //
 // All ABI inspection, validation, and metadata extraction use C++26 reflection
 // (`<meta>`) directly without template traits or hand-maintained tables:
-//   - `src/kernel/proc/syscall.cc` dispatches `frame->a7` and unpacks `a0..a5`
+//   - `src/kernel/syscall/dispatch.cc` dispatches `frame->a7` and unpacks `a0..a5`
 //     by splicing each entry's reflected parameter types and function.
 //   - `src/user/crt/syscall.cc` emits the matching RV64 U-mode `ecall` stubs.
 

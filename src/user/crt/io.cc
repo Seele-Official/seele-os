@@ -10,7 +10,7 @@
 
 namespace user {
 
-void write_all(uint64_t fd, std::string_view text) noexcept {
+void write_all(uapi::Fd fd, std::string_view text) noexcept {
     std::size_t offset = 0;
     while(offset < text.size()) {
         const int64_t written = sys::write(fd, text.data() + offset, text.size() - offset);
@@ -38,15 +38,31 @@ void FdSink::flush() noexcept {
     m_count = 0;
 }
 
-void vprint(std::string_view fmt, format_args args) noexcept {
-    FdSink out{uapi::STDOUT_FD};
+void vfprint(uapi::Fd fd, std::string_view fmt, format_args args) noexcept {
+    FdSink out{fd};
     ::vformat_to(out, fmt, args);
 }
 
-void vprintln(std::string_view fmt, format_args args) noexcept {
-    FdSink out{uapi::STDOUT_FD};
+void vfprintln(uapi::Fd fd, std::string_view fmt, format_args args) noexcept {
+    FdSink out{fd};
     ::vformat_to(out, fmt, args);
     out.putc('\n');
+}
+
+void vprint(std::string_view fmt, format_args args) noexcept {
+    vfprint(uapi::STDOUT_FD, fmt, args);
+}
+
+void vprintln(std::string_view fmt, format_args args) noexcept {
+    vfprintln(uapi::STDOUT_FD, fmt, args);
+}
+
+void veprint(std::string_view fmt, format_args args) noexcept {
+    vfprint(uapi::STDERR_FD, fmt, args);
+}
+
+void veprintln(std::string_view fmt, format_args args) noexcept {
+    vfprintln(uapi::STDERR_FD, fmt, args);
 }
 
 }  // namespace user

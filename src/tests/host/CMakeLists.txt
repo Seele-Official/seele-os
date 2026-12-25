@@ -8,6 +8,7 @@ add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/drivers/virtio/virtqueue.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/chan.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/devfs.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/memfs.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/namespace.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/open_file.cc"

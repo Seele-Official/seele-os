@@ -2,8 +2,8 @@
 
 // Thin C++ convenience wrappers over the exported `extern "C"` syscall ABI in
 // `src/uapi/syscall_decl.h`. Raw callers may include `uapi/syscall_decl.h`
-// directly; this header adds C++ defaults, `std::string_view`, and user-thread
-// stack bootstrap.
+// directly; this header adds C++ defaults, `std::string_view`, `UniqueFd`,
+// and user-thread stack bootstrap.
 
 #include <cstddef>
 #include <cstdint>
@@ -30,12 +30,104 @@ static_assert(sizeof(thread_start_frame) == 16);
 
 }  // namespace detail
 
-[[nodiscard]] inline int64_t read(uint64_t fd, void* buf, size_t count) noexcept {
+struct FdCloser {
+    void operator() (uapi::Fd fd) const noexcept {
+        (void)uapi::abi::sys_close(fd);
+    }
+};
+
+using UniqueFd = UniqueResource<uapi::Fd, FdCloser, uapi::INVALID_FD>;
+static_assert(sizeof(UniqueFd) == sizeof(uapi::Fd));
+
+[[nodiscard]] inline int64_t read(uapi::Fd fd, void* buf, size_t count) noexcept {
     return uapi::abi::sys_read(fd, buf, count);
 }
 
-[[nodiscard]] inline int64_t write(uint64_t fd, const void* buf, size_t count) noexcept {
+[[nodiscard]] inline int64_t write(uapi::Fd fd, const void* buf, size_t count) noexcept {
     return uapi::abi::sys_write(fd, buf, count);
+}
+
+[[nodiscard]] inline int64_t pread(uapi::Fd fd, void* buf, size_t count, int64_t offset) noexcept {
+    return uapi::abi::sys_pread(fd, buf, count, offset);
+}
+
+[[nodiscard]] inline int64_t
+    pwrite(uapi::Fd fd, const void* buf, size_t count, int64_t offset) noexcept {
+    return uapi::abi::sys_pwrite(fd, buf, count, offset);
+}
+
+[[nodiscard]] inline int64_t lseek(uapi::Fd fd, int64_t offset, uint32_t whence) noexcept {
+    return uapi::abi::sys_lseek(fd, offset, whence);
+}
+
+[[nodiscard]] inline int64_t close(uapi::Fd fd) noexcept {
+    return uapi::abi::sys_close(fd);
+}
+
+[[nodiscard]] inline Result<UniqueFd> dup(uapi::Fd oldfd) noexcept {
+    const int64_t res = uapi::abi::sys_dup(oldfd);
+    if(res < 0) {
+        return std::unexpected(res);
+    }
+    return UniqueFd{static_cast<uapi::Fd>(res)};
+}
+
+[[nodiscard]] inline int64_t dup2(uapi::Fd oldfd, uapi::Fd newfd) noexcept {
+    return uapi::abi::sys_dup2(oldfd, newfd);
+}
+
+[[nodiscard]] inline Result<UniqueFd> open(std::string_view path,
+                                           uint32_t flags,
+                                           uint32_t mode = uapi::MODE_DEFAULT_FILE) noexcept {
+    const int64_t res = uapi::abi::sys_open(path.data(), path.size(), flags, mode);
+    if(res < 0) {
+        return std::unexpected(res);
+    }
+    return UniqueFd{static_cast<uapi::Fd>(res)};
+}
+
+[[nodiscard]] inline int64_t mkdir(std::string_view path,
+                                   uint32_t mode = uapi::MODE_DEFAULT_DIR) noexcept {
+    return uapi::abi::sys_mkdir(path.data(), path.size(), mode);
+}
+
+[[nodiscard]] inline int64_t stat(std::string_view path, uapi::stat_info* out) noexcept {
+    return uapi::abi::sys_stat(path.data(), path.size(), out);
+}
+
+[[nodiscard]] inline int64_t fstat(uapi::Fd fd, uapi::stat_info* out) noexcept {
+    return uapi::abi::sys_fstat(fd, out);
+}
+
+[[nodiscard]] inline int64_t readdir(uapi::Fd fd, uapi::dir_entry* buf, size_t capacity) noexcept {
+    return uapi::abi::sys_readdir(fd, buf, capacity);
+}
+
+[[nodiscard]] inline int64_t remove(std::string_view path) noexcept {
+    return uapi::abi::sys_remove(path.data(), path.size());
+}
+
+[[nodiscard]] inline int64_t rename(std::string_view old_path, std::string_view new_path) noexcept {
+    return uapi::abi::sys_rename(old_path.data(),
+                                 old_path.size(),
+                                 new_path.data(),
+                                 new_path.size());
+}
+
+[[nodiscard]] inline int64_t truncate(std::string_view path, int64_t length) noexcept {
+    return uapi::abi::sys_truncate(path.data(), path.size(), length);
+}
+
+[[nodiscard]] inline int64_t ftruncate(uapi::Fd fd, int64_t length) noexcept {
+    return uapi::abi::sys_ftruncate(fd, length);
+}
+
+[[nodiscard]] inline int64_t chdir(std::string_view path) noexcept {
+    return uapi::abi::sys_chdir(path.data(), path.size());
+}
+
+[[nodiscard]] inline int64_t getcwd(char* buf, size_t size) noexcept {
+    return uapi::abi::sys_getcwd(buf, size);
 }
 
 [[noreturn]] inline void thread_exit() noexcept {
@@ -62,44 +154,56 @@ inline void yield() noexcept {
     return uapi::abi::sys_shutdown(code);
 }
 
-[[nodiscard]] inline int64_t close(uint64_t handle) noexcept {
-    return uapi::abi::sys_close(handle);
-}
-
-inline constexpr uint64_t INVALID_HANDLE = ~uint64_t{0};
-
-struct HandleCloser {
-    void operator() (uint64_t handle) const noexcept {
-        (void)close(handle);
-    }
-};
-
-using UniqueHandle = UniqueResource<uint64_t, HandleCloser, INVALID_HANDLE>;
-static_assert(sizeof(UniqueHandle) == sizeof(uint64_t));
-
-[[nodiscard]] inline Result<UniqueHandle> spawn(std::string_view name,
-                                                uint64_t* pid_out = nullptr) noexcept {
-    const int64_t res = uapi::abi::sys_spawn(name.data(), name.size(), pid_out);
+[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path) noexcept {
+    const int64_t res = uapi::abi::sys_spawn(path.data(), path.size(), nullptr);
     if(res < 0) {
         return std::unexpected(res);
     }
-    return UniqueHandle{static_cast<uint64_t>(res)};
+    return UniqueFd{static_cast<uapi::Fd>(res)};
 }
 
-[[nodiscard]] inline Result<UniqueHandle> open_process(uint64_t pid) noexcept {
+[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path,
+                                            const uapi::spawn_opts* opts) noexcept {
+    const int64_t res = uapi::abi::sys_spawn(path.data(), path.size(), opts);
+    if(res < 0) {
+        return std::unexpected(res);
+    }
+    return UniqueFd{static_cast<uapi::Fd>(res)};
+}
+
+[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path,
+                                            const uapi::spawn_opts& opts) noexcept {
+    return spawn(path, &opts);
+}
+
+[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path, uint64_t* pid_out) noexcept {
+    if(pid_out == nullptr) {
+        return spawn(path);
+    }
+    const uapi::spawn_opts opts{
+        .argv = nullptr,
+        .argc = 0,
+        .fd_map = nullptr,
+        .fd_map_count = 0,
+        .pid_out = pid_out,
+    };
+    return spawn(path, &opts);
+}
+
+[[nodiscard]] inline Result<UniqueFd> open_process(uint64_t pid) noexcept {
     const int64_t res = uapi::abi::sys_open_process(pid);
     if(res < 0) {
         return std::unexpected(res);
     }
-    return UniqueHandle{static_cast<uint64_t>(res)};
+    return UniqueFd{static_cast<uapi::Fd>(res)};
 }
 
-[[nodiscard]] inline int64_t wait(uint64_t handle, uapi::wait_status* status = nullptr) noexcept {
-    return uapi::abi::sys_wait(handle, status);
+[[nodiscard]] inline int64_t wait(uapi::Fd fd, uapi::wait_status* status = nullptr) noexcept {
+    return uapi::abi::sys_wait(fd, status);
 }
 
-[[nodiscard]] inline int64_t kill(uint64_t handle, int64_t exit_code = -9) noexcept {
-    return uapi::abi::sys_kill(handle, exit_code);
+[[nodiscard]] inline int64_t kill(uapi::Fd fd, int64_t exit_code = -9) noexcept {
+    return uapi::abi::sys_kill(fd, exit_code);
 }
 
 // Spawn a new thread in the current process on `[..., stack_top)`. Stashes

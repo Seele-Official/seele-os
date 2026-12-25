@@ -21,10 +21,15 @@
 #include <string_view>
 #include <type_traits>
 
+#include "fs/chan.h"
+#include "fs/namespace.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
+#include "proc/fd_table.h"
 #include "proc/process.h"
 #include "uapi/syscall.h"
+#include "util/ref_ptr.h"
+#include "util/unique_ptr.h"
 
 namespace proc {
 
@@ -47,10 +52,15 @@ void init(Paddr kernel_pagetable) noexcept;
 
 // Allocate a new user process around private root `pagetable` (from
 // `vm::create_process_pagetable()`), assign the next monotonic PID (`>= 1`),
-// record `name`, register it, and return the initial `ProcessHandle`. Panics on
-// heap OOM.
+// record `name`, attach VFS `ns`/`cwd` (defaulting `ns` to `fs::root_namespace()`
+// and `cwd` to `ns->root()`) and optional pre-populated `fds` (defaulting
+// to an empty `FdTable`), register it in the global process table, and
+// return the initial `ProcessHandle`. Panics on heap OOM.
 [[nodiscard]] ProcessHandle create_process(vm::UniquePageTable pagetable,
-                                           std::string_view name = "") noexcept;
+                                           std::string_view name = "",
+                                           RefPtr<fs::Namespace> ns = {},
+                                           RefPtr<fs::Chan> cwd = {},
+                                           UniquePtr<FdTable> fds = {}) noexcept;
 
 // Look up a process by `pid`. Returns a strong `ProcessHandle` if found and
 // still alive (`ref_count() > 0`), or an empty handle otherwise.

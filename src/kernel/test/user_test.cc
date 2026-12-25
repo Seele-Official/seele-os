@@ -10,13 +10,17 @@
 #include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/semaphore.h"
+#include "fs/namespace.h"
+#include "fs/open_file.h"
+#include "fs/types.h"
+#include "fs/vfs.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "platform/platform.h"
 #include "proc/elf_format.h"
 #include "proc/elf_loader.h"
-#include "proc/handle_table.h"
+#include "proc/fd_table.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "proc/user_programs.h"
@@ -274,7 +278,7 @@ KTEST_CASE(user, embedded_programs_run_and_kill) {
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 }
 
-KTEST_CASE(user, handle_table_limits_and_cleanup) {
+KTEST_CASE(user, fd_table_limits_and_cleanup) {
     const size_t baseline_procs = proc::user_process_count();
 
     const uint32_t dummy_prog[] = {
@@ -289,28 +293,73 @@ KTEST_CASE(user, handle_table_limits_and_cleanup) {
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
 
     {
-        proc::HandleTable table{};
-        for(size_t i = 0; i < proc::MAX_HANDLES; ++i) {
-            const std::optional<proc::Handle> h = table.insert(proc::ProcessHandle{target});
+        proc::FdTable table{};
+        for(size_t i = 0; i < proc::MAX_FDS; ++i) {
+            const std::optional<uapi::Fd> h = table.insert(proc::ProcessHandle{target});
             KTEST_ASSERT(h.has_value());
-            KTEST_EXPECT_EQ(*h, proc::HANDLE_BASE + i);
+            KTEST_EXPECT_EQ(*h, static_cast<uapi::Fd>(i));
         }
-        KTEST_EXPECT_EQ(table.count(), proc::MAX_HANDLES);
+        KTEST_EXPECT_EQ(table.count(), proc::MAX_FDS);
 
-        // Table full: next insert must fail without taking ownership.
+        // Table full: next insert and dup must fail without taking ownership.
         KTEST_EXPECT(!table.insert(proc::ProcessHandle{target}).has_value());
+        KTEST_EXPECT_EQ(table.dup(0).error(), uapi::err::MFILE);
 
-        // Closing slot 5 lets the next insert reuse `HANDLE_BASE + 5`.
-        const proc::Handle mid = proc::HANDLE_BASE + 5;
-        KTEST_EXPECT(table.close(mid));
-        KTEST_EXPECT(!table.close(mid));
-        KTEST_EXPECT(!table.close(0));
-        KTEST_EXPECT(!table.get<proc::ProcessHandle>(mid));
+        // Out-of-range insert_at must fail without consuming the fd object.
+        KTEST_EXPECT(!table.insert_at(-1, proc::ProcessHandle{target}));
+        KTEST_EXPECT(
+            !table.insert_at(static_cast<uapi::Fd>(proc::MAX_FDS), proc::ProcessHandle{target}));
 
-        const std::optional<proc::Handle> reused = table.insert(proc::ProcessHandle{target});
+        // Closing slot 5 lets the next insert reuse `5`.
+        constexpr uapi::Fd MID = 5;
+        KTEST_EXPECT(table.close(MID));
+        KTEST_EXPECT(!table.close(MID));
+        KTEST_EXPECT(!table.close(-1));
+        KTEST_EXPECT(!table.close(static_cast<uapi::Fd>(proc::MAX_FDS)));
+        KTEST_EXPECT(!table.get<proc::ProcessHandle>(MID));
+
+        const std::optional<uapi::Fd> reused = table.insert(proc::ProcessHandle{target});
         KTEST_ASSERT(reused.has_value());
-        KTEST_EXPECT_EQ(*reused, mid);
-        KTEST_EXPECT(table.get<proc::ProcessHandle>(mid) == target);
+        KTEST_EXPECT_EQ(*reused, MID);
+        KTEST_EXPECT(table.get<proc::ProcessHandle>(MID) == target);
+
+        // Generic dup / dup2 across ProcessHandle and fs::OpenFile.
+        auto devnull = fs::root_namespace()->open("/dev/null", fs::OpenMode::ReadWrite);
+        KTEST_ASSERT(devnull.has_value());
+        KTEST_ASSERT(table.insert_at(1, RefPtr<fs::OpenFile>{*devnull}));
+        KTEST_EXPECT_EQ(table.count(), proc::MAX_FDS);
+        KTEST_EXPECT(table.get<RefPtr<fs::OpenFile>>(1).get() == devnull->get());
+        KTEST_EXPECT(!table.get<proc::ProcessHandle>(1));
+
+        // Close slot 2 and dup slot 1 (OpenFile) -> should land on slot 2.
+        KTEST_EXPECT(table.close(2));
+        auto dup_file = table.dup(1);
+        KTEST_ASSERT(dup_file.has_value());
+        KTEST_EXPECT_EQ(*dup_file, uapi::Fd{2});
+        KTEST_EXPECT(table.get<RefPtr<fs::OpenFile>>(2).get() == devnull->get());
+
+        // dup2 self no-op on both ProcessHandle and OpenFile.
+        KTEST_EXPECT_EQ(*table.dup2(0, 0), uapi::Fd{0});
+        KTEST_EXPECT_EQ(*table.dup2(1, 1), uapi::Fd{1});
+
+        // dup2 replacing occupied slot (ProcessHandle onto OpenFile, and vice versa).
+        KTEST_EXPECT_EQ(*table.dup2(0, 2), uapi::Fd{2});
+        KTEST_EXPECT(table.get<proc::ProcessHandle>(2) == target);
+        KTEST_EXPECT(!table.get<RefPtr<fs::OpenFile>>(2));
+        KTEST_EXPECT_EQ(table.count(), proc::MAX_FDS);
+
+        KTEST_EXPECT_EQ(*table.dup2(1, 0), uapi::Fd{0});
+        KTEST_EXPECT(table.get<RefPtr<fs::OpenFile>>(0).get() == devnull->get());
+        KTEST_EXPECT_EQ(table.count(), proc::MAX_FDS);
+
+        // dup / dup2 invalid descriptors.
+        KTEST_EXPECT_EQ(table.dup(-1).error(), uapi::err::BADF);
+        KTEST_EXPECT_EQ(table.dup2(1, -1).error(), uapi::err::BADF);
+        KTEST_EXPECT_EQ(table.dup2(1, static_cast<uapi::Fd>(proc::MAX_FDS)).error(),
+                        uapi::err::BADF);
+        KTEST_EXPECT(table.close(3));
+        KTEST_EXPECT_EQ(table.dup(3).error(), uapi::err::BADF);
+        KTEST_EXPECT_EQ(table.dup2(3, 4).error(), uapi::err::BADF);
 
         table.clear();
         KTEST_EXPECT_EQ(table.count(), size_t{0});
@@ -320,7 +369,7 @@ KTEST_CASE(user, handle_table_limits_and_cleanup) {
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 }
 
-KTEST_CASE(user, handle_process_and_thread_syscalls) {
+KTEST_CASE(user, fd_process_and_thread_syscalls) {
     const size_t baseline_procs = proc::user_process_count();
 
     vm::UniquePageTable pt = vm::create_process_pagetable();
@@ -347,6 +396,7 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     //   64..71  : uint64_t child_pid
     //   80..95  : uapi::wait_status status
     //   128..135: uint64_t worker_arg_seen (written by sibling thread)
+    //   160..199: uapi::spawn_opts pid_opts (pid_out -> TEST_DATA_VA + OFF_PID)
     //   256..895: uapi::proc_info proc_buf[16]
     constexpr int32_t OFF_PS = 0;
     constexpr int32_t OFF_SPIN = 16;
@@ -354,6 +404,7 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     constexpr int32_t OFF_PID = 64;
     constexpr int32_t OFF_STATUS = 80;
     constexpr int32_t OFF_WORKER_ARG = 128;
+    constexpr int32_t OFF_SPAWN_OPTS = 160;
     constexpr int32_t OFF_PROC_BUF = 256;
     constexpr int32_t WORKER_CODE_OFF = 0x800;  // 2048 bytes into TEST_CODE_VA
     constexpr Vaddr WORKER_STACK_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
@@ -362,6 +413,14 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     memcpy(data_dst + OFF_PS, "ps", 2);
     memcpy(data_dst + OFF_SPIN, "spin", 4);
     memcpy(data_dst + OFF_NOPE, "nope", 4);
+    const uapi::spawn_opts pid_opts{
+        .argv = {},
+        .argc = 0,
+        .fd_map = {},
+        .fd_map_count = 0,
+        .pid_out = uapi::UserPtr<uint64_t>{to_uint64(TEST_DATA_VA + OFF_PID)},
+    };
+    memcpy(data_dst + OFF_SPAWN_OPTS, &pid_opts, sizeof(pid_opts));
 
     // Worker thread at TEST_CODE_VA + WORKER_CODE_OFF:
     //   Receives `arg` in a0, stores it to TEST_DATA_VA + OFF_WORKER_ARG,
@@ -421,9 +480,9 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     // 3. SPAWN "ps", bad status ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
     p.emit(rv_addi(A0, S1, OFF_PS));
     p.li_small(A1, 2);
-    p.emit(rv_addi(A2, S1, OFF_PID));
+    p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 108);
+    p.fail_unless_ge(A0, 0, 108);
     p.mv(S4, A0);
 
     p.mv(A0, S4);
@@ -440,7 +499,7 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     p.emit(rv_ld(T0, S1, OFF_STATUS + 8));
     p.fail_unless_eq(T0, 0, 112);
 
-    // Repeat WAIT on same open handle must still succeed with status 0.
+    // Repeat WAIT on same open fd must still succeed with status 0.
     p.mv(A0, S4);
     p.emit(rv_addi(A1, S1, OFF_STATUS));
     p.syscall(uapi::sys::WAIT);
@@ -459,16 +518,16 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     p.syscall(uapi::sys::WAIT);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 116);
 
-    p.li_small(A0, 0);
+    p.li_small(A0, -1);
     p.syscall(uapi::sys::CLOSE);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 117);
 
-    // 4. SPAWN "spin", close original handle, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
+    // 4. SPAWN "spin", close original fd, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
     p.emit(rv_addi(A0, S1, OFF_SPIN));
     p.li_small(A1, 4);
-    p.emit(rv_addi(A2, S1, OFF_PID));
+    p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 118);
+    p.fail_unless_ge(A0, 0, 118);
     p.syscall(uapi::sys::CLOSE);
     p.fail_unless_eq(A0, 0, 119);
 
@@ -482,7 +541,7 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
 
     p.emit(rv_ld(A0, S1, OFF_PID));
     p.syscall(uapi::sys::OPEN_PROCESS);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 122);
+    p.fail_unless_ge(A0, 0, 122);
     p.mv(S5, A0);
 
     p.mv(A0, S5);
@@ -501,10 +560,10 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     p.syscall(uapi::sys::CLOSE);
     p.fail_unless_eq(A0, 0, 126);
 
-    // 5. OPEN_PROCESS(self) + self-WAIT -> INVAL (intentionally leave self handle open!)
+    // 5. OPEN_PROCESS(self) + self-WAIT -> INVAL (intentionally leave self fd open!)
     p.mv(A0, S2);
     p.syscall(uapi::sys::OPEN_PROCESS);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 127);
+    p.fail_unless_ge(A0, 0, 127);
     p.mv(S5, A0);
 
     p.mv(A0, S5);
@@ -580,14 +639,14 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
         p.emit(rv_bne(T0, T1, back_off));
     }
 
-    // 8. Leave an extra waited "ps" handle AND self-handle `S5` unclosed, then
-    //    exit via per-thread EXIT() as the last thread (tests automatic handle
+    // 8. Leave an extra waited "ps" fd AND self-fd `S5` unclosed, then
+    //    exit via per-thread EXIT() as the last thread (tests automatic fd
     //    table cleanup and default exit status 0).
     p.emit(rv_addi(A0, S1, OFF_PS));
     p.li_small(A1, 2);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 137);
+    p.fail_unless_ge(A0, 0, 137);
     p.li_small(A1, 0);
     p.syscall(uapi::sys::WAIT);
     p.fail_unless_eq(A0, 0, 138);
@@ -615,7 +674,7 @@ KTEST_CASE(user, handle_process_and_thread_syscalls) {
     const proc::exit_status status = uproc->wait();
     KTEST_EXPECT_EQ(status.code, int64_t{0});
     KTEST_EXPECT_EQ(status.fault_cause, uint64_t{0});
-    KTEST_EXPECT_EQ(uproc->handles().count(), size_t{0});
+    KTEST_EXPECT_EQ(uproc->fds().count(), size_t{0});
 
     uproc.reset();
     KTEST_ASSERT(
@@ -733,6 +792,7 @@ KTEST_CASE(user, umode_syscalls_and_exit) {
     riscv::fence_i();
 
     proc::ProcessHandle uproc = proc::create_process(std::move(pt));
+    KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
     const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
@@ -929,7 +989,7 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
     p.emit(rv_auipc(S1, 0x10));
     p.emit(rv_ld(A0, S1, 0));
     p.syscall(uapi::sys::OPEN_PROCESS);
-    p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 201);
+    p.fail_unless_ge(A0, 0, 201);
     p.li_small(A1, 0);
     p.syscall(uapi::sys::WAIT);
     p.li_small(A0, 0);
@@ -1011,6 +1071,7 @@ KTEST_CASE(user, read_interrupted_by_kill) {
     riscv::fence_i();
 
     proc::ProcessHandle reader = proc::create_process(std::move(pt), "reader");
+    KTEST_ASSERT(proc::attach_console_stdio(*reader).has_value());
     const std::optional<proc::Tid> tid = reader->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(tid.has_value());
 
@@ -1085,6 +1146,7 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
     riscv::fence_i();
 
     proc::ProcessHandle uproc = proc::create_process(std::move(pt), "mt_read_exit");
+    KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
     const std::optional<proc::Tid> t1 = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
     KTEST_ASSERT(t1.has_value());
 
@@ -1151,7 +1213,7 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         p.emit(rv_auipc(S1, 0x10));
         p.emit(rv_ld(A0, S1, 0));
         p.syscall(uapi::sys::OPEN_PROCESS);
-        p.fail_unless_ge(A0, static_cast<int32_t>(uapi::HANDLE_BASE), 211);
+        p.fail_unless_ge(A0, 0, 211);
         p.li_small(A1, 0);
         p.syscall(uapi::sys::WAIT);
         p.li_small(A0, 0);

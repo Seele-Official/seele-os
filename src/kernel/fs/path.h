@@ -32,7 +32,7 @@ struct split_path {
         while(i < path.size() && path[i] != '/') {
             ++i;
         }
-        if(i > start && path.substr(start, i - start) == "..") {
+        if(i > start && std::string_view{path.data() + start, i - start} == "..") {
             return true;
         }
     }
@@ -84,7 +84,7 @@ namespace path_detail {
         if(i == start) {
             continue;
         }
-        const std::string_view seg = raw.substr(start, i - start);
+        const std::string_view seg{raw.data() + start, i - start};
         if(seg != "." && seg != ".." && seg.size() > NAME_MAX) {
             return std::unexpected(uapi::err::NAMETOOLONG);
         }
@@ -132,8 +132,10 @@ namespace path_detail {
         return std::unexpected(uapi::err::INVAL);
     }
     const std::size_t slash = canonical_path.rfind('/');
-    const std::string_view parent = (slash == 0) ? "/" : canonical_path.substr(0, slash);
-    const std::string_view name = canonical_path.substr(slash + 1);
+    const std::string_view parent =
+        (slash == 0) ? "/" : std::string_view{canonical_path.data(), slash};
+    const std::string_view name{canonical_path.data() + slash + 1,
+                                canonical_path.size() - slash - 1};
     SEELE_ASSERT(is_valid_name(name), "split_parent_and_name: invalid canonical component");
     return split_path{.parent = parent, .name = name};
 }

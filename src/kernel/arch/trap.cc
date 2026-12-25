@@ -7,8 +7,8 @@
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "proc/process.h"
-#include "proc/syscall.h"
 #include "sched/schedule.h"
+#include "syscall/dispatch.h"
 
 using namespace riscv;
 using namespace riscv::registers;
@@ -131,12 +131,16 @@ extern "C" trap_scratch* usertrap(trap_frame* frame) {
                 frame->sstatus);
 
             SEELE_ASSERT(sched::current() != nullptr, "usertrap fault without current thread");
+            intr_on();
             proc::exit_current_process(-1, cause);
         }
     }
 
     SEELE_ASSERT(!is_intr_on(), "usertrap returning with interrupts enabled");
     if(sched::current()->process().is_exiting()) {
+        intr_on();
+        sched::current()->process().retire_current_thread();
+        intr_off();
         sched::exit_current();
     }
     return local_scratch();

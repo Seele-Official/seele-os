@@ -56,6 +56,9 @@ std::atomic<Tid> g_next_tid{1};
     SEELE_ASSERT(current != nullptr, "proc: user trampoline without current thread");
 
     if(current->process().is_exiting()) {
+        riscv::intr_on();
+        current->process().retire_current_thread();
+        riscv::intr_off();
         sched::exit_current();
     }
 

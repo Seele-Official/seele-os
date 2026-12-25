@@ -100,13 +100,33 @@ static_assert(enum_name(Vaddr{}, "none") == "none");
 static_assert(enum_cast<Paddr>(0ull) == std::nullopt);
 
 // Compile-time verification of reflected syscall metadata.
-static_assert(uapi::SYSCALL_COUNT == 15);
-static_assert(uapi::SYSCALL_TABLE.size() == 15);
+static_assert(uapi::SYSCALL_COUNT == 31);
+static_assert(uapi::SYSCALL_TABLE.size() == 31);
+static_assert(uapi::syscall_name(uapi::sys::GETCWD) == std::string_view{"sys_getcwd"});
+static_assert(uapi::syscall_name(uapi::sys::DUP) == std::string_view{"sys_dup"});
+static_assert(uapi::syscall_name(uapi::sys::CHDIR) == std::string_view{"sys_chdir"});
+static_assert(uapi::syscall_name(uapi::sys::CLOSE) == std::string_view{"sys_close"});
+static_assert(uapi::syscall_name(uapi::sys::LSEEK) == std::string_view{"sys_lseek"});
 static_assert(uapi::syscall_name(uapi::sys::READ) == std::string_view{"sys_read"});
 static_assert(uapi::syscall_name(uapi::sys::WRITE) == std::string_view{"sys_write"});
+static_assert(uapi::syscall_name(uapi::sys::PREAD) == std::string_view{"sys_pread"});
+static_assert(uapi::syscall_name(uapi::sys::PWRITE) == std::string_view{"sys_pwrite"});
 static_assert(uapi::syscall_name(uapi::sys::EXIT) == std::string_view{"sys_exit"});
 static_assert(uapi::syscall_name(uapi::sys::PROC_LIST) == std::string_view{"sys_proc_list"});
+static_assert(uapi::syscall_name(uapi::sys::DUP2) == std::string_view{"sys_dup2"});
+static_assert(uapi::syscall_name(uapi::sys::OPEN) == std::string_view{"sys_open"});
+static_assert(uapi::syscall_name(uapi::sys::MKDIR) == std::string_view{"sys_mkdir"});
+static_assert(uapi::syscall_name(uapi::sys::STAT) == std::string_view{"sys_stat"});
+static_assert(uapi::syscall_name(uapi::sys::FSTAT) == std::string_view{"sys_fstat"});
+static_assert(uapi::syscall_name(uapi::sys::READDIR) == std::string_view{"sys_readdir"});
+static_assert(uapi::syscall_name(uapi::sys::REMOVE) == std::string_view{"sys_remove"});
+static_assert(uapi::syscall_name(uapi::sys::RENAME) == std::string_view{"sys_rename"});
+static_assert(uapi::syscall_name(uapi::sys::TRUNCATE) == std::string_view{"sys_truncate"});
+static_assert(uapi::syscall_name(uapi::sys::FTRUNCATE) == std::string_view{"sys_ftruncate"});
 static_assert(uapi::syscall_name(999999) == std::nullopt);
+static_assert(uapi::sys::CLOSE == 57);
+static_assert(uapi::sys::OPEN == 1009);
+static_assert(uapi::sys::FTRUNCATE == 1017);
 
 TEST(ReflectionTest, GenericEnumConversions) {
     EXPECT_EQ(enum_name(PlainColor::Red), "Red");
@@ -157,6 +177,12 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
     size_t read_arity = 0;
     size_t exit_arity = 99;
     size_t spawn_arity = 0;
+    size_t open_arity = 0;
+    size_t rename_arity = 0;
+    size_t dup2_arity = 0;
+    size_t lseek_arity = 0;
+    size_t pread_arity = 0;
+    size_t getcwd_arity = 0;
 
     template for(constexpr uapi::syscall_desc entry: uapi::SYSCALL_TABLE) {
         constexpr auto number = entry.number;
@@ -170,14 +196,33 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
             exit_arity = arity;
         } else if constexpr(number == uapi::sys::SPAWN) {
             spawn_arity = arity;
+        } else if constexpr(number == uapi::sys::OPEN) {
+            open_arity = arity;
+        } else if constexpr(number == uapi::sys::RENAME) {
+            rename_arity = arity;
+        } else if constexpr(number == uapi::sys::DUP2) {
+            dup2_arity = arity;
+        } else if constexpr(number == uapi::sys::LSEEK) {
+            lseek_arity = arity;
+        } else if constexpr(number == uapi::sys::PREAD) {
+            pread_arity = arity;
+        } else if constexpr(number == uapi::sys::GETCWD) {
+            getcwd_arity = arity;
         }
     }
 
-    EXPECT_EQ(count, size_t{15});
+    EXPECT_EQ(count, size_t{31});
     EXPECT_EQ(read_arity, size_t{3});
     EXPECT_EQ(exit_arity, size_t{0});
     EXPECT_EQ(spawn_arity, size_t{3});
+    EXPECT_EQ(open_arity, size_t{4});
+    EXPECT_EQ(rename_arity, size_t{4});
+    EXPECT_EQ(dup2_arity, size_t{2});
+    EXPECT_EQ(lseek_arity, size_t{3});
+    EXPECT_EQ(pread_arity, size_t{4});
+    EXPECT_EQ(getcwd_arity, size_t{2});
     EXPECT_EQ(uapi::syscall_name(0), std::nullopt);
+    EXPECT_EQ(uapi::syscall_name(1001), std::nullopt);
 }
 
 TEST(ReflectionTest, EnumFormatters) {
