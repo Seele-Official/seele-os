@@ -143,8 +143,8 @@ KTEST_CASE(proc, manager_pid_and_traversal) {
 
     KTEST_EXPECT(!proc::find(999'999));
 
-    proc::ProcessHandle p1 = proc::create_process(vm::create_process_pagetable());
-    proc::ProcessHandle p2 = proc::create_process(vm::create_process_pagetable());
+    proc::ProcessHandle p1 = proc::Process::create(make_multithread_pagetable(0, 1));
+    proc::ProcessHandle p2 = proc::Process::create(make_multithread_pagetable(0, 1));
     const proc::Pid pid1 = p1->pid();
     const proc::Pid pid2 = p2->pid();
 
@@ -152,6 +152,15 @@ KTEST_CASE(proc, manager_pid_and_traversal) {
     KTEST_EXPECT(!p2->is_kernel());
     KTEST_EXPECT(pid1 >= proc::Pid{1});
     KTEST_EXPECT_EQ(pid2, pid1 + 1);
+    KTEST_EXPECT_EQ(p1->state(), proc::ProcessState::Created);
+    KTEST_EXPECT_EQ(p2->state(), proc::ProcessState::Created);
+    KTEST_EXPECT(!proc::find(pid1));
+    KTEST_EXPECT(!proc::find(pid2));
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+    KTEST_EXPECT_EQ(proc::process_count(), baseline_total);
+
+    (void)p1->start(SPIN_CODE_VA, thread_stack_top(0));
+    (void)p2->start(SPIN_CODE_VA, thread_stack_top(0));
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user + 2);
     KTEST_EXPECT_EQ(proc::process_count(), baseline_total + 2);
 
@@ -190,16 +199,20 @@ KTEST_CASE(proc, manager_pid_and_traversal) {
     });
     KTEST_EXPECT_EQ(stopped_after, size_t{1});
 
-    p1.reset();
+    p1->terminate(0);
+    (void)p1->wait();
     KTEST_EXPECT(!proc::find(pid1));
     KTEST_EXPECT_EQ(proc::find(pid2).get(), p2.get());
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user + 1);
     KTEST_EXPECT_EQ(proc::process_count(), baseline_total + 1);
+    p1.reset();
 
-    p2.reset();
+    p2->terminate(0);
+    (void)p2->wait();
     KTEST_EXPECT(!proc::find(pid2));
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
     KTEST_EXPECT_EQ(proc::process_count(), baseline_total);
+    p2.reset();
 }
 
 KTEST_CASE(proc, thread_query_and_terminate) {
@@ -210,7 +223,9 @@ KTEST_CASE(proc, thread_query_and_terminate) {
     {
         vm::UniquePageTable pt = make_multithread_pagetable(0, 1);
         KTEST_ASSERT(static_cast<bool>(pt));
-        proc::ProcessHandle uproc = proc::create_process(std::move(pt));
+        proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
+        KTEST_EXPECT_EQ(uproc->state(), proc::ProcessState::Created);
+        KTEST_EXPECT(!proc::find(uproc->pid()));
 
         uproc->terminate(17);
         KTEST_EXPECT_EQ(uproc->state(), proc::ProcessState::Exited);
@@ -236,22 +251,21 @@ KTEST_CASE(proc, thread_query_and_terminate) {
     {
         vm::UniquePageTable pt = make_multithread_pagetable(0, 2);
         KTEST_ASSERT(static_cast<bool>(pt));
-        proc::ProcessHandle uproc = proc::create_process(std::move(pt));
+        proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
         const proc::Pid pid = uproc->pid();
 
         Vaddr kstack1{};
         Vaddr kstack2{};
         {
             IntrGuard intr_guard{};
-            const std::optional<proc::Tid> t1 =
-                uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+            const proc::Tid t1 = uproc->start(SPIN_CODE_VA, thread_stack_top(0));
             const std::optional<proc::Tid> t2 =
                 uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(1));
-            KTEST_ASSERT(t1.has_value() && t2.has_value());
-            KTEST_EXPECT_NE(*t1, *t2);
+            KTEST_ASSERT(t2.has_value());
+            KTEST_EXPECT_NE(t1, *t2);
             KTEST_EXPECT_EQ(uproc->thread_count(), size_t{2});
 
-            KTEST_ASSERT(uproc->with_thread(*t1, [&](const proc::Thread& t) noexcept {
+            KTEST_ASSERT(uproc->with_thread(t1, [&](const proc::Thread& t) noexcept {
                 kstack1 = t.kstack().base();
                 KTEST_EXPECT_EQ(t.state(), proc::ThreadState::Ready);
                 KTEST_EXPECT(t.is_user());
@@ -267,7 +281,7 @@ KTEST_CASE(proc, thread_query_and_terminate) {
             bool saw_t2 = false;
             uproc->for_each_thread([&](const proc::Thread& t) noexcept {
                 ++seen;
-                if(t.tid() == *t1) {
+                if(t.tid() == t1) {
                     saw_t1 = true;
                 } else if(t.tid() == *t2) {
                     saw_t2 = true;
@@ -293,6 +307,8 @@ KTEST_CASE(proc, thread_query_and_terminate) {
         KTEST_EXPECT_EQ(uproc->thread_count(), size_t{0});
         KTEST_EXPECT(is_null(uproc->pagetable()));
         KTEST_EXPECT_EQ(uproc->satp(), uint64_t{0});
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+        KTEST_EXPECT(!proc::find(pid));
 
         const vm::k::UniqueStack slot_a = vm::k::alloc_stack();
         const vm::k::UniqueStack slot_b = vm::k::alloc_stack();
@@ -302,8 +318,6 @@ KTEST_CASE(proc, thread_query_and_terminate) {
         KTEST_EXPECT(same_pair);
 
         uproc.reset();
-        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
-        KTEST_EXPECT(!proc::find(pid));
     }
 }
 
@@ -312,19 +326,18 @@ KTEST_CASE(proc, multithread_cooperative_exit) {
 
     vm::UniquePageTable pt = make_multithread_pagetable(42, 2);
     KTEST_ASSERT(static_cast<bool>(pt));
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
 
     Vaddr kstack_spin{};
     Vaddr kstack_exit{};
     {
         IntrGuard intr_guard{};
-        const std::optional<proc::Tid> t_spin =
-            uproc->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+        const proc::Tid t_spin = uproc->start(SPIN_CODE_VA, thread_stack_top(0));
         const std::optional<proc::Tid> t_exit =
             uproc->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(1));
-        KTEST_ASSERT(t_spin.has_value() && t_exit.has_value());
+        KTEST_ASSERT(t_exit.has_value());
 
-        KTEST_ASSERT(uproc->with_thread(*t_spin, [&](const proc::Thread& t) noexcept {
+        KTEST_ASSERT(uproc->with_thread(t_spin, [&](const proc::Thread& t) noexcept {
             kstack_spin = t.kstack().base();
         }));
         KTEST_ASSERT(uproc->with_thread(*t_exit, [&](const proc::Thread& t) noexcept {
@@ -365,8 +378,9 @@ KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
         g_smp_baseline_user = proc::user_process_count();
         vm::UniquePageTable pt = make_multithread_pagetable(55, harts + 1);
         KTEST_ASSERT(static_cast<bool>(pt));
-        local_owner = proc::create_process(std::move(pt));
+        local_owner = proc::Process::create(std::move(pt));
         g_smp_pid = local_owner->pid();
+        (void)local_owner->start(SPIN_CODE_VA, thread_stack_top(0));
     }
     ktest::barrier();
 
@@ -392,14 +406,10 @@ KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
     ktest::barrier();
 
     if(self == 0) {
-        KTEST_EXPECT(local_owner->thread_count() >= harts - 1);
-        // Spawn one spinning thread on hart 0 too (covers 1-hart runs), plus
-        // the exiting thread that calls EXIT_GROUP(55).
-        const std::optional<proc::Tid> spin0 =
-            local_owner->spawn_user_thread(SPIN_CODE_VA, thread_stack_top(0));
+        KTEST_EXPECT(local_owner->thread_count() >= harts);
+        // Spawn the exiting thread that calls EXIT_GROUP(55).
         const std::optional<proc::Tid> exiter =
             local_owner->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(harts));
-        KTEST_ASSERT(spin0.has_value());
         KTEST_ASSERT(exiter.has_value());
 
         const proc::exit_status status = local_owner->wait();
@@ -456,7 +466,8 @@ KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
 
     // 1. Default VFS inheritance & 0-thread terminate() synchronous cleanup.
     {
-        proc::ProcessHandle p_def = proc::create_process(vm::create_process_pagetable(), "vfs_def");
+        proc::ProcessHandle p_def =
+            proc::Process::create(vm::create_process_pagetable(), "vfs_def");
         KTEST_ASSERT(static_cast<bool>(p_def->ns()));
         KTEST_ASSERT(static_cast<bool>(p_def->cwd()));
         KTEST_EXPECT_EQ(p_def->ns().get(), root_ns.get());
@@ -490,7 +501,7 @@ KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
         KTEST_ASSERT(static_cast<bool>(pt));
 
         proc::ProcessHandle child =
-            proc::create_process(std::move(pt), "vfs_inh", cloned_ns, *sub_chan);
+            proc::Process::create(std::move(pt), "vfs_inh", cloned_ns, *sub_chan);
         KTEST_EXPECT_EQ(child->ns().get(), cloned_ns.get());
         KTEST_ASSERT(static_cast<bool>(child->cwd()));
         KTEST_EXPECT_EQ(child->cwd()->path(), std::string_view{"/proc_vfs_test"});
@@ -502,9 +513,7 @@ KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
         KTEST_ASSERT(child->fds().insert(std::move(*ephem)).has_value());
         KTEST_EXPECT(root_ns->stat("/proc_vfs_test/ephem1").has_value());
 
-        const std::optional<proc::Tid> tid =
-            child->spawn_user_thread(EXIT_CODE_VA, thread_stack_top(0));
-        KTEST_ASSERT(tid.has_value());
+        (void)child->start(EXIT_CODE_VA, thread_stack_top(0));
 
         const proc::exit_status st = child->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{11});

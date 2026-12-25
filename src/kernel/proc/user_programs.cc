@@ -169,21 +169,19 @@ Result<ProcessHandle> spawn_user_program(std::string_view name) noexcept {
         }
     }
 
-    ProcessHandle process = proc::create_process(std::move(loaded.pagetable),
-                                                 name,
-                                                 std::move(ns),
-                                                 std::move(cwd),
-                                                 std::move(fds));
+    ProcessHandle process = Process::create(std::move(loaded.pagetable),
+                                            name,
+                                            std::move(ns),
+                                            std::move(cwd),
+                                            std::move(fds));
 
-    const std::optional<Tid> tid = process->spawn_user_thread(loaded.entry, loaded.user_sp);
-    if(tid.has_value()) {
-        LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {}, usp {})",
-                 process->name(),
-                 process->pid(),
-                 *tid,
-                 loaded.entry,
-                 loaded.user_sp);
-    }
+    const Tid tid = process->start(loaded.entry, loaded.user_sp);
+    LOG_INFO("proc: spawned user '{}' pid {} tid {} (entry {}, usp {})",
+             process->name(),
+             process->pid(),
+             tid,
+             loaded.entry,
+             loaded.user_sp);
     return process;
 }
 

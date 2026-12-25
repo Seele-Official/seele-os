@@ -13,7 +13,7 @@ namespace fs {
 
 namespace {
 
-// Kernel-lifetime borrowed root namespace pointer holding one manually retained
+// Kernel-lifetime borrowed root namespace pointer holding one leaked `RefPtr`
 // reference (avoids a global `RefPtr` static destructor / `__cxa_atexit`).
 std::atomic<Namespace*> g_root_ns{nullptr};
 
@@ -39,9 +39,7 @@ void init() noexcept {
         SEELE_PANIC("fs: failed to mount /dev (err={})", res.error());
     }
 
-    Namespace* const raw = ns.get();
-    raw->retain();
-    g_root_ns.store(raw, std::memory_order_release);
+    g_root_ns.store(ns.leak(), std::memory_order_release);
 }
 
 RefPtr<Namespace> root_namespace() noexcept {

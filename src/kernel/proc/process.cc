@@ -11,6 +11,7 @@
 #include "concurrency/lock_guard.h"
 #include "diag/console.h"
 #include "diag/panic.h"
+#include "fs/vfs.h"
 #include "mm/heap.h"
 #include "mm/vm.h"
 #include "proc/process_manager.h"
@@ -43,6 +44,34 @@ void AddressSpace::reset() noexcept {
     m_owned.reset();
 }
 
+ProcessHandle Process::create(vm::UniquePageTable pagetable,
+                              std::string_view name,
+                              RefPtr<fs::Namespace> ns,
+                              RefPtr<fs::Chan> cwd,
+                              UniquePtr<FdTable> fds) noexcept {
+    if(!ns) {
+        ns = fs::root_namespace();
+    }
+    if(!cwd && ns) {
+        cwd = ns->root();
+    }
+
+    const Paddr root_pa = pagetable.get();
+    AddressSpace space = AddressSpace::own_user(std::move(pagetable));
+    const Pid pid = detail::alloc_pid();
+
+    Process* const created =
+        new Process{pid, std::move(space), name, std::move(ns), std::move(cwd), std::move(fds)};
+
+    LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
+             pid,
+             created->name(),
+             vaddr(created),
+             root_pa);
+
+    return ProcessHandle::adopt(created);
+}
+
 Process::Process(Pid pid,
                  AddressSpace address_space,
                  std::string_view name,
@@ -52,6 +81,7 @@ Process::Process(Pid pid,
     m_pid(pid), m_address_space(std::move(address_space)),
     m_ns(pid != KERNEL_PID ? std::move(ns) : RefPtr<fs::Namespace>{}),
     m_cwd(pid != KERNEL_PID ? std::move(cwd) : RefPtr<fs::Chan>{}),
+    m_state(pid == KERNEL_PID ? ProcessState::Alive : ProcessState::Created),
     m_fds(pid != KERNEL_PID ? (fds ? std::move(fds) : make_unique<FdTable>())
                             : UniquePtr<FdTable>{}) {
     SEELE_ASSERT(pid != KERNEL_PID || !fds,
@@ -92,8 +122,14 @@ void Process::cleanup_vfs_and_fds() noexcept {
 
 void Process::on_zero_refs() noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: kernel process ref_count reached zero");
-    cleanup_vfs_and_fds();
-    detail::unregister_process(*this);
+    SEELE_ASSERT(m_state == ProcessState::Exited,
+                 "proc: destroying process pid {} in state {} (missing start() or terminate()?)",
+                 m_pid,
+                 static_cast<uint32_t>(m_state));
+    SEELE_ASSERT(!m_manager_node.is_linked(), "proc: destroying still-registered process");
+    SEELE_ASSERT((!m_fds || m_fds->count() == 0) && !m_ns && !m_cwd,
+                 "proc: destroying process pid {} with unreleased fds/VFS context",
+                 m_pid);
     LOG_DEBUG("proc: destroy pid {} ({})", m_pid, vaddr(this));
     delete this;
 }
@@ -118,7 +154,7 @@ void Process::set_cwd(RefPtr<fs::Chan> next) noexcept {
     RefPtr<fs::Chan> dropped{};
     {
         LockGuard guard{m_lock};
-        if(m_state == ProcessState::Alive) {
+        if(m_state == ProcessState::Created || m_state == ProcessState::Alive) {
             dropped = std::move(m_cwd);
             m_cwd = std::move(next);
         } else {
@@ -185,6 +221,51 @@ Tid Process::spawn_kernel_thread(void (*entry)()) noexcept {
     return tid;
 }
 
+Tid Process::start(Vaddr entry_pc, Vaddr user_sp, uint64_t arg) noexcept {
+    SEELE_ASSERT(!is_kernel(), "proc: start() requires a user process");
+    SEELE_ASSERT(to_uint64(user_sp) % 16 == 0,
+                 "proc: user stack pointer {} is not 16-byte aligned",
+                 user_sp);
+
+    UniquePtr<Thread> created{
+        new Thread{ProcessHandle::retain(this), entry_pc, user_sp, arg}
+    };
+    const Tid tid = created->tid();
+
+    struct StartContext {
+        Process* self;
+        UniquePtr<Thread>* thread;
+    };
+
+    StartContext ctx{this, &created};
+
+    detail::register_process(
+        *this,
+        [](void* raw_ctx) noexcept {
+            auto* const c = static_cast<StartContext*>(raw_ctx);
+            Process& self = *c->self;
+            LockGuard guard{self.m_lock};
+            SEELE_ASSERT(self.m_state == ProcessState::Created,
+                         "proc: start() called on pid {} in state {}",
+                         self.m_pid,
+                         static_cast<uint32_t>(self.m_state));
+            Thread* const raw = c->thread->release();
+            self.m_threads.push_back(raw);
+            self.m_active_threads = 1;
+            self.m_state = ProcessState::Alive;
+            sched::enqueue(raw);
+        },
+        &ctx);
+
+    LOG_DEBUG("proc: started user process pid {} tid {}, entry {}, usp {}",
+              m_pid,
+              tid,
+              entry_pc,
+              user_sp);
+
+    return tid;
+}
+
 std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
                                               Vaddr user_sp,
                                               uint64_t arg) noexcept {
@@ -203,6 +284,9 @@ std::optional<Tid> Process::spawn_user_thread(Vaddr entry_pc,
     size_t live_threads = 0;
     {
         LockGuard guard{m_lock};
+        SEELE_ASSERT(m_state != ProcessState::Created,
+                     "proc: spawn_user_thread() called before start() on pid {}",
+                     m_pid);
         if(m_state == ProcessState::Alive) {
             Thread* const raw = created.release();
             m_threads.push_back(raw);
@@ -245,7 +329,7 @@ void Process::terminate(int64_t code, uint64_t fault_cause) noexcept {
 
     {
         LockGuard guard{m_lock};
-        if(m_state == ProcessState::Alive) {
+        if(m_state == ProcessState::Created || m_state == ProcessState::Alive) {
             m_state = ProcessState::Exiting;
             m_exit_status = exit_status{code, fault_cause};
             for(Thread& thread: m_threads) {
@@ -258,6 +342,11 @@ void Process::terminate(int64_t code, uint64_t fault_cause) noexcept {
     reclaimed_as.reset();
 
     if(became_exited) {
+        // Only an unstarted `Created` process completes exit here; started
+        // processes transition to `Exited` in `reap_thread()`.
+        SEELE_ASSERT(!m_manager_node.is_linked(),
+                     "proc: terminate() completed exit on registered pid {}",
+                     m_pid);
         cleanup_vfs_and_fds();
         m_exited.count_down();
     }
@@ -365,6 +454,11 @@ void Process::reap_thread(Thread* dead) noexcept {
     reclaimed_as.reset();
 
     if(became_exited) {
+        // `owned_dead` keeps `this` alive while the table's strong reference
+        // drops, so `m_exited.count_down()` always completes before
+        // `on_zero_refs()`.
+        ProcessHandle table_ref = detail::unregister_process(*this);
+        table_ref.reset();
         m_exited.count_down();
     }
 }

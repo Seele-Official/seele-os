@@ -7,7 +7,7 @@
 - **对称后端协议**：`Namespace`、`Chan` 与 `OpenFile` 仅经 9P 风格的 `Filesystem` 接口与 move-only RAII `OwnedFid` 访问后端，不依赖具体文件系统实现。
 - **路径游标与打开会话分离**：`Chan` 是不可变的未打开路径游标。`OpenFile` 是带同步偏移游标的已打开会话，直接存入进程 `FdTable`。
 - **无 `cwd` 的挂载命名空间**：`Namespace` 按 `(Filesystem*, qid.path)` 维护挂载表，自身不保存 `cwd`。相对路径基准 `Chan` 由调用方（如 `Process`）显式传入。
-- **根命名空间初始化**：`fs::init()` 在开中断的 `kernel_init` 线程中创建以 `MemFs` 为根的 `Namespace`，建立 `/dev` 并挂载 `DevFs`。根 `Namespace` 以手动 retain 的裸指针保存，避免触发全局析构（`__cxa_atexit`）。
+- **根命名空间初始化**：`fs::init()` 在开中断的 `kernel_init` 线程中创建以 `MemFs` 为根的 `Namespace`，建立 `/dev` 并挂载 `DevFs`。根 `Namespace` 通过 `RefPtr::leak()` 转交为裸指针保存，避免触发全局析构（`__cxa_atexit`）。
 
 ## 关键设计取舍
 

@@ -1,18 +1,17 @@
 #include "proc/process_manager.h"
 
+#include <atomic>
 #include <cstddef>
 #include <new>
 #include <span>
 #include <string_view>
 #include <type_traits>
-#include <utility>
 #include <string.h>
 
 #include "concurrency/lock_guard.h"
 #include "concurrency/spinlock.h"
 #include "diag/console.h"
 #include "diag/panic.h"
-#include "fs/vfs.h"
 
 namespace proc {
 
@@ -62,60 +61,33 @@ public:
         return m_kernel_process;
     }
 
-    [[nodiscard]] ProcessHandle create_process(vm::UniquePageTable pagetable,
-                                               std::string_view name,
-                                               RefPtr<fs::Namespace> ns,
-                                               RefPtr<fs::Chan> cwd,
-                                               UniquePtr<FdTable> fds) noexcept {
-        SEELE_ASSERT(m_kernel_process != nullptr, "proc: create_process() before init()");
+    [[nodiscard]] Pid alloc_pid() noexcept {
+        SEELE_ASSERT(m_kernel_process != nullptr, "proc: alloc_pid() before init()");
+        return m_next_pid.fetch_add(1, std::memory_order_relaxed);
+    }
 
-        if(!ns) {
-            ns = fs::root_namespace();
+    void register_process(Process& proc, detail::StartCallback on_locked, void* ctx) noexcept {
+        SEELE_ASSERT(m_kernel_process != nullptr, "proc: register_process() before init()");
+        SEELE_ASSERT(!proc.is_kernel(), "proc: cannot register kernel process (pid 0)");
+        LockGuard guard{m_lock};
+        if(on_locked != nullptr) {
+            on_locked(ctx);
         }
-        if(!cwd && ns) {
-            cwd = ns->root();
-        }
-
-        const Paddr root_pa = pagetable.get();
-        AddressSpace space = AddressSpace::own_user(std::move(pagetable));
-        Pid pid = 0;
-        {
-            LockGuard guard{m_lock};
-            pid = m_next_pid++;
-        }
-
-        Process* const created =
-            new Process{pid, std::move(space), name, std::move(ns), std::move(cwd), std::move(fds)};
-        {
-            LockGuard guard{m_lock};
-            SEELE_ASSERT(m_processes.insert(created), "proc: duplicate pid {}", pid);
-        }
-
-        LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
-                 pid,
-                 created->name(),
-                 vaddr(created),
-                 root_pa);
-
-        return ProcessHandle::adopt(created);
+        SEELE_ASSERT(m_processes.insert(ProcessHandle::retain(&proc).leak()),
+                     "proc: duplicate pid {}",
+                     proc.pid());
     }
 
     [[nodiscard]] ProcessHandle find(Pid pid) noexcept {
         LockGuard guard{m_lock};
-        Process* const proc = m_processes.find(pid);
-        if(proc != nullptr && proc->try_retain()) {
-            return ProcessHandle::adopt(proc);
-        }
-        return {};
+        return ProcessHandle::retain(m_processes.find(pid));
     }
 
     [[nodiscard]] ProcessHandle find_if(detail::ProcessVisitor pred, void* ctx) noexcept {
         LockGuard guard{m_lock};
         for(Process& proc: m_processes) {
-            if(proc.ref_count() > 0 && pred(static_cast<const Process&>(proc), ctx)) {
-                if(proc.try_retain()) {
-                    return ProcessHandle::adopt(&proc);
-                }
+            if(pred(static_cast<const Process&>(proc), ctx)) {
+                return ProcessHandle::retain(&proc);
             }
         }
         return {};
@@ -124,9 +96,6 @@ public:
     void for_each(detail::ProcessVisitor visitor, void* ctx) const noexcept {
         LockGuard guard{m_lock};
         for(const Process& proc: m_processes) {
-            if(proc.ref_count() == 0) {
-                continue;
-            }
             if(!visitor(proc, ctx)) {
                 return;
             }
@@ -151,9 +120,6 @@ public:
             if(written == out.size()) {
                 break;
             }
-            if(proc.ref_count() == 0) {
-                continue;
-            }
             const process_state_snapshot snap = proc.snapshot_state();
             uapi::proc_info& dst = out[written++];
             dst = uapi::proc_info{};
@@ -171,20 +137,27 @@ public:
         return written;
     }
 
-    void unregister_process(Process& proc) noexcept {
+    [[nodiscard]] ProcessHandle unregister_process(Process& proc) noexcept {
         SEELE_ASSERT(!proc.is_kernel(), "proc: cannot unregister kernel process (pid 0)");
-        LockGuard guard{m_lock};
-        SEELE_ASSERT(m_processes.find(proc.pid()) == &proc,
-                     "proc: unregister_process() called on unregistered process pid {}",
-                     proc.pid());
-        m_processes.erase(&proc);
+        {
+            LockGuard guard{m_lock};
+            SEELE_ASSERT(m_processes.find(proc.pid()) == &proc,
+                         "proc: unregister_process() called on unregistered process pid {}",
+                         proc.pid());
+            m_processes.erase(&proc);
+        }
+        return ProcessHandle::adopt(&proc);
     }
 
 private:
+    static_assert(std::atomic<Pid>::is_always_lock_free,
+                  "ProcessManager PID atomic must not require libatomic helpers");
+
+    std::atomic<Pid> m_next_pid{1};
+
     // Guarded by `m_lock`:
     mutable Spinlock m_lock{};
     Process::ManagerTree m_processes{};
-    Pid m_next_pid = 1;
     Process* m_kernel_process = nullptr;
 };
 
@@ -203,16 +176,24 @@ alignas(Process) std::byte g_kernel_process_storage[sizeof(Process)]{};
 
 namespace detail {
 
+Pid alloc_pid() noexcept {
+    return g_process_manager.alloc_pid();
+}
+
+void register_process(Process& proc, StartCallback on_locked, void* ctx) noexcept {
+    g_process_manager.register_process(proc, on_locked, ctx);
+}
+
+ProcessHandle unregister_process(Process& proc) noexcept {
+    return g_process_manager.unregister_process(proc);
+}
+
 ProcessHandle find_if(ProcessVisitor pred, void* ctx) noexcept {
     return g_process_manager.find_if(pred, ctx);
 }
 
 void for_each(ProcessVisitor visitor, void* ctx) noexcept {
     g_process_manager.for_each(visitor, ctx);
-}
-
-void unregister_process(Process& proc) noexcept {
-    g_process_manager.unregister_process(proc);
 }
 
 }  // namespace detail
@@ -223,18 +204,6 @@ void init(Paddr kernel_pagetable) noexcept {
 
 Process* kernel_proc() noexcept {
     return g_process_manager.kernel_process();
-}
-
-ProcessHandle create_process(vm::UniquePageTable pagetable,
-                             std::string_view name,
-                             RefPtr<fs::Namespace> ns,
-                             RefPtr<fs::Chan> cwd,
-                             UniquePtr<FdTable> fds) noexcept {
-    return g_process_manager.create_process(std::move(pagetable),
-                                            name,
-                                            std::move(ns),
-                                            std::move(cwd),
-                                            std::move(fds));
 }
 
 ProcessHandle find(Pid pid) noexcept {

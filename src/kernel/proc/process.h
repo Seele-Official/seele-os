@@ -11,17 +11,31 @@
 // cooperative exit, and are lifetime-managed via `RefPtr<Process>`.
 //
 // Ownership invariant:
+// - `Process::create()` allocates an unregistered user process in
+//   `ProcessState::Created` (allocating its PID from `ProcessManager`).
+// - `Process::start()` atomically transitions `Created -> Alive`, enqueues the
+//   initial user thread, and registers a strong `ProcessHandle` in
+//   `ProcessManager` under `ProcessManager::m_lock -> Process::m_lock ->
+//   scheduler lock`.
 // - Every `Thread` holds a strong `ProcessHandle` (`RefPtr<Process>`) to its
 //   `Process`, keeping detached user processes (such as the embedded shell)
 //   alive until their last thread is reaped in `Process::reap_thread()`.
-// - User threads are created and enqueued atomically via `spawn_user_thread()`
-//   (no unstarted `Created` user threads sit in `m_threads`), preventing any
-//   reference cycle between `Process` and `Thread`.
+// - User threads are created and enqueued atomically via `start()` /
+//   `spawn_user_thread()` (no unstarted `Created` user threads sit in
+//   `m_threads`), preventing any reference cycle between `Process` and
+//   `Thread`.
 // - Every user thread calls `retire_current_thread()` in interrupts-enabled
 //   thread context before `sched::exit_current()`. When `m_active_threads`
 //   drops to zero, the retiring thread synchronously cleans up `m_fds`,
 //   `m_cwd`, and `m_ns` outside any spinlock so `reap_thread()` (`SIE == 0` /
 //   possibly in `idle`) never invokes sleepable `FsMutex::lock()`.
+// - When `reap_thread()` transitions a started process to `Exited`, it
+//   unregisters the process from `ProcessManager` and drops the table's strong
+//   reference before signaling `m_exited`. Pre-start cancellation calls
+//   `terminate()` to transition `Created -> Exited` directly.
+// - `Process::on_zero_refs()` asserts `m_state == ProcessState::Exited` so
+//   dropping an unstarted `Created` process without `start()` or `terminate()`
+//   fails loudly.
 //
 // Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> per-hart scheduler lock.
 // `FdTable::m_lock` is a strict leaf lock (never nests with other locks or
@@ -62,10 +76,13 @@ using Pid = uint64_t;
 constexpr Pid KERNEL_PID = 0;
 
 // Lifecycle state of a process. `PID 0` remains `Alive` forever.
+// `Alive`/`Exiting`/`Exited` values match `uapi::ProcState` wire encoding;
+// `Created` is internal and never appears in `ProcessManager`.
 enum class ProcessState : uint32_t {
-    Alive,    // running (or newly created)
-    Exiting,  // termination reason recorded; waiting for active thread(s) to exit
-    Exited,   // all threads detached/reaped, user address space freed, exit status final
+    Alive = 0,    // started and running
+    Exiting = 1,  // termination reason recorded; waiting for active thread(s) to exit
+    Exited = 2,   // all threads detached/reaped (or unstarted terminate), user AS freed
+    Created = 3,  // allocated by Process::create(), not yet started or registered
 };
 
 // Final termination status of a user process.
@@ -132,6 +149,19 @@ private:
 // state, and one-shot exit completion latch.
 class Process : public RefCounted<Process> {
 public:
+    // Allocate a new unregistered user process in `ProcessState::Created`
+    // around private root `pagetable` (from `vm::create_process_pagetable()`),
+    // assigning the next monotonic PID (`>= 1`), recording `name`, attaching VFS
+    // `ns`/`cwd` (defaulting `ns` to `fs::root_namespace()` and `cwd` to
+    // `ns->root()`) and optional pre-populated `fds` (defaulting to an empty
+    // `FdTable`). Callers must subsequently call either `start()` or
+    // `terminate()` before dropping the final handle. Panics on heap OOM.
+    [[nodiscard]] static ProcessHandle create(vm::UniquePageTable pagetable,
+                                              std::string_view name = "",
+                                              RefPtr<fs::Namespace> ns = {},
+                                              RefPtr<fs::Chan> cwd = {},
+                                              UniquePtr<FdTable> fds = {}) noexcept;
+
     ~Process() noexcept;
 
     Process(const Process&) = delete;
@@ -171,7 +201,8 @@ public:
     [[nodiscard]] RefPtr<fs::Chan> cwd() const noexcept;
     [[nodiscard]] vfs_context vfs() const noexcept;
 
-    // Replace `m_cwd` if `Alive` (dropping the replaced reference outside `m_lock`).
+    // Replace `m_cwd` if `Created` or `Alive` (dropping the replaced reference
+    // outside `m_lock`).
     void set_cwd(RefPtr<fs::Chan> next) noexcept;
 
     [[nodiscard]] Paddr pagetable() const noexcept;
@@ -184,7 +215,8 @@ public:
     [[nodiscard]] process_state_snapshot snapshot_state() const noexcept;
 
     [[nodiscard]] bool is_exiting() const noexcept {
-        return state() != ProcessState::Alive;
+        const ProcessState s = state();
+        return s == ProcessState::Exiting || s == ProcessState::Exited;
     }
 
     // Create a kernel thread in `PID 0` (`ThreadState::Created`, not enqueued).
@@ -196,10 +228,18 @@ public:
     // hart, returning its `Tid`. Requires `is_kernel()` and `vm::enable()`.
     [[nodiscard]] Tid spawn_kernel_thread(void (*entry)()) noexcept;
 
-    // Atomically create and enqueue a user-mode thread on the current hart with
-    // `user_sp` 16-byte aligned and initial `a0 == arg`. Returns its `Tid`, or
-    // `std::nullopt` if the process is already `Exiting`/`Exited`. Requires
-    // `!is_kernel()` and `vm::enable()`.
+    // Atomically transition this user process `Created -> Alive`, enqueue its
+    // initial user-mode thread on the current hart (`user_sp` 16-byte aligned,
+    // initial `a0 == arg`), and register a strong reference in `ProcessManager`.
+    // Returns the initial `Tid`. Requires `!is_kernel()`, `vm::enable()`, and
+    // `state() == ProcessState::Created`.
+    [[nodiscard]] Tid start(Vaddr entry_pc, Vaddr user_sp, uint64_t arg = 0) noexcept;
+
+    // Atomically create and enqueue an additional user-mode thread on the
+    // current hart with `user_sp` 16-byte aligned and initial `a0 == arg`.
+    // Returns its `Tid`, or `std::nullopt` if the process is already
+    // `Exiting`/`Exited`. Requires `!is_kernel()`, `vm::enable()`, and that
+    // `start()` has already been called.
     [[nodiscard]] std::optional<Tid> spawn_user_thread(Vaddr entry_pc,
                                                        Vaddr user_sp,
                                                        uint64_t arg = 0) noexcept;
@@ -242,11 +282,11 @@ public:
     }
 
     // Request termination of this user process with `(code, fault_cause)`.
-    // First termination reason wins (`Alive -> Exiting`); active threads
-    // observe `is_exiting()` and retire at their next U-mode entry/return
-    // boundary. If no threads remain, transitions immediately to `Exited`,
-    // frees the user address space, clears fds/VFS refs, and wakes
-    // `wait()` callers. Must not be called on `PID 0`.
+    // First termination reason wins (`Created`/`Alive -> Exiting`); active
+    // threads observe `is_exiting()` and retire at their next U-mode
+    // entry/return boundary. For an unstarted `Created` process, transitions
+    // immediately to `Exited`, frees the user address space, clears fds/VFS
+    // refs, and wakes `wait()` callers. Must not be called on `PID 0`.
     void terminate(int64_t code, uint64_t fault_cause = 0) noexcept;
 
     // Retire the calling user thread before `sched::exit_current()`. Must run

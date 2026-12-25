@@ -289,8 +289,8 @@ KTEST_CASE(user, fd_table_limits_and_cleanup) {
     vm::UniquePageTable pt = make_simple_user_pagetable(dummy_prog);
     KTEST_ASSERT(static_cast<bool>(pt));
 
-    proc::ProcessHandle target = proc::create_process(std::move(pt), "target");
-    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+    proc::ProcessHandle target = proc::Process::create(std::move(pt), "target");
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
     {
         proc::FdTable table{};
@@ -365,6 +365,7 @@ KTEST_CASE(user, fd_table_limits_and_cleanup) {
         KTEST_EXPECT_EQ(table.count(), size_t{0});
     }
 
+    target->terminate(0);
     target.reset();
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 }
@@ -667,9 +668,8 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
                             riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt), "syscall_test");
-    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "syscall_test");
+    (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status status = uproc->wait();
     KTEST_EXPECT_EQ(status.code, int64_t{0});
@@ -791,11 +791,10 @@ KTEST_CASE(user, umode_syscalls_and_exit) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
     KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
-    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
-    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+    (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status status = uproc->wait();
     KTEST_EXPECT_EQ(status.code, int64_t{42});
@@ -829,9 +828,8 @@ KTEST_CASE(user, umode_kernel_access_faults) {
     vm::UniquePageTable pt = make_simple_user_pagetable(prog);
     KTEST_ASSERT(static_cast<bool>(pt));
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt));
-    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
+    (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status status = uproc->wait();
     KTEST_EXPECT_EQ(status.fault_cause, riscv::csr::scause::LOAD_PAGE_FAULT);
@@ -846,8 +844,9 @@ KTEST_CASE(user, umode_kernel_access_faults) {
 KTEST_CASE(user, process_reclamation_and_detached_exit) {
     const size_t baseline_procs = proc::user_process_count();
 
-    // 1. A user process whose handle is dropped before any thread is created
-    //    must still reclaim its pagetable and user mappings on destruction.
+    // 1. An unstarted `Created` user process is not registered in
+    //    `ProcessManager`; calling `terminate()` transitions it to `Exited`
+    //    and reclaims its pagetable and user mappings before dropping the handle.
     {
         const uint32_t dummy_prog[] = {
             rv_addi(A0, X0, 0),
@@ -857,15 +856,19 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         vm::UniquePageTable pt = make_simple_user_pagetable(dummy_prog);
         KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle empty_proc = proc::create_process(std::move(pt));
-        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+        proc::ProcessHandle empty_proc = proc::Process::create(std::move(pt));
+        KTEST_EXPECT_EQ(empty_proc->state(), proc::ProcessState::Created);
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
         KTEST_EXPECT(!empty_proc->try_status().has_value());
+        empty_proc->terminate(-1);
+        KTEST_EXPECT_EQ(empty_proc->state(), proc::ProcessState::Exited);
+        KTEST_EXPECT(is_null(empty_proc->pagetable()));
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
     // 2. Shared ProcessHandle copies keep the lightweight process stub alive
-    //    until the final handle drops, while the thread's kstack slot and user
-    //    pagetable are reclaimed immediately on exit.
+    //    until the final handle drops, while the thread's kstack slot, user
+    //    pagetable, and ProcessManager entry are reclaimed immediately on exit.
     {
         const uint32_t prog[] = {
             rv_addi(A0, X0, 7),
@@ -875,15 +878,13 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         vm::UniquePageTable pt = make_simple_user_pagetable(prog);
         KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle h1 = proc::create_process(std::move(pt));
+        proc::ProcessHandle h1 = proc::Process::create(std::move(pt));
         proc::ProcessHandle h2 = h1;
         Vaddr saved_kstack{};
         {
             IntrGuard intr_guard{};
-            const std::optional<proc::Tid> tid =
-                h1->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-            KTEST_ASSERT(tid.has_value());
-            KTEST_ASSERT(h1->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+            const proc::Tid tid = h1->start(TEST_CODE_VA, vm::u::STACK_TOP);
+            KTEST_ASSERT(h1->with_thread(tid, [&](const proc::Thread& t) noexcept {
                 saved_kstack = t.kstack().base();
             }));
         }
@@ -892,6 +893,8 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         KTEST_EXPECT_EQ(st1.code, int64_t{7});
         KTEST_EXPECT_EQ(st1.fault_cause, uint64_t{0});
         KTEST_EXPECT(is_null(h1->pagetable()));
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+        KTEST_EXPECT(!proc::find(h1->pid()));
 
         // The exited thread's kstack slot must already be at the top of the
         // LIFO free list right after wait() returns.
@@ -900,7 +903,7 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         KTEST_EXPECT_EQ(reused.get(), saved_kstack);
 
         h1.reset();
-        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs + 1);
+        KTEST_EXPECT_EQ(h2->ref_count(), uint64_t{1});
 
         const proc::exit_status st2 = h2->wait();
         KTEST_EXPECT_EQ(st2.code, int64_t{7});
@@ -920,14 +923,12 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
         vm::UniquePageTable pt = make_simple_user_pagetable(prog);
         KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle detached = proc::create_process(std::move(pt));
+        proc::ProcessHandle detached = proc::Process::create(std::move(pt));
         Vaddr saved_kstack{};
         {
             IntrGuard intr_guard{};
-            const std::optional<proc::Tid> tid =
-                detached->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-            KTEST_ASSERT(tid.has_value());
-            KTEST_ASSERT(detached->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+            const proc::Tid tid = detached->start(TEST_CODE_VA, vm::u::STACK_TOP);
+            KTEST_ASSERT(detached->with_thread(tid, [&](const proc::Thread& t) noexcept {
                 saved_kstack = t.kstack().base();
             }));
             detached.reset();
@@ -1003,13 +1004,12 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle waiter = proc::create_process(std::move(pt), "waiter");
-    const std::optional<proc::Tid> tid = waiter->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    proc::ProcessHandle waiter = proc::Process::create(std::move(pt), "waiter");
+    const proc::Tid tid = waiter->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     KTEST_ASSERT(wait_with_yield([&]() noexcept {
         bool blocked = false;
-        (void)waiter->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+        (void)waiter->with_thread(tid, [&](const proc::Thread& t) noexcept {
             blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
         });
         return blocked;
@@ -1070,14 +1070,13 @@ KTEST_CASE(user, read_interrupted_by_kill) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle reader = proc::create_process(std::move(pt), "reader");
+    proc::ProcessHandle reader = proc::Process::create(std::move(pt), "reader");
     KTEST_ASSERT(proc::attach_console_stdio(*reader).has_value());
-    const std::optional<proc::Tid> tid = reader->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    const proc::Tid tid = reader->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     KTEST_ASSERT(wait_with_yield([&]() noexcept {
         bool blocked = false;
-        (void)reader->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+        (void)reader->with_thread(tid, [&](const proc::Thread& t) noexcept {
             blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
         });
         return blocked;
@@ -1145,14 +1144,13 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
         vm::u::map(pt.get(), STACK2_PAGE_VA, std::move(stack2_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt), "mt_read_exit");
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "mt_read_exit");
     KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
-    const std::optional<proc::Tid> t1 = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(t1.has_value());
+    const proc::Tid t1 = uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     KTEST_ASSERT(wait_with_yield([&]() noexcept {
         bool blocked = false;
-        (void)uproc->with_thread(*t1, [&](const proc::Thread& t) noexcept {
+        (void)uproc->with_thread(t1, [&](const proc::Thread& t) noexcept {
             blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
         });
         return blocked;
@@ -1229,14 +1227,12 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
                                 riscv::PTE_R | riscv::PTE_W));
         riscv::fence_i();
 
-        waiter_holder = proc::create_process(std::move(pt), "smp_waiter");
-        const std::optional<proc::Tid> tid =
-            waiter_holder->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-        KTEST_ASSERT(tid.has_value());
+        waiter_holder = proc::Process::create(std::move(pt), "smp_waiter");
+        const proc::Tid tid = waiter_holder->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
         KTEST_ASSERT(wait_with_yield([&]() noexcept {
             bool blocked = false;
-            (void)waiter_holder->with_thread(*tid, [&](const proc::Thread& t) noexcept {
+            (void)waiter_holder->with_thread(tid, [&](const proc::Thread& t) noexcept {
                 blocked = (t.state() == proc::ThreadState::BlockedInterruptible);
             });
             return blocked;

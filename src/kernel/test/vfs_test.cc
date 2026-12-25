@@ -321,13 +321,12 @@ void run_umode_prog(std::string_view proc_name, bool with_stdio, Fn&& build_fn) 
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt), proc_name);
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), proc_name);
     if(with_stdio) {
         KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
     }
 
-    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status st = uproc->wait();
     KTEST_EXPECT_EQ(st.code, int64_t{0});
@@ -1467,10 +1466,9 @@ KTEST_SMP_CASE(vfs, smp_concurrent_vfs_and_exit_cleanup) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::create_process(std::move(pt), "smp_vfs");
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "smp_vfs");
     KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
-    const std::optional<proc::Tid> tid = uproc->spawn_user_thread(TEST_CODE_VA, vm::u::STACK_TOP);
-    KTEST_ASSERT(tid.has_value());
+    (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status st = uproc->wait();
     KTEST_EXPECT_EQ(st.code, int64_t{0});

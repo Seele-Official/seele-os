@@ -195,9 +195,9 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
 
     elf::loaded_user_image loaded = SEELE_TRY_ERRNO(proc::load_user_program(path_sv, argv_span));
 
-    // Populate the child's standalone fd table before creating/registering
-    // the process. Every fd was already validated above, so insertion cannot
-    // fail before ownership transfers into `create_process()`.
+    // Populate the child's standalone fd table before creating the process.
+    // Every fd was already validated above, so insertion cannot fail before
+    // ownership transfers into `Process::create()`.
     UniquePtr<proc::FdTable> child_fds = make_unique<proc::FdTable>();
     for(uapi::Fd fd = 0; fd < 3; ++fd) {
         auto& obj = default_fds[static_cast<size_t>(fd)];
@@ -217,11 +217,11 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
     }
 
     proc::Process::vfs_context parent_vfs = current_proc.vfs();
-    proc::ProcessHandle child = proc::create_process(std::move(loaded.pagetable),
-                                                     path_sv,
-                                                     std::move(parent_vfs.ns),
-                                                     std::move(parent_vfs.cwd),
-                                                     std::move(child_fds));
+    proc::ProcessHandle child = proc::Process::create(std::move(loaded.pagetable),
+                                                      path_sv,
+                                                      std::move(parent_vfs.ns),
+                                                      std::move(parent_vfs.cwd),
+                                                      std::move(child_fds));
 
     const uint64_t child_pid = child->pid();
     proc::ProcessHandle child_ref = child;
@@ -245,15 +245,13 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
         }
     }
 
-    const std::optional<proc::Tid> tid = child->spawn_user_thread(loaded.entry, loaded.user_sp);
-    if(tid.has_value()) {
-        LOG_DEBUG("syscall: pid {} spawned '{}' pid {} tid {} as fd {}",
-                  current_proc.pid(),
-                  child->name(),
-                  child_pid,
-                  *tid,
-                  fd_guard.get());
-    }
+    const proc::Tid tid = child->start(loaded.entry, loaded.user_sp);
+    LOG_DEBUG("syscall: pid {} spawned '{}' pid {} tid {} as fd {}",
+              current_proc.pid(),
+              child->name(),
+              child_pid,
+              tid,
+              fd_guard.get());
 
     return static_cast<int64_t>(fd_guard.release());
 }

@@ -35,8 +35,6 @@ private:
     friend class RefCounted<CustomDestroy>;
 
     void on_zero_refs() noexcept {
-        // Verify try_retain() refuses promotion once ref_count has reached 0.
-        EXPECT_FALSE(try_retain());
         *m_hook_called = true;
         delete this;
     }
@@ -44,7 +42,14 @@ private:
     bool* m_hook_called;
 };
 
+template <typename T>
+concept HasPublicRetain = requires(T& t) { t.retain(); };
+template <typename T>
+concept HasPublicRelease = requires(T& t) { t.release(); };
+
 static_assert(std::is_trivially_destructible_v<RefCounted<Tracked>>);
+static_assert(!HasPublicRetain<Tracked>);
+static_assert(!HasPublicRelease<Tracked>);
 
 TEST(RefPtrTest, BasicLifecycleCopyMoveAndReset) {
     int destroyed = 0;
@@ -119,19 +124,42 @@ TEST(RefPtrTest, AssignmentReplacesPreviousTarget) {
     EXPECT_EQ(destroyed_b, 1);
 }
 
-TEST(RefPtrTest, TryRetainAndCustomZeroRefsHook) {
+TEST(RefPtrTest, CustomZeroRefsHook) {
     bool hook_called = false;
     auto* raw = new CustomDestroy{&hook_called};
     RefPtr<CustomDestroy> p1 = RefPtr<CustomDestroy>::adopt(raw);
 
-    ASSERT_TRUE(raw->try_retain());
-    RefPtr<CustomDestroy> p2 = RefPtr<CustomDestroy>::adopt(raw);
+    RefPtr<CustomDestroy> p2 = RefPtr<CustomDestroy>::retain(raw);
+    ASSERT_NE(p2, nullptr);
+    EXPECT_EQ(p2.get(), raw);
     EXPECT_EQ(raw->ref_count(), uint64_t{2});
 
     p1.reset();
     EXPECT_FALSE(hook_called);
     p2.reset();
     EXPECT_TRUE(hook_called);
+}
+
+TEST(RefPtrTest, LeakAndAdopt) {
+    RefPtr<Tracked> empty;
+    EXPECT_EQ(empty.leak(), nullptr);
+
+    int destroyed = 0;
+    Tracked* leaked = nullptr;
+    {
+        RefPtr<Tracked> p1 = RefPtr<Tracked>::adopt(new Tracked{42, &destroyed});
+        leaked = p1.leak();
+        EXPECT_EQ(p1, nullptr);
+        ASSERT_NE(leaked, nullptr);
+        EXPECT_EQ(leaked->id(), 42);
+        EXPECT_EQ(leaked->ref_count(), uint64_t{1});
+    }
+    EXPECT_EQ(destroyed, 0);
+
+    RefPtr<Tracked> adopted = RefPtr<Tracked>::adopt(leaked);
+    EXPECT_EQ(adopted->ref_count(), uint64_t{1});
+    adopted.reset();
+    EXPECT_EQ(destroyed, 1);
 }
 
 TEST(RefPtrTest, HostAssertFormattingAndNullDereference) {

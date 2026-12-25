@@ -5,9 +5,8 @@
 //
 // Zero heap overhead for control blocks, lock-free RV64A atomics (no libatomic
 // helpers), and trivially destructible `RefCounted` base (safe in static
-// placement storage). Supports `try_retain()` so non-owning registries (such as
-// `ProcessManager`) can safely promote raw pointers under a lock without racing
-// against concurrent destruction.
+// placement storage). Mutating primitives (`retain()`, `release()`) are
+// private to `RefCounted` so only `RefPtr` can manipulate reference counts.
 
 #include <atomic>
 #include <concepts>
@@ -27,26 +26,26 @@ public:
     RefCounted(RefCounted&&) = delete;
     RefCounted& operator= (RefCounted&&) = delete;
 
+    [[nodiscard]] uint64_t ref_count() const noexcept {
+        return m_ref_count.load(std::memory_order_acquire);
+    }
+
+protected:
+    void on_zero_refs() noexcept {
+        delete static_cast<Derived*>(this);
+    }
+
+private:
+    template <typename U>
+    friend class RefPtr;
+
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "RefCounted atomics must not require libatomic helpers");
+
     // Increment reference count. Precondition: `ref_count() > 0`.
     void retain() noexcept {
         const uint64_t prev = m_ref_count.fetch_add(1, std::memory_order_relaxed);
         SEELE_ASSERT(prev > 0, "RefCounted::retain() with zero ref_count");
-    }
-
-    // Atomically increment reference count iff it is currently > 0. Returns
-    // true if a new reference was acquired, or false if the object has already
-    // reached zero references and entered destruction.
-    [[nodiscard]] bool try_retain() noexcept {
-        uint64_t count = m_ref_count.load(std::memory_order_relaxed);
-        while(count > 0) {
-            if(m_ref_count.compare_exchange_weak(count,
-                                                 count + 1,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_relaxed)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     // Decrement reference count; invokes `Derived::on_zero_refs()` when the
@@ -58,19 +57,6 @@ public:
             static_cast<Derived*>(this)->on_zero_refs();
         }
     }
-
-    [[nodiscard]] uint64_t ref_count() const noexcept {
-        return m_ref_count.load(std::memory_order_acquire);
-    }
-
-protected:
-    void on_zero_refs() noexcept {
-        delete static_cast<Derived*>(this);
-    }
-
-private:
-    static_assert(std::atomic<uint64_t>::is_always_lock_free,
-                  "RefCounted atomics must not require libatomic helpers");
 
     std::atomic<uint64_t> m_ref_count{1};
 };
@@ -173,7 +159,7 @@ public:
     }
 
     // Adopt an already-held reference (e.g. freshly constructed `RefCounted`
-    // object with ref_count == 1, or after a successful `try_retain()`).
+    // object with ref_count == 1, or a pointer returned by `leak()`).
     [[nodiscard]] static RefPtr adopt(T* ptr) noexcept {
         return RefPtr{ptr};
     }
@@ -184,6 +170,15 @@ public:
             ptr->retain();
         }
         return RefPtr{ptr};
+    }
+
+    // Detach and return the raw pointer without decrementing ref_count. Caller
+    // assumes responsibility for the transferred reference (e.g. static
+    // kernel-lifetime storage or later `RefPtr::adopt()`).
+    [[nodiscard]] T* leak() noexcept {
+        T* const raw = m_ptr;
+        m_ptr = nullptr;
+        return raw;
     }
 
     [[nodiscard]] explicit operator bool() const noexcept {
