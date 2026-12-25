@@ -41,9 +41,6 @@ private:
         bool woken = false;
     };
 
-    static_assert(intrusive_node<waiter>,
-                  "WaitQueue::waiter must satisfy IntrusiveList's link contract");
-
 public:
     enum class WaitStatus : uint8_t {
         NoWait,          // `should_wait()` returned false; did not sleep

@@ -39,6 +39,7 @@
 #include "sched/sleep_mode.h"
 #include "uapi/syscall.h"
 #include "util/list.h"
+#include "util/rbtree.h"
 #include "util/ref_ptr.h"
 
 namespace proc {
@@ -273,10 +274,16 @@ private:
     Latch m_exited{};
 
     // Guarded by `ProcessManager`'s lock.
-    IntrusiveLink<Process> m_manager_link{};
+    IntrusiveRbNode<Process> m_manager_node{};
 
 public:
-    using ManagerList = IntrusiveList<Process, &Process::m_manager_link>;
+    struct PidKey {
+        [[nodiscard]] constexpr Pid operator() (const Process& proc) const noexcept {
+            return proc.pid();
+        }
+    };
+
+    using ManagerTree = IntrusiveRbTree<Process, PidKey, &Process::m_manager_node>;
 };
 
 // Terminate only the calling user thread. If this is the last attached thread

@@ -965,3 +965,49 @@ TEST(FsConcurrencyTest, ConcurrentOperationsAcrossThreads) {
     ASSERT_TRUE(st.has_value());
     EXPECT_EQ(st->length, static_cast<uint64_t>(THREADS * ITERS));
 }
+
+TEST(FsTest, MemFsSortedReadDirAndRenameReindex) {
+    auto root_fs = MemFs::make();
+    auto ns = Namespace::make(root_fs);
+    ASSERT_TRUE(ns.has_value());
+    ASSERT_TRUE((*ns)->mkdir("/sort").has_value());
+
+    // Create entries out of lexicographical order.
+    for(std::string_view name: {"/sort/z", "/sort/a", "/sort/m", "/sort/b"}) {
+        ASSERT_TRUE((*ns)->create(name, OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+    }
+
+    auto read_raw_order = [&]() -> std::vector<std::string> {
+        auto dir = (*ns)->open("/sort", OpenMode::Read);
+        EXPECT_TRUE(dir.has_value());
+        std::vector<std::string> names;
+        std::array<dir_entry, 2> batch{};
+        for(;;) {
+            auto n = (*dir)->read_dir(batch);
+            EXPECT_TRUE(n.has_value());
+            if(!n || *n == 0) {
+                break;
+            }
+            for(std::size_t i = 0; i < *n; ++i) {
+                names.emplace_back(batch[i].name.view());
+            }
+        }
+        return names;
+    };
+
+    EXPECT_EQ(read_raw_order(), (std::vector<std::string>{"a", "b", "m", "z"}));
+
+    // Rename "z" -> "aa" and verify tree re-indexing (old key gone, new order).
+    stat_update rename_z{};
+    rename_z.name = NameBuf{"aa"};
+    ASSERT_TRUE((*ns)->wstat("/sort/z", rename_z).has_value());
+    EXPECT_EQ((*ns)->stat("/sort/z").error(), uapi::err::NOENT);
+    EXPECT_TRUE((*ns)->stat("/sort/aa").has_value());
+    EXPECT_EQ(read_raw_order(), (std::vector<std::string>{"a", "aa", "b", "m"}));
+
+    // Renaming to the same name must succeed and keep order intact.
+    stat_update rename_same{};
+    rename_same.name = NameBuf{"m"};
+    ASSERT_TRUE((*ns)->wstat("/sort/m", rename_same).has_value());
+    EXPECT_EQ(read_raw_order(), (std::vector<std::string>{"a", "aa", "b", "m"}));
+}

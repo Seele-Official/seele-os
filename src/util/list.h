@@ -22,19 +22,19 @@
 // Embedded link pair allowing an object to participate in one or more
 // IntrusiveLists without offsetof or pointer casts.
 template <typename T>
-struct IntrusiveLink {
-    T* next = nullptr;
-    T* prev = nullptr;
+class IntrusiveLink {
+    template <typename U, IntrusiveLink<U> U::* Member>
+    friend class IntrusiveList;
 
+public:
     [[nodiscard]] constexpr bool is_linked() const noexcept {
-        return this->next != nullptr;
+        return m_next != nullptr;
     }
-};
 
-// Matches types exposing the default `IntrusiveLink<T> node` member hook.
-template <typename T>
-concept intrusive_node =
-    requires(T& value) { requires std::same_as<decltype(value.node), IntrusiveLink<T>>; };
+private:
+    T* m_next = nullptr;
+    T* m_prev = nullptr;
+};
 
 // Non-owning circular doubly linked list with no sentinel object (`m_head ==
 // nullptr` when empty; unlinked nodes have null links). Caller owns node
@@ -100,7 +100,7 @@ public:
         // every traversal.
         Iterator& operator++ () noexcept {
             SEELE_DASSERT(m_node != nullptr, "IntrusiveList: ++ past end()");
-            m_node = link(m_node).next;
+            m_node = link(m_node).m_next;
             if(m_node == m_list->m_head) {
                 m_node = nullptr;
             }
@@ -120,7 +120,7 @@ public:
         Iterator& operator-- () noexcept {
             SEELE_DASSERT(m_list != nullptr, "IntrusiveList: -- on a default iterator");
             SEELE_DASSERT(!m_list->empty(), "IntrusiveList: -- on an empty list");
-            m_node = m_node == nullptr ? link(m_list->m_head).prev : link(m_node).prev;
+            m_node = m_node == nullptr ? link(m_list->m_head).m_prev : link(m_node).m_prev;
             return *this;
         }
 
@@ -185,11 +185,11 @@ public:
     }
 
     [[nodiscard]] pointer back() noexcept {
-        return m_head == nullptr ? nullptr : link(m_head).prev;
+        return m_head == nullptr ? nullptr : link(m_head).m_prev;
     }
 
     [[nodiscard]] const_pointer back() const noexcept {
-        return m_head == nullptr ? nullptr : link(m_head).prev;
+        return m_head == nullptr ? nullptr : link(m_head).m_prev;
     }
 
     // Push an unlinked non-null node; asserts on null or already-linked nodes.
@@ -213,7 +213,7 @@ public:
             m_head = node;
             ++m_size;
         } else {
-            insert_after(link(m_head).prev, node);
+            insert_after(link(m_head).m_prev, node);
         }
     }
 
@@ -223,10 +223,10 @@ public:
         SEELE_ASSERT(node != nullptr, "IntrusiveList::insert_before(nullptr)");
         require_linked(position);
         require_unlinked(node);
-        link(node).prev = link(position).prev;
-        link(node).next = position;
-        link(link(position).prev).next = node;
-        link(position).prev = node;
+        link(node).m_prev = link(position).m_prev;
+        link(node).m_next = position;
+        link(link(position).m_prev).m_next = node;
+        link(position).m_prev = node;
         if(m_head == position) {
             m_head = node;
         }
@@ -238,10 +238,10 @@ public:
         SEELE_ASSERT(node != nullptr, "IntrusiveList::insert_after(nullptr)");
         require_linked(position);
         require_unlinked(node);
-        link(node).next = link(position).next;
-        link(node).prev = position;
-        link(link(position).next).prev = node;
-        link(position).next = node;
+        link(node).m_next = link(position).m_next;
+        link(node).m_prev = position;
+        link(link(position).m_next).m_prev = node;
+        link(position).m_next = node;
         ++m_size;
     }
 
@@ -251,7 +251,7 @@ public:
     }
 
     [[nodiscard]] T* pop_back() noexcept {
-        return empty() ? nullptr : take(link(m_head).prev);
+        return empty() ? nullptr : take(link(m_head).m_prev);
     }
 
     // Unlink `node` (must belong to this list); nullptr is a no-op.
@@ -262,19 +262,19 @@ public:
         SEELE_ASSERT(!empty(), "IntrusiveList::erase on an empty list");
         require_linked(node);
 
-        if(link(node).next == node) {
+        if(link(node).m_next == node) {
             // The only element: the ring collapses to the empty list.
             SEELE_ASSERT(m_head == node, "IntrusiveList::erase of a node that is not in this list");
             m_head = nullptr;
         } else {
-            link(link(node).prev).next = link(node).next;
-            link(link(node).next).prev = link(node).prev;
+            link(link(node).m_prev).m_next = link(node).m_next;
+            link(link(node).m_next).m_prev = link(node).m_prev;
             if(m_head == node) {
-                m_head = link(node).next;
+                m_head = link(node).m_next;
             }
         }
-        link(node).next = nullptr;
-        link(node).prev = nullptr;
+        link(node).m_next = nullptr;
+        link(node).m_prev = nullptr;
         --m_size;
     }
 
@@ -287,9 +287,9 @@ public:
         T* node = first;
         do {
             // Read the successor before clearing the node's links.
-            T* next = link(node).next;
-            link(node).next = nullptr;
-            link(node).prev = nullptr;
+            T* next = link(node).m_next;
+            link(node).m_next = nullptr;
+            link(node).m_prev = nullptr;
             node = next;
         } while(node != first);
         m_head = nullptr;
@@ -350,8 +350,8 @@ private:
 
     // A one-element ring is its own successor and predecessor.
     static void link_self(T* node) noexcept {
-        link(node).next = node;
-        link(node).prev = node;
+        link(node).m_next = node;
+        link(node).m_prev = node;
     }
 
     [[nodiscard]] T* take(T* node) noexcept {

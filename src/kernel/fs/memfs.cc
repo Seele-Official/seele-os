@@ -75,12 +75,7 @@ MemFs::mem_fid* MemFs::find_fid_locked(FidId fid) noexcept {
     if(fid == INVALID_FID) {
         return nullptr;
     }
-    for(mem_fid& entry: m_fids) {
-        if(entry.id == fid) {
-            return &entry;
-        }
-    }
-    return nullptr;
+    return m_fids.find(fid);
 }
 
 MemFs::mem_fid* MemFs::alloc_fid_locked(MemNode* node) noexcept {
@@ -89,7 +84,7 @@ MemFs::mem_fid* MemFs::alloc_fid_locked(MemNode* node) noexcept {
     fid->id = m_next_fid++;
     fid->node = node;
     ++node->fid_count;
-    m_fids.push_back(fid);
+    SEELE_ASSERT(m_fids.insert(fid), "MemFs::alloc_fid_locked() duplicate fid");
     return fid;
 }
 
@@ -103,12 +98,7 @@ MemFs::MemNode* MemFs::release_fid_node_locked(MemNode* node) noexcept {
 }
 
 MemFs::MemNode* MemFs::find_child_locked(MemNode& dir, std::string_view name) noexcept {
-    for(MemNode& child: dir.children) {
-        if(child.name.view() == name) {
-            return &child;
-        }
-    }
-    return nullptr;
+    return dir.children.find(name);
 }
 
 void MemFs::resize_chunks_locked(MemNode& node, uint64_t new_length) noexcept {
@@ -247,7 +237,7 @@ Result<qid> MemFs::create(FidId dir_fid, std::string_view name, OpenMode mode, M
     node->parent = &dir;
 
     // Parent directory owns the node in `children`; fid tracks `fid_count`.
-    dir.children.push_back(node);
+    SEELE_ASSERT(dir.children.insert(node), "MemFs::create() duplicate child name");
     ++dir.id.version;
 
     [[maybe_unused]] MemNode* dead_dir = release_fid_node_locked(&dir);
@@ -408,7 +398,12 @@ Result<void> MemFs::wstat(FidId fid, const stat_update& update) noexcept {
     }
 
     if(update.name.has_value()) {
-        node.name = *update.name;
+        if(update.name->view() != node.name.view()) {
+            node.parent->children.erase(&node);
+            node.name = *update.name;
+            SEELE_ASSERT(node.parent->children.insert(&node),
+                         "MemFs::wstat() duplicate child name on rename");
+        }
         ++node.parent->id.version;
     }
     if(update.mode.has_value()) {

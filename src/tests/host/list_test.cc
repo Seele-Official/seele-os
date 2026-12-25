@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <type_traits>
 #include <vector>
 
 #include "util/list.h"
@@ -11,7 +12,8 @@ struct item {
     int id = 0;
 };
 
-static_assert(intrusive_node<item>);
+static_assert(std::is_trivially_copyable_v<IntrusiveLink<item>>);
+static_assert(std::is_trivially_destructible_v<IntrusiveLink<item>>);
 
 TEST(ListTest, IntrusiveOperationsAndIterators) {
     IntrusiveList<item> list;
@@ -53,14 +55,12 @@ TEST(ListTest, IntrusiveOperationsAndIterators) {
     list.erase(&a);
     EXPECT_EQ(list.front(), &b);
     EXPECT_FALSE(a.node.is_linked());
-    EXPECT_EQ(a.node.next, nullptr);
-    EXPECT_EQ(a.node.prev, nullptr);
 
     EXPECT_EQ(list.pop_back(), &d);
     list.clear();
     EXPECT_TRUE(list.empty());
-    EXPECT_EQ(b.node.next, nullptr);
-    EXPECT_EQ(c.node.next, nullptr);
+    EXPECT_FALSE(b.node.is_linked());
+    EXPECT_FALSE(c.node.is_linked());
 }
 
 class DualNode {

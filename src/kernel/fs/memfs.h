@@ -18,6 +18,7 @@
 #include "fs/types.h"
 #include "mm/heap.h"
 #include "util/list.h"
+#include "util/rbtree.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 
@@ -65,7 +66,13 @@ private:
     struct MemNode {
         ~MemNode() noexcept;
 
-        IntrusiveLink<MemNode> sibling_link{};
+        struct ChildNameKey {
+            [[nodiscard]] constexpr std::string_view operator() (const MemNode& n) const noexcept {
+                return n.name.view();
+            }
+        };
+
+        IntrusiveRbNode<MemNode> sibling_node{};
         qid id{};
         Mode mode = Mode::None;
         uint64_t length = 0;
@@ -74,12 +81,18 @@ private:
         MemNode* parent = nullptr;
         uint32_t fid_count = 0;
         bool unlinked = false;
-        IntrusiveList<MemNode, &MemNode::sibling_link> children{};
+        IntrusiveRbTree<MemNode, ChildNameKey, &MemNode::sibling_node> children{};
         IntrusiveList<mem_chunk, &mem_chunk::link> chunks{};
     };
 
     struct mem_fid {
-        IntrusiveLink<mem_fid> link{};
+        struct FidKey {
+            [[nodiscard]] constexpr FidId operator() (const mem_fid& f) const noexcept {
+                return f.id;
+            }
+        };
+
+        IntrusiveRbNode<mem_fid> rb_node{};
         FidId id = INVALID_FID;
         MemNode* node = nullptr;
         bool is_open = false;
@@ -108,7 +121,7 @@ private:
     MemNode* m_root = nullptr;
     uint64_t m_next_qid_path = 2;
     FidId m_next_fid = 1;
-    IntrusiveList<mem_fid, &mem_fid::link> m_fids{};
+    IntrusiveRbTree<mem_fid, mem_fid::FidKey, &mem_fid::rb_node> m_fids{};
 };
 
 static_assert(sizeof(MemFs) <= heap::MAX_SIZE, "MemFs must fit within kernel heap::MAX_SIZE");

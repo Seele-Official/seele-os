@@ -23,7 +23,9 @@ add_executable(seele_host_tests
     fs_test.cc
     interface_test.cc
     list_test.cc
+    pointer_tag_pair_test.cc
     range_set_test.cc
+    rbtree_test.cc
     ref_ptr_test.cc
     reflection_test.cc
     result_test.cc

@@ -55,7 +55,7 @@ Process::Process(Pid pid, AddressSpace address_space, std::string_view name) noe
 }
 
 Process::~Process() noexcept {
-    SEELE_ASSERT(!m_manager_link.is_linked(), "proc: destroying still-registered process");
+    SEELE_ASSERT(!m_manager_node.is_linked(), "proc: destroying still-registered process");
     SEELE_ASSERT(m_threads.empty(),
                  "proc: destroying process pid {} with {} attached thread(s)",
                  m_pid,

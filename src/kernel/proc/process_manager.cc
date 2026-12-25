@@ -47,7 +47,7 @@ public:
         {
             LockGuard guard{m_lock};
             m_kernel_process = kproc;
-            m_processes.push_back(kproc);
+            SEELE_ASSERT(m_processes.insert(kproc), "proc: duplicate kernel pid");
         }
 
         LOG_INFO("proc: system process pid {} at {}, pagetable {}",
@@ -76,7 +76,7 @@ public:
         Process* const created = new Process{pid, std::move(space), name};
         {
             LockGuard guard{m_lock};
-            m_processes.push_back(created);
+            SEELE_ASSERT(m_processes.insert(created), "proc: duplicate pid {}", pid);
         }
 
         LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
@@ -90,10 +90,9 @@ public:
 
     [[nodiscard]] ProcessHandle find(Pid pid) noexcept {
         LockGuard guard{m_lock};
-        for(Process& proc: m_processes) {
-            if(proc.pid() == pid && proc.try_retain()) {
-                return ProcessHandle::adopt(&proc);
-            }
+        Process* const proc = m_processes.find(pid);
+        if(proc != nullptr && proc->try_retain()) {
+            return ProcessHandle::adopt(proc);
         }
         return {};
     }
@@ -169,7 +168,7 @@ public:
 private:
     // Guarded by `m_lock`:
     mutable Spinlock m_lock{};
-    Process::ManagerList m_processes{};
+    Process::ManagerTree m_processes{};
     Pid m_next_pid = 1;
     Process* m_kernel_process = nullptr;
 };
