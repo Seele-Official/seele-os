@@ -23,72 +23,74 @@ namespace {
 fdt::Tree g_tree;
 Info g_info;
 
-class RangeList {
-public:
-    RangeList(phys_range* items, size_t& count) noexcept : m_items(items), m_count(count) {}
-
-    void add(phys_range range) noexcept {
-        if(range.size == 0) {
-            return;
-        }
-        if(!range_fits(range.base, range.size)) {
-            LOG_WARN("platform: dropping region {}+{:#018x}: it wraps the address space",
-                     range.base,
-                     range.size);
-            return;
-        }
-        if(m_count == MAX_REGIONS) {
-            m_overflow = true;
-            return;
-        }
-        m_items[m_count++] = range;
+void add_usable(PhysRangeSet<MAX_REGIONS>& dst, phys_range range, bool& overflowed) noexcept {
+    if(range.size == 0) {
+        return;
     }
-
-    // Sort by base address and merge overlapping or adjacent ranges in place.
-    void normalize() noexcept {
-        m_count = normalize_ranges(std::span{m_items, m_count});
+    if(!range_fits(range.base, range.size)) {
+        LOG_WARN("platform: dropping usable region {}+{:#018x}: it wraps the address space",
+                 range.base,
+                 range.size);
+        return;
     }
-
-    [[nodiscard]] bool overflowed() const noexcept {
-        return m_overflow;
+    if(!dst.insert(range)) {
+        overflowed = true;
     }
+}
 
-private:
-    phys_range* m_items;
-    size_t& m_count;
-    bool m_overflow = false;
-};
+void add_required(PhysRangeSet<MAX_REGIONS>& dst, phys_range range, const char* name) noexcept {
+    if(range.size == 0) {
+        return;
+    }
+    if(!range_fits(range.base, range.size)) {
+        SEELE_PANIC("platform: {} memory region {}+{:#018x} wraps the address space",
+                    name,
+                    range.base,
+                    range.size);
+    }
+    if(!dst.insert(range)) {
+        SEELE_PANIC("platform: more than {} {} memory regions (raise SEELE_MAX_REGIONS)",
+                    MAX_REGIONS,
+                    name);
+    }
+}
 
 void collect_memory(const fdt::Tree& tree,
                     Paddr dtb,
-                    RangeList& usable,
-                    RangeList& reserved) noexcept {
-    // Reserve the DTB blob first so borrowed string_views remain backed even if
-    // firmware overflows the reserved table.
+                    PhysRangeSet<MAX_REGIONS>& usable,
+                    PhysRangeSet<MAX_REGIONS>& reserved,
+                    PhysRangeSet<MAX_REGIONS>& no_map,
+                    bool& usable_overflow) noexcept {
+    // Reserve the DTB blob first so borrowed string_views remain backed.
     if(to_uint64(dtb) != 0 && tree.size() != 0) {
-        reserved.add(phys_range{dtb, tree.size()});
+        add_required(reserved, phys_range{dtb, tree.size()}, "reserved");
     }
 
     tree.walk([&](fdt::Node node, std::span<const fdt::Node> ancestors) noexcept {
         if(const auto type = node.property("device_type").string(); type && *type == "memory") {
             for(const phys_range bank: node.regs(ancestors)) {
-                usable.add(bank);
+                add_usable(usable, bank, usable_overflow);
             }
         }
         return fdt::WalkAction::Continue;
     });
 
     for(const phys_range entry: tree.reserved_regions()) {
-        reserved.add(entry);
+        add_required(reserved, entry, "reserved");
     }
 
-    if(const fdt::Node reserved_memory = tree.find("/reserved-memory")) {
+    if(const fdt::Node reserved_memory = tree.find("/reserved-memory");
+       reserved_memory && reserved_memory.enabled()) {
         for(const fdt::Node child: reserved_memory.children()) {
             if(!child.enabled()) {
                 continue;
             }
+            const bool is_no_map = child.property("no-map").boolean();
             for(const phys_range entry: child.regs()) {
-                reserved.add(entry);
+                add_required(reserved, entry, "reserved");
+                if(is_no_map) {
+                    add_required(no_map, entry, "no-map");
+                }
             }
         }
     }
@@ -97,12 +99,29 @@ void collect_memory(const fdt::Tree& tree,
         const auto start = chosen.property("linux,initrd-start").u32_or_u64();
         const auto end = chosen.property("linux,initrd-end").u32_or_u64();
         if(start && end && *end > *start) {
-            reserved.add(phys_range{paddr(*start), *end - *start});
+            add_required(reserved, phys_range{paddr(*start), *end - *start}, "reserved");
         }
     }
 
-    usable.normalize();
-    reserved.normalize();
+    // The DTB must remain readable through the kernel direct map so borrowed
+    // string_views and FDT lookups stay valid for the kernel's lifetime.
+    if(to_uint64(dtb) != 0 && tree.size() != 0) {
+        const phys_range dtb_cover = page_aligned_cover(dtb, tree.size());
+        const Paddr dtb_end = range_end(dtb_cover.base, dtb_cover.size);
+        for(const phys_range entry: no_map) {
+            const phys_range cover = page_aligned_cover(entry.base, entry.size);
+            if(ranges_overlap(dtb_cover.base,
+                              dtb_end,
+                              cover.base,
+                              range_end(cover.base, cover.size))) {
+                SEELE_PANIC("platform: no-map region {}+{:#018x} overlaps DTB {}+{:#018x}",
+                            entry.base,
+                            entry.size,
+                            dtb,
+                            tree.size());
+            }
+        }
+    }
 }
 
 }  // namespace
@@ -120,9 +139,13 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
 
     enumerate_devices(g_tree);
 
-    RangeList usable{g_info.m_memory.m_usable, g_info.m_memory.m_usable_count};
-    RangeList reserved{g_info.m_memory.m_reserved, g_info.m_memory.m_reserved_count};
-    collect_memory(g_tree, dtb, usable, reserved);
+    bool usable_overflow = false;
+    collect_memory(g_tree,
+                   dtb,
+                   g_info.m_memory.m_usable,
+                   g_info.m_memory.m_reserved,
+                   g_info.m_memory.m_no_map,
+                   usable_overflow);
 
     bool hart_overflow = false;
     if(const fdt::Node cpus = g_tree.find("/cpus")) {
@@ -155,11 +178,8 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
         g_info.m_cmdline = chosen.property("bootargs").string().value_or(std::string_view{});
     }
 
-    if(usable.overflowed()) {
-        LOG_WARN("platform: more than {} usable memory regions, the tail was dropped", MAX_REGIONS);
-    }
-    if(reserved.overflowed()) {
-        LOG_WARN("platform: more than {} reserved memory regions, the tail was dropped",
+    if(usable_overflow) {
+        LOG_WARN("platform: more than {} usable memory regions, some regions were dropped",
                  MAX_REGIONS);
     }
     if(hart_overflow) {

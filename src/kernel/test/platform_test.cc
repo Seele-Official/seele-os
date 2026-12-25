@@ -3,12 +3,17 @@
 #include <span>
 #include <string.h>
 
+#include "linker.h"
 #include "arch/hart.h"
+#include "arch/riscv.h"
 #include "arch/trap.h"
+#include "boot/stack.h"
 #include "dev/char_device.h"
 #include "dev/power.h"
 #include "diag/console.h"
 #include "diag/console_sink.h"
+#include "mm/addr.h"
+#include "mm/vm.h"
 #include "platform/device.h"
 #include "platform/platform.h"
 #include "proc/thread.h"
@@ -23,7 +28,25 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     const platform::Info& info = platform::info();
     KTEST_EXPECT(!info.memory().usable().empty());
     KTEST_EXPECT(!info.memory().reserved().empty());
+    const auto no_map = info.memory().no_map();
+    for(size_t i = 0; i < no_map.size(); ++i) {
+        if(i > 0) {
+            const Paddr prev_end = range_end(no_map[i - 1].base, no_map[i - 1].size);
+            KTEST_EXPECT(prev_end < no_map[i].base);
+        }
+        if(no_map[i].size != 0 && no_map[i].base < vm::k::DIRECT_MAP_END) {
+            const uint64_t size = (no_map[i].size > vm::k::DIRECT_MAP_END - no_map[i].base)
+                                      ? (vm::k::DIRECT_MAP_END - no_map[i].base)
+                                      : no_map[i].size;
+            const phys_range cover = page_aligned_cover(no_map[i].base, size);
+            KTEST_EXPECT(!vm::k::translate(vm::k::p2v(cover.base), 0).has_value());
+            KTEST_EXPECT(!vm::k::translate(vm::k::p2v(cover.base + (cover.size - riscv::PGSIZE)), 0)
+                              .has_value());
+        }
+    }
     KTEST_EXPECT(!info.harts().empty());
+    KTEST_EXPECT(info.harts().size() <= boot::STACK_COUNT);
+    KTEST_EXPECT(boot::pool_size(info.harts().size()) <= linker::BOOT_STACK.size());
     KTEST_EXPECT(info.timebase_frequency() > 0);
     KTEST_EXPECT(console::attached());
     KTEST_EXPECT(dev::active_char() != nullptr);

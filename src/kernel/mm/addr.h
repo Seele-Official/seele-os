@@ -10,11 +10,11 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <span>
+#include <type_traits>
 
 #include "arch/riscv.h"
-#include "util/assert.h"
 #include "util/format.h"
+#include "util/range_set.h"
 
 enum class Paddr : uint64_t {};
 enum class Vaddr : uint64_t {};
@@ -147,41 +147,20 @@ template <address_like Address>
 // Half-open byte ranges [base, base + size)
 // ---------------------------------------------------------------------------
 
-struct phys_range {
-    Paddr base = null_paddr();
-    uint64_t size = 0;
-};
-
-// True when [begin, begin + size) does not overflow UINT64_MAX.
 template <address_like Address>
-[[nodiscard]] constexpr bool range_fits(Address begin, uint64_t size) noexcept {
-    return size <= UINT64_MAX - to_uint64(begin);
-}
+using addr_range = value_range<Address>;
 
-// End of [begin, begin + size), saturating at UINT64_MAX instead of wrapping.
-template <address_like Address>
-[[nodiscard]] constexpr Address range_end(Address begin, uint64_t size) noexcept {
-    return static_cast<Address>(range_fits(begin, size) ? to_uint64(begin) + size : UINT64_MAX);
-}
+using phys_range = addr_range<Paddr>;
+using virt_range = addr_range<Vaddr>;
 
-// True when [a_begin, a_end) and [b_begin, b_end) share at least one byte;
-// empty ranges overlap nothing.
-template <address_like Address>
-[[nodiscard]] constexpr bool
-    ranges_overlap(Address a_begin, Address a_end, Address b_begin, Address b_end) noexcept {
-    const uint64_t a_first = to_uint64(a_begin);
-    const uint64_t a_last = to_uint64(a_end);
-    const uint64_t b_first = to_uint64(b_begin);
-    const uint64_t b_last = to_uint64(b_end);
-    return a_first < a_last && b_first < b_last && a_first < b_last && b_first < a_last;
-}
+template <std::size_t Capacity>
+using PhysRangeSet = RangeSet<Paddr, Capacity>;
 
-// True when `address` lies in [begin, end).
-template <address_like Address>
-[[nodiscard]] constexpr bool range_contains(Address begin, Address end, Address address) noexcept {
-    const uint64_t value = to_uint64(address);
-    return to_uint64(begin) <= value && value < to_uint64(end);
-}
+template <std::size_t Capacity>
+using VirtRangeSet = RangeSet<Vaddr, Capacity>;
+
+static_assert(std::is_trivially_destructible_v<PhysRangeSet<1>>,
+              "PhysRangeSet must be trivially destructible for static kernel storage");
 
 // True when page [page, page + PGSIZE) overlaps [begin, begin + size).
 // `page` must be page aligned; `size == 0` overlaps nothing.
@@ -190,107 +169,20 @@ template <address_like Address>
     return ranges_overlap(page, range_end(page, riscv::PGSIZE), begin, range_end(begin, size));
 }
 
-// Sort `ranges` by base address and merge overlapping or adjacent intervals in
-// place. Returns the number of merged ranges written to the prefix of `ranges`.
-[[nodiscard]] constexpr size_t normalize_ranges(std::span<phys_range> ranges) noexcept {
-    for(size_t i = 1; i < ranges.size(); ++i) {
-        const phys_range key = ranges[i];
-        size_t j = i;
-        while(j > 0 && ranges[j - 1].base > key.base) {
-            ranges[j] = ranges[j - 1];
-            --j;
-        }
-        ranges[j] = key;
+// Expand [base, base + size) outward to whole page boundaries, saturating the
+// upper bound at UINT64_MAX instead of wrapping. Zero-sized and
+// saturated-to-empty ranges (`range_end(base, size) <= base`, i.e.
+// `base == UINT64_MAX`) stay zero-sized at `align_down(base)`.
+template <address_like Address>
+[[nodiscard]] constexpr addr_range<Address> page_aligned_cover(Address base,
+                                                               uint64_t size) noexcept {
+    const Address lo = align_down(base);
+    const Address end = range_end(base, size);
+    if(size == 0 || end <= base) {
+        return addr_range<Address>{lo, 0};
     }
-
-    size_t out = 0;
-    for(const phys_range& candidate: ranges) {
-        if(out > 0) {
-            phys_range& prev = ranges[out - 1];
-            const Paddr prev_end = range_end(prev.base, prev.size);
-            if(candidate.base <= prev_end) {
-                const Paddr cand_end = range_end(candidate.base, candidate.size);
-                if(cand_end > prev_end) {
-                    prev.size = cand_end - prev.base;
-                }
-                continue;
-            }
-        }
-        ranges[out++] = candidate;
-    }
-    return out;
-}
-
-// Visit every non-empty half-open sub-range in the set difference `base \ cut`
-// for sorted, non-overlapping half-open interval lists (empty intervals in
-// either input are ignored).
-template <typename Fn>
-constexpr void for_each_subtracted_range(std::span<const phys_range> base,
-                                         std::span<const phys_range> cut,
-                                         Fn&& fn) noexcept {
-    size_t cut_idx = 0;
-
-    for(const phys_range& b: base) {
-        if(b.size == 0) {
-            continue;
-        }
-        Paddr cur = b.base;
-        const Paddr b_end = range_end(b.base, b.size);
-
-        while(cut_idx < cut.size()) {
-            const phys_range& c = cut[cut_idx];
-            if(c.size == 0) {
-                ++cut_idx;
-                continue;
-            }
-            const Paddr c_end = range_end(c.base, c.size);
-            if(c_end <= cur) {
-                ++cut_idx;
-                continue;
-            }
-            if(c.base >= b_end) {
-                break;
-            }
-            if(c.base > cur) {
-                fn(phys_range{cur, c.base - cur});
-            }
-            if(c_end >= b_end) {
-                cur = b_end;
-                break;
-            }
-            cur = c_end;
-            ++cut_idx;
-        }
-
-        if(cur < b_end) {
-            fn(phys_range{cur, b_end - cur});
-        }
-    }
-}
-
-// Convenience overload visiting every non-empty sub-range of `[first, last)`
-// not covered by the sorted, non-overlapping intervals in `cut`.
-template <typename Fn>
-constexpr void for_each_subtracted_range(Paddr first,
-                                         Paddr last,
-                                         std::span<const phys_range> cut,
-                                         Fn&& fn) noexcept {
-    if(first >= last) {
-        return;
-    }
-    const phys_range single{first, last - first};
-    for_each_subtracted_range(std::span<const phys_range>{&single, 1}, cut, fn);
-}
-
-// Materialize the set difference `base \ cut` into `out`, asserting sufficient
-// capacity, and return the number of written non-empty intervals.
-[[nodiscard]] constexpr size_t subtract_ranges(std::span<const phys_range> base,
-                                               std::span<const phys_range> cut,
-                                               std::span<phys_range> out) noexcept {
-    size_t out_count = 0;
-    for_each_subtracted_range(base, cut, [&](const phys_range& range) noexcept {
-        SEELE_ASSERT(out_count < out.size(), "addr: subtract_ranges output overflow");
-        out[out_count++] = range;
-    });
-    return out_count;
+    const Address hi = to_uint64(end) > UINT64_MAX - riscv::PGOFFSET_MASK
+                           ? static_cast<Address>(UINT64_MAX)
+                           : align_up(end);
+    return addr_range<Address>{lo, hi - lo};
 }

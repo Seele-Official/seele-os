@@ -39,14 +39,6 @@ constexpr size_t MAX_EXCLUDED = platform::MAX_REGIONS + 3 + MAX_ZONES;
     return order;
 }
 
-[[nodiscard]] constexpr phys_range page_aligned_cover(Paddr base, uint64_t size) noexcept {
-    const Paddr lo = align_down(base);
-    const Paddr end = range_end(base, size);
-    const Paddr hi =
-        to_uint64(end) > UINT64_MAX - riscv::PGOFFSET_MASK ? paddr(UINT64_MAX) : align_up(end);
-    return phys_range{lo, hi - lo};
-}
-
 class Allocator {
 public:
     constexpr Allocator() noexcept = default;
@@ -106,27 +98,11 @@ constinit Allocator g_allocator{};
 
 // Permanent exclusion metadata populated once in init() and read lock-free on
 // free() before taking the allocator lock.
-phys_range g_reserved[platform::MAX_REGIONS]{};
-size_t g_reserved_count = 0;
-
-phys_range g_bitmap_ranges[MAX_ZONES]{};
-size_t g_bitmap_range_count = 0;
+constinit PhysRangeSet<platform::MAX_REGIONS> g_reserved{};
+constinit PhysRangeSet<MAX_ZONES> g_bitmap_ranges{};
 
 Paddr g_kernel_start = null_paddr();
 Paddr g_kernel_end = null_paddr();
-
-// True when [begin, begin + size) intersects any range in `ranges`.
-[[nodiscard]] bool overlaps_any(Paddr begin,
-                                uint64_t size,
-                                std::span<const phys_range> ranges) noexcept {
-    const Paddr end = range_end(begin, size);
-    for(const phys_range& range: ranges) {
-        if(ranges_overlap(begin, end, range.base, range_end(range.base, range.size))) {
-            return true;
-        }
-    }
-    return false;
-}
 
 [[nodiscard]] constexpr uint64_t align_up_page_size(uint64_t size) noexcept {
     SEELE_ASSERT(size <= UINT64_MAX - riscv::PGOFFSET_MASK,
@@ -183,15 +159,14 @@ void free(PageBlock block) noexcept {
                  "free: block {:#x}+{:#x} overlaps the kernel image",
                  block.addr,
                  block.size);
-    SEELE_ASSERT(!overlaps_any(block.addr, block.size, std::span{g_reserved, g_reserved_count}),
+    SEELE_ASSERT(!g_reserved.overlaps(block.addr, block.size),
                  "free: block {:#x}+{:#x} overlaps a reserved region",
                  block.addr,
                  block.size);
-    SEELE_ASSERT(
-        !overlaps_any(block.addr, block.size, std::span{g_bitmap_ranges, g_bitmap_range_count}),
-        "free: block {:#x}+{:#x} overlaps buddy bitmap storage",
-        block.addr,
-        block.size);
+    SEELE_ASSERT(!g_bitmap_ranges.overlaps(block.addr, block.size),
+                 "free: block {:#x}+{:#x} overlaps buddy bitmap storage",
+                 block.addr,
+                 block.size);
 
     g_allocator.free(block.addr, size_to_order(block.size));
 }
@@ -200,59 +175,55 @@ std::size_t free_pages() noexcept {
     return g_allocator.free_pages();
 }
 
-void init(const platform::MemoryMap& memory) noexcept {
+void init(const platform::MemoryMap& memory, std::size_t reserved_boot_stacks) noexcept {
+    SEELE_ASSERT(reserved_boot_stacks >= 1 && reserved_boot_stacks <= boot::STACK_COUNT,
+                 "phymem: reserved_boot_stacks {} out of range [1, {}]",
+                 reserved_boot_stacks,
+                 boot::STACK_COUNT);
+
     // Linker symbols live in the kernel's address space; convert to physical
     // once so all range arithmetic shares one space.
     g_kernel_start = vm::k::v2p(vaddr(linker::IMAGE.start));
     g_kernel_end = vm::k::v2p(vaddr(linker::IMAGE.end));
 
-    // Boot stacks remain in use during init() and are freed page by page when
-    // each hart enters idle().
+    // Only the first `reserved_boot_stacks` slots remain reserved during init()
+    // and are freed page by page when each hart enters idle(). Unused secondary
+    // slots past that prefix enter the free pool immediately.
     const Paddr stack_start = vm::k::v2p(vaddr(linker::BOOT_STACK.start));
-    const Paddr stack_end = vm::k::v2p(vaddr(linker::BOOT_STACK.end));
+    const Paddr stack_pool_end = vm::k::v2p(vaddr(linker::BOOT_STACK.end));
+    const Paddr stack_end = stack_start + boot::pool_size(reserved_boot_stacks);
+    SEELE_ASSERT(stack_end <= stack_pool_end,
+                 "phymem: reserved boot stacks ({:#x}) exceed .stack section ({:#x})",
+                 stack_end,
+                 stack_pool_end);
 
-    g_reserved_count = 0;
+    g_reserved.clear();
     for(const phys_range& range: memory.reserved()) {
-        SEELE_ASSERT(g_reserved_count < platform::MAX_REGIONS,
+        SEELE_ASSERT(g_reserved.insert(range),
                      "phymem: reserved region count exceeds MAX_REGIONS ({})",
                      platform::MAX_REGIONS);
-        g_reserved[g_reserved_count++] = range;
     }
-    const std::span<const phys_range> reserved{g_reserved, g_reserved_count};
 
-    // Build a normalized list of page-aligned excluded spans: reserved regions
+    // Build a normalized set of page-aligned excluded spans: reserved regions
     // (rounded outward so any partially overlapped page is dropped whole), the
     // kernel image, boot stacks, and physical page 0.
-    phys_range excluded[MAX_EXCLUDED]{};
-    size_t excluded_count = 0;
-
-    phys_range reserved_covered[platform::MAX_REGIONS]{};
-    size_t reserved_covered_count = 0;
-    for(const phys_range& range: reserved) {
-        if(range.size == 0) {
-            continue;
-        }
+    PhysRangeSet<MAX_EXCLUDED> excluded{};
+    PhysRangeSet<platform::MAX_REGIONS> reserved_covered{};
+    for(const phys_range& range: g_reserved) {
         const phys_range covered = page_aligned_cover(range.base, range.size);
-        reserved_covered[reserved_covered_count++] = covered;
-        SEELE_ASSERT(excluded_count < MAX_EXCLUDED);
-        excluded[excluded_count++] = covered;
+        SEELE_ASSERT(reserved_covered.insert(covered));
+        SEELE_ASSERT(excluded.insert(covered));
     }
-    reserved_covered_count = normalize_ranges(std::span{reserved_covered, reserved_covered_count});
     if(g_kernel_start < g_kernel_end) {
-        SEELE_ASSERT(excluded_count < MAX_EXCLUDED);
-        excluded[excluded_count++] =
-            page_aligned_cover(g_kernel_start, g_kernel_end - g_kernel_start);
+        SEELE_ASSERT(
+            excluded.insert(page_aligned_cover(g_kernel_start, g_kernel_end - g_kernel_start)));
     }
     if(stack_start < stack_end) {
-        SEELE_ASSERT(excluded_count < MAX_EXCLUDED);
-        excluded[excluded_count++] = page_aligned_cover(stack_start, stack_end - stack_start);
+        SEELE_ASSERT(excluded.insert(page_aligned_cover(stack_start, stack_end - stack_start)));
     }
     // null_paddr() is the alloc() exhaustion sentinel, so physical page 0 is
     // never handed out.
-    SEELE_ASSERT(excluded_count < MAX_EXCLUDED);
-    excluded[excluded_count++] = phys_range{paddr(0), riscv::PGSIZE};
-
-    excluded_count = normalize_ranges(std::span{excluded, excluded_count});
+    SEELE_ASSERT(excluded.insert(paddr(0), riscv::PGSIZE));
 
     // Collect valid direct-mapped banks that hold at least one clean page or
     // overlap the boot stack pool (so idle() can free its stack into a zone).
@@ -281,7 +252,7 @@ void init(const platform::MemoryMap& memory) noexcept {
             continue;
         }
 
-        for(const phys_range& r: std::span{reserved_covered, reserved_covered_count}) {
+        for(const phys_range& r: reserved_covered) {
             const Paddr r_first = r.base;
             const Paddr r_last = range_end(r.base, r.size);
             const Paddr lo = r_first > first ? r_first : first;
@@ -294,7 +265,7 @@ void init(const platform::MemoryMap& memory) noexcept {
         bool has_clean = false;
         for_each_subtracted_range(first,
                                   last,
-                                  std::span{excluded, excluded_count},
+                                  excluded.span(),
                                   [&has_clean](const phys_range&) noexcept { has_clean = true; });
         const bool has_stack = ranges_overlap(first, last, stack_start, stack_end);
         if(!has_clean && !has_stack) {
@@ -308,7 +279,7 @@ void init(const platform::MemoryMap& memory) noexcept {
     // Carve contiguous bitmap pages for each bank (preferring the bank itself,
     // falling back to any other bank with enough contiguous clean pages).
     phys_range bank_bitmaps[MAX_ZONES]{};
-    g_bitmap_range_count = 0;
+    g_bitmap_ranges.clear();
     size_t bitmap_pages = 0;
 
     for(size_t i = 0; i < bank_count; ++i) {
@@ -321,7 +292,7 @@ void init(const platform::MemoryMap& memory) noexcept {
             Paddr found = null_paddr();
             for_each_subtracted_range(banks[bank_idx].first,
                                       banks[bank_idx].last,
-                                      std::span{excluded, excluded_count},
+                                      excluded.span(),
                                       [&](const phys_range& span) noexcept {
                                           if(is_null(found) && span.size >= carve_bytes) {
                                               found = span.base;
@@ -344,17 +315,14 @@ void init(const platform::MemoryMap& memory) noexcept {
 
         const phys_range bitmap_range{carved, carve_bytes};
         bank_bitmaps[i] = bitmap_range;
-        g_bitmap_ranges[g_bitmap_range_count++] = bitmap_range;
+        SEELE_ASSERT(g_bitmap_ranges.insert(bitmap_range));
         bitmap_pages += static_cast<size_t>(carve_bytes >> riscv::PGSHIFT);
 
-        SEELE_ASSERT(excluded_count < MAX_EXCLUDED);
-        excluded[excluded_count++] = bitmap_range;
-        excluded_count = normalize_ranges(std::span{excluded, excluded_count});
+        SEELE_ASSERT(excluded.insert(bitmap_range));
     }
 
     g_allocator.reset();
     size_t page_count = 0;
-    const std::span<const phys_range> final_excluded{excluded, excluded_count};
 
     for(size_t i = 0; i < bank_count; ++i) {
         const bank_range& bank = banks[i];
@@ -371,7 +339,7 @@ void init(const platform::MemoryMap& memory) noexcept {
 
         for_each_subtracted_range(bank.first,
                                   bank.last,
-                                  final_excluded,
+                                  excluded.span(),
                                   [&zone](const phys_range& span) noexcept {
                                       zone.add_free_range(to_pfn(span.base),
                                                           to_pfn(range_end(span.base, span.size)));
@@ -380,11 +348,14 @@ void init(const platform::MemoryMap& memory) noexcept {
         page_count += zone.free_pages();
     }
 
-    LOG_DEBUG("phymem: {} pages free across {} zone(s), {} bitmap pages, {} reserved pages",
-              page_count,
-              bank_count,
-              bitmap_pages,
-              reserved_pages);
+    LOG_DEBUG(
+        "phymem: {} pages free across {} zone(s), {} bitmap pages, {} reserved pages, {}/{} boot stacks reserved",
+        page_count,
+        bank_count,
+        bitmap_pages,
+        reserved_pages,
+        reserved_boot_stacks,
+        boot::STACK_COUNT);
 }
 
 }  // namespace phymem

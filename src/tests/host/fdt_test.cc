@@ -155,6 +155,69 @@ TEST(FdtTest, ValidQueriesAndUnalignedBlob) {
     EXPECT_EQ(visited_without_cpus, size_t{5});
 }
 
+TEST(FdtTest, ReservedMemoryNoMap) {
+    std::vector<std::byte> buf(4096);
+    void* fdt = buf.data();
+    ASSERT_EQ(fdt_create(fdt, static_cast<int>(buf.size())), 0);
+    ASSERT_EQ(fdt_finish_reservemap(fdt), 0);
+
+    ASSERT_EQ(fdt_begin_node(fdt, ""), 0);
+    ASSERT_EQ(fdt_property_u32(fdt, "#address-cells", 2), 0);
+    ASSERT_EQ(fdt_property_u32(fdt, "#size-cells", 2), 0);
+
+    ASSERT_EQ(fdt_begin_node(fdt, "reserved-memory"), 0);
+    ASSERT_EQ(fdt_property_u32(fdt, "#address-cells", 2), 0);
+    ASSERT_EQ(fdt_property_u32(fdt, "#size-cells", 2), 0);
+
+    ASSERT_EQ(fdt_begin_node(fdt, "normal@80100000"), 0);
+    ASSERT_EQ(prop_cells(fdt, "reg", {0, 0x8010'0000, 0, 0x1000}), 0);
+    ASSERT_EQ(fdt_end_node(fdt), 0);
+
+    ASSERT_EQ(fdt_begin_node(fdt, "nomap@80200000"), 0);
+    ASSERT_EQ(prop_cells(fdt, "reg", {0, 0x8020'0000, 0, 0x2000}), 0);
+    ASSERT_EQ(fdt_property(fdt, "no-map", nullptr, 0), 0);
+    ASSERT_EQ(fdt_end_node(fdt), 0);
+
+    ASSERT_EQ(fdt_begin_node(fdt, "disabled-nomap@80300000"), 0);
+    ASSERT_EQ(prop_cells(fdt, "reg", {0, 0x8030'0000, 0, 0x1000}), 0);
+    ASSERT_EQ(fdt_property(fdt, "no-map", nullptr, 0), 0);
+    ASSERT_EQ(fdt_property_string(fdt, "status", "disabled"), 0);
+    ASSERT_EQ(fdt_end_node(fdt), 0);
+
+    ASSERT_EQ(fdt_end_node(fdt), 0);  // reserved-memory
+    ASSERT_EQ(fdt_end_node(fdt), 0);  // root
+    ASSERT_EQ(fdt_finish(fdt), 0);
+    buf.resize(fdt_totalsize(fdt));
+
+    const fdt::Tree tree{buf.data()};
+    ASSERT_TRUE(tree.valid());
+    const fdt::Node rm = tree.find("/reserved-memory");
+    ASSERT_TRUE(rm.valid());
+
+    size_t enabled_count = 0;
+    size_t no_map_count = 0;
+    for(const fdt::Node child: rm.children()) {
+        if(!child.enabled()) {
+            EXPECT_EQ(child.name(), "disabled-nomap@80300000");
+            EXPECT_TRUE(child.property("no-map").boolean());
+            continue;
+        }
+        ++enabled_count;
+        if(child.property("no-map").boolean()) {
+            ++no_map_count;
+            EXPECT_EQ(child.name(), "nomap@80200000");
+            auto it = child.regs().begin();
+            ASSERT_NE(it, child.regs().end());
+            EXPECT_EQ((*it).base, paddr(0x8020'0000));
+            EXPECT_EQ((*it).size, uint64_t{0x2000});
+        } else {
+            EXPECT_EQ(child.name(), "normal@80100000");
+        }
+    }
+    EXPECT_EQ(enabled_count, size_t{2});
+    EXPECT_EQ(no_map_count, size_t{1});
+}
+
 TEST(FdtTest, MaxDepthTruncation) {
     std::vector<std::byte> blob(4096 + (size_t{fdt::MAX_DEPTH} + 4) * 32);
     void* fdt = blob.data();

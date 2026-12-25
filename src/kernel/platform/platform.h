@@ -23,8 +23,9 @@
 
 namespace platform {
 
-// Fixed capacity for each sorted list (usable / reserved) in `MemoryMap`
-// (-DSEELE_MAX_REGIONS). Shared with `phymem::init()` and `vm::k::init()`.
+// Fixed capacity for each sorted list (usable / reserved / no_map) in
+// `MemoryMap` (-DSEELE_MAX_REGIONS). Shared with `phymem::init()` and
+// `vm::k::init()`.
 #ifndef SEELE_MAX_REGIONS
 #error "SEELE_MAX_REGIONS is not defined: build the kernel through CMake (see CMakeLists.txt)"
 #endif
@@ -48,24 +49,29 @@ public:
 
     // Usable RAM banks reported by firmware (before subtracting `reserved()`).
     [[nodiscard]] std::span<const phys_range> usable() const noexcept {
-        return {m_usable, m_usable_count};
+        return m_usable.span();
     }
 
     // Ranges excluded from the physical page allocator (DTB blob, /memreserve/,
-    // /reserved-memory, and initrd).
+    // all enabled /reserved-memory nodes including `no-map` entries, and
+    // initrd).
     [[nodiscard]] std::span<const phys_range> reserved() const noexcept {
-        return {m_reserved, m_reserved_count};
+        return m_reserved.span();
+    }
+
+    // Sorted, non-overlapping subset of `reserved()` marked `no-map` under
+    // `/reserved-memory`, which must not be mapped in the kernel direct map.
+    [[nodiscard]] std::span<const phys_range> no_map() const noexcept {
+        return m_no_map.span();
     }
 
 private:
     friend class Info;
     friend const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
 
-    phys_range m_usable[MAX_REGIONS]{};
-    size_t m_usable_count = 0;
-
-    phys_range m_reserved[MAX_REGIONS]{};
-    size_t m_reserved_count = 0;
+    PhysRangeSet<MAX_REGIONS> m_usable{};
+    PhysRangeSet<MAX_REGIONS> m_reserved{};
+    PhysRangeSet<MAX_REGIONS> m_no_map{};
 };
 
 // Read-only kernel-lifetime platform state populated by `platform::init()`.

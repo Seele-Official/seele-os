@@ -51,7 +51,18 @@ namespace boot {
 constexpr std::size_t STACK_COUNT = MAX_HARTS;
 constexpr std::size_t BOOT_STACK_SIZE = SEELE_BOOT_STACK_SIZE;
 constexpr std::size_t SECONDARY_STACK_SIZE = SEELE_SECONDARY_STACK_SIZE;
-constexpr std::size_t POOL_SIZE = BOOT_STACK_SIZE + (STACK_COUNT - 1) * SECONDARY_STACK_SIZE;
+
+// Total byte size covered by the first `hart_count` boot stack slots (hart 0's
+// large stack followed by `hart_count - 1` secondary stacks).
+// Precondition: `hart_count <= STACK_COUNT`.
+constexpr std::size_t pool_size(std::size_t hart_count) noexcept {
+    if(hart_count == 0) {
+        return 0;
+    }
+    return BOOT_STACK_SIZE + (hart_count - 1) * SECONDARY_STACK_SIZE;
+}
+
+constexpr std::size_t POOL_SIZE = pool_size(STACK_COUNT);
 
 // Byte offset of stack `index` from the base of boot_stacks, and its size.
 // Index 0 is the boot hart's stack; 1..STACK_COUNT-1 are the secondary stacks

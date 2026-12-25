@@ -388,6 +388,19 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
     g_stack_free_list = nullptr;
     g_stack_next_slot = 0;
 
+    // Keep physical page 0 unmapped so kernel null dereferences fault even if
+    // firmware places RAM or MMIO at address 0 while PAGE_OFFSET == 0.
+    const Paddr image_start = v2p(vaddr(linker::IMAGE.start));
+    const Paddr image_end = v2p(vaddr(linker::IMAGE.end));
+    const Paddr stack_start = v2p(vaddr(linker::BOOT_STACK.start));
+    const Paddr stack_end = v2p(vaddr(linker::BOOT_STACK.end));
+    SEELE_ASSERT(image_start >= paddr(riscv::PGSIZE),
+                 "vm: kernel image ({:#x}) overlaps physical page 0",
+                 image_start);
+    SEELE_ASSERT(stack_start >= paddr(riscv::PGSIZE),
+                 "vm: boot stacks ({:#x}) overlap physical page 0",
+                 stack_start);
+
     // Map kernel image permission groups (W^X) and boot stacks directly first:
     //   .text                          R+X
     //   .rodata                        R
@@ -401,20 +414,21 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
     map_direct_section(linker::DATA.start, linker::IMAGE.end, PTE_KERNEL_RW, stats);
     map_direct_section(linker::BOOT_STACK.start, linker::BOOT_STACK.end, PTE_KERNEL_RW, stats);
 
-    // Collect and normalize all RAM, reserved, and device MMIO ranges, then
-    // subtract the already-mapped kernel image and boot stacks so the remainder
-    // can be greedily covered with 1 GiB / 2 MiB / 4 KiB leaves.
+    // Collect all RAM, reserved, and device MMIO ranges into normalized sets,
+    // then subtract the already-mapped kernel image and boot stacks, physical
+    // page 0, and any `/reserved-memory` `no-map` regions so the remainder can
+    // be greedily covered with 1 GiB / 2 MiB / 4 KiB leaves. `direct_excl`
+    // (including `no-map` and page 0) takes precedence over `raw_ranges`
+    // (including MMIO windows), so any conflicting page stays unmapped.
     constexpr size_t MAX_RAW_RANGES = 2 * platform::MAX_REGIONS + platform::MAX_RESOURCES;
-    phys_range raw_ranges[MAX_RAW_RANGES]{};
-    size_t raw_count = 0;
+    PhysRangeSet<MAX_RAW_RANGES> raw_ranges{};
 
     auto append_ranges = [&](std::span<const phys_range> list) noexcept {
         for(const phys_range& region: list) {
             if(const auto clamped = direct_range(region.base, region.size)) {
-                SEELE_ASSERT(raw_count < MAX_RAW_RANGES,
+                SEELE_ASSERT(raw_ranges.insert(*clamped),
                              "vm: direct-map range count exceeds capacity ({})",
                              MAX_RAW_RANGES);
-                raw_ranges[raw_count++] = *clamped;
             }
         }
     };
@@ -425,27 +439,34 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
         append_ranges(entry.mmios());
     }
 
-    const size_t merged_count = normalize_ranges(std::span{raw_ranges, raw_count});
-
-    phys_range kernel_excl[2]{};
-    size_t excl_count = 0;
+    constexpr size_t MAX_DIRECT_EXCL = 3 + platform::MAX_REGIONS;
+    PhysRangeSet<MAX_DIRECT_EXCL> direct_excl{};
     if(linker::IMAGE.size() != 0) {
-        kernel_excl[excl_count++] =
-            phys_range{v2p(vaddr(linker::IMAGE.start)), linker::IMAGE.size()};
+        SEELE_ASSERT(direct_excl.insert(image_start, linker::IMAGE.size()));
     }
     if(linker::BOOT_STACK.size() != 0) {
-        kernel_excl[excl_count++] =
-            phys_range{v2p(vaddr(linker::BOOT_STACK.start)), linker::BOOT_STACK.size()};
+        SEELE_ASSERT(direct_excl.insert(stack_start, linker::BOOT_STACK.size()));
     }
-    const size_t merged_excl = normalize_ranges(std::span{kernel_excl, excl_count});
+    SEELE_ASSERT(direct_excl.insert(paddr(0), riscv::PGSIZE));
+    // Spot-check the first and last page of each clamped `no-map` range.
+    for(const phys_range& region: memory.no_map()) {
+        if(const auto clamped = direct_range(region.base, region.size)) {
+            const Paddr nm_end = range_end(clamped->base, clamped->size);
+            SEELE_ASSERT(!ranges_overlap(clamped->base, nm_end, image_start, image_end),
+                         "vm: no-map region {}+{:#018x} overlaps kernel image",
+                         region.base,
+                         region.size);
+            SEELE_ASSERT(!ranges_overlap(clamped->base, nm_end, stack_start, stack_end),
+                         "vm: no-map region {}+{:#018x} overlaps boot stacks",
+                         region.base,
+                         region.size);
+            SEELE_ASSERT(direct_excl.insert(*clamped),
+                         "vm: direct-map exclusion count exceeds capacity ({})",
+                         MAX_DIRECT_EXCL);
+        }
+    }
 
-    constexpr size_t MAX_FINAL_RANGES = MAX_RAW_RANGES + 4;
-    phys_range final_rw[MAX_FINAL_RANGES]{};
-    const size_t final_count = subtract_ranges(std::span{raw_ranges, merged_count},
-                                               std::span{kernel_excl, merged_excl},
-                                               std::span{final_rw, MAX_FINAL_RANGES});
-
-    for(const phys_range& range: std::span{final_rw, final_count}) {
+    raw_ranges.for_each_difference(direct_excl, [&](const phys_range& range) noexcept {
         if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
                                               p2v(range.base),
                                               range.base,
@@ -455,7 +476,7 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
                                               &stats)) {
             SEELE_PANIC("vm: out of memory building the kernel page tables");
         }
-    }
+    });
 
     g_direct_map_stats = map_stats{
         .leaf_1g = stats.leaf_1g,
@@ -498,6 +519,25 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
     SEELE_ASSERT((leaf_perm(g_kernel_pagetable, vaddr(linker::DATA.start)) &
                   riscv::sv39::PTE_RWX) == (riscv::PTE_R | riscv::PTE_W),
                  "vm: .data is not read/write");
+    SEELE_ASSERT(
+        !detail::translate<KernelTableOps>(g_kernel_pagetable, vaddr(uint64_t{0}), 0, false)
+             .has_value(),
+        "vm: null page (VA 0) must remain unmapped");
+    // Spot-check the first and last page of each clamped `no-map` range.
+    for(const phys_range& region: memory.no_map()) {
+        if(const auto clamped = direct_range(region.base, region.size)) {
+            const Vaddr first_va = p2v(clamped->base);
+            const Vaddr last_va = p2v(clamped->base + (clamped->size - riscv::PGSIZE));
+            SEELE_ASSERT(!detail::translate<KernelTableOps>(g_kernel_pagetable, first_va, 0, false)
+                              .has_value(),
+                         "vm: no-map region start {} must remain unmapped",
+                         first_va);
+            SEELE_ASSERT(!detail::translate<KernelTableOps>(g_kernel_pagetable, last_va, 0, false)
+                              .has_value(),
+                         "vm: no-map region end {} must remain unmapped",
+                         last_va);
+        }
+    }
 
     LOG_INFO("vm: kernel page table at {}, direct map 1G={} 2M={} 4K={} (tables={})",
              v2p(vaddr(g_kernel_pagetable)),

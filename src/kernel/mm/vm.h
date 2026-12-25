@@ -159,10 +159,11 @@ constexpr uint64_t HEAP_ARENA_COUNT = 7;                      // 16, 32, 64, 128
 
 // Build the shared kernel root page table once on the boot hart after
 // phymem::init(), while paging is still off. Maps the kernel image (W^X) and
-// boot stacks, subtracts them from the normalized RAM/reserved/MMIO union,
-// greedily maps the remainder using 1 GiB / 2 MiB / 4 KiB leaves, and reserves
-// empty level-1 tables for all heap arenas and the shared kernel-stack window
-// so shared root entries freeze on return. Panics on OOM.
+// boot stacks, subtracts them plus physical page 0 and `memory.no_map()` from
+// the normalized RAM/reserved/MMIO union, greedily maps the remainder using
+// 1 GiB / 2 MiB / 4 KiB leaves, and reserves empty level-1 tables for all heap
+// arenas and the shared kernel-stack window so shared root entries freeze on
+// return. Panics on OOM.
 void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices);
 
 // Physical address of the shared kernel root page table built by `init()`.

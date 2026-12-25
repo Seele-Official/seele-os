@@ -81,6 +81,9 @@ extern "C" {
     uint64_t boot_hart_seq = 1;
 }
 
+static_assert(boot::pool_size(0) == 0);
+static_assert(boot::pool_size(1) == boot::BOOT_STACK_SIZE);
+static_assert(boot::pool_size(boot::STACK_COUNT) == boot::POOL_SIZE);
 static_assert(boot::stack_offset(0) == 0);
 static_assert(sizeof(boot_stack_pool) == boot::POOL_SIZE);
 static_assert(sizeof(boot_stack_pool) ==

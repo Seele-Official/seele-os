@@ -15,6 +15,7 @@
 #include <cstddef>
 
 #include "arch/riscv.h"
+#include "boot/stack.h"
 #include "mm/addr.h"
 #include "platform/platform.h"
 #include "util/assert.h"
@@ -51,14 +52,18 @@ static_assert(allocation_size(riscv::PGSIZE * 3) == MIN_SIZE * 4);
 static_assert(allocation_size(MAX_SIZE) == MAX_SIZE);
 
 // Build the physical allocator from `memory.usable()`, excluding every range in
-// `memory.reserved()`, the kernel image (`[_start, _end)`), the boot stack pool
-// (`.stack`, freed later page by page by each hart's idle thread), physical
-// page 0, and the pages carved for allocator metadata.
+// `memory.reserved()`, the kernel image (`[_start, _end)`), the first
+// `reserved_boot_stacks` slots of the boot stack pool (`.stack`, freed later
+// page by page by each hart's idle thread; remaining secondary slots enter the
+// free pool immediately), physical page 0, and the pages carved for allocator
+// metadata.
 //
 // Must be called exactly once before alloc()/free(), while only one hart is
-// running. Partial pages at unaligned region ends are dropped; any page
-// overlapping a reserved range is excluded whole.
-void init(const platform::MemoryMap& memory) noexcept;
+// running. Callers must guarantee no active or booting hart uses a boot-stack
+// slot at or above `reserved_boot_stacks`. Partial pages at unaligned region
+// ends are dropped; any page overlapping a reserved range is excluded whole.
+void init(const platform::MemoryMap& memory,
+          std::size_t reserved_boot_stacks = boot::STACK_COUNT) noexcept;
 
 // Owned descriptor for a contiguous power-of-two physical block returned by
 // `phymem::alloc()` or transferred via `UniquePage::release()`.

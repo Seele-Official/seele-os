@@ -45,102 +45,164 @@ TEST(AddrTest, RangeSaturationAndOverlap) {
     EXPECT_FALSE(page_overlaps(paddr(0x4000), paddr(0x5000), 1));
 }
 
-TEST(AddrTest, NormalizeRangesEdgeCases) {
-    EXPECT_EQ(normalize_ranges(std::span<phys_range>{}), size_t{0});
-
-    // Unsorted, duplicate, nested, adjacent, and saturating-top intervals.
-    phys_range ranges[] = {
-        {paddr(UINT64_MAX - 0x500), 0x1000},
-        {paddr(0x3000),             0x1000},
-        {paddr(0x1000),             0x4000},
-        {paddr(0x5000),             0x1000},
-        {paddr(0x1000),             0x1000},
-        {paddr(UINT64_MAX - 0x800), 0x400 },
+TEST(RangeSetTest, InsertCoalesceAndOverflow) {
+    // Verify constexpr usability on both physical and virtual address sets.
+    constexpr auto compute_merged = [] {
+        PhysRangeSet<4> set{};
+        bool ok = true;
+        ok = ok && set.insert(paddr(0x3000), 0x1000);
+        ok = ok && set.insert(paddr(0x1000), 0x2000);
+        ok = ok && set.insert(paddr(0x5000), 0x1000);
+        return ok ? set.size() : size_t{99};
     };
+    static_assert(compute_merged() == 2);
 
-    const size_t count = normalize_ranges(std::span{ranges});
-    ASSERT_EQ(count, size_t{2});
-    EXPECT_EQ(ranges[0].base, paddr(0x1000));
-    EXPECT_EQ(ranges[0].size, uint64_t{0x5000});
-    EXPECT_EQ(ranges[1].base, paddr(UINT64_MAX - 0x800));
-    EXPECT_EQ(ranges[1].size, uint64_t{0x800});
+    // Unsorted, duplicate, nested, adjacent, empty, and saturating-top intervals.
+    PhysRangeSet<8> set{};
+    EXPECT_TRUE(set.empty());
+    EXPECT_TRUE(set.insert(paddr(0x9000), 0));
+    EXPECT_TRUE(set.empty());
+    EXPECT_TRUE(set.insert(paddr(UINT64_MAX - 0x500), 0x1000));
+    EXPECT_TRUE(set.insert(paddr(0x3000), 0x1000));
+    EXPECT_TRUE(set.insert(paddr(0x1000), 0x4000));
+    EXPECT_TRUE(set.insert(paddr(0x5000), 0x1000));
+    EXPECT_TRUE(set.insert(paddr(0x1000), 0x1000));
+    EXPECT_TRUE(set.insert(paddr(UINT64_MAX - 0x800), 0x400));
+
+    ASSERT_EQ(set.size(), size_t{2});
+    EXPECT_EQ(set[0], (phys_range{paddr(0x1000), 0x5000}));
+    EXPECT_EQ(set[1], (phys_range{paddr(UINT64_MAX - 0x800), 0x800}));
+
+    // Full-capacity behavior: disjoint insert fails, adjacent/bridging succeeds
+    // and reduces count.
+    PhysRangeSet<3> bounded{};
+    EXPECT_TRUE(bounded.insert(paddr(0x5000), 0x1000));
+    EXPECT_TRUE(bounded.insert(paddr(0x1000), 0x1000));
+    EXPECT_TRUE(bounded.insert(paddr(0x8000), 0x1000));
+    EXPECT_EQ(bounded.size(), size_t{3});
+
+    // Disjoint when full -> false, unchanged.
+    EXPECT_FALSE(bounded.insert(paddr(0xc000), 0x1000));
+    ASSERT_EQ(bounded.size(), size_t{3});
+
+    // Adjacent to an existing entry when full -> merges in place.
+    EXPECT_TRUE(bounded.insert(paddr(0x2000), 0x1000));
+    ASSERT_EQ(bounded.size(), size_t{3});
+    EXPECT_EQ(bounded[0], (phys_range{paddr(0x1000), 0x2000}));
+
+    // Bridging two existing entries reduces count from 3 to 2.
+    EXPECT_TRUE(bounded.insert(paddr(0x3000), 0x2000));
+    ASSERT_EQ(bounded.size(), size_t{2});
+    EXPECT_EQ(bounded[0], (phys_range{paddr(0x1000), 0x5000}));
+    EXPECT_EQ(bounded[1], (phys_range{paddr(0x8000), 0x1000}));
+
+    // Multi-range collapse across three existing entries.
+    EXPECT_TRUE(bounded.insert(paddr(0xc000), 0x1000));
+    ASSERT_EQ(bounded.size(), size_t{3});
+    EXPECT_TRUE(bounded.insert(paddr(0x0000), 0xe000));
+    ASSERT_EQ(bounded.size(), size_t{1});
+    EXPECT_EQ(bounded[0], (phys_range{paddr(0x0000), 0xe000}));
+
+    // Virtual address instantiation and overlaps() queries.
+    VirtRangeSet<4> vset{};
+    EXPECT_TRUE(vset.insert(vaddr(0x2000), 0x2000));
+    EXPECT_TRUE(vset.insert(vaddr(0x6000), 0x1000));
+    EXPECT_FALSE(vset.overlaps(vaddr(0x1000), 0x1000));
+    EXPECT_TRUE(vset.overlaps(vaddr(0x1fff), 0x0002));
+    EXPECT_FALSE(vset.overlaps(vaddr(0x4000), 0x2000));
+    EXPECT_TRUE(vset.overlaps(vaddr(0x5000), 0x1001));
+    EXPECT_FALSE(vset.overlaps(vaddr(0x2000), 0));
+    vset.clear();
+    EXPECT_TRUE(vset.empty());
+    EXPECT_FALSE(vset.overlaps(vaddr(0x2000), 0x1000));
 }
 
-TEST(AddrTest, SubtractRanges) {
-    // Verify constexpr usability on sorted half-open intervals.
-    constexpr auto compute_count = [] {
-        constexpr phys_range k_base[] = {
-            {paddr(0x1000), 0x4000}
-        };
-        constexpr phys_range k_cut[] = {
-            {paddr(0x2000), 0x1000}
-        };
-        phys_range tmp[4]{};
-        return subtract_ranges(k_base, k_cut, tmp);
-    };
-    static_assert(compute_count() == 2);
+TEST(RangeSetTest, DifferenceAndPageAlignedCover) {
+    // Disjoint, partial left/right, full cover, interior split, multi-cut.
+    PhysRangeSet<8> base{};
+    ASSERT_TRUE(base.insert(paddr(0x1000), 0x1000));
+    ASSERT_TRUE(base.insert(paddr(0x3000), 0x5000));
+    ASSERT_TRUE(base.insert(paddr(0x9000), 0x2000));
+    ASSERT_TRUE(base.insert(paddr(0xc000), 0x1000));
+
+    PhysRangeSet<8> cut{};
+    ASSERT_TRUE(cut.insert(paddr(0x0500), 0x0500));  // before everything
+    ASSERT_TRUE(cut.insert(paddr(0x2800), 0x1000));  // trims left of [0x3000, 0x8000)
+    ASSERT_TRUE(cut.insert(paddr(0x4000), 0x1000));  // punches hole in [0x3800, 0x8000)
+    ASSERT_TRUE(cut.insert(paddr(0x6000), 0x0800));  // second hole
+    ASSERT_TRUE(cut.insert(paddr(0x7800), 0x1000));  // trims right of [0x6800, 0x8000)
+    ASSERT_TRUE(cut.insert(paddr(0x9000), 0x2000));  // covers [0x9000, 0xb000) completely
+    ASSERT_TRUE(cut.insert(paddr(0xe000), 0x1000));  // after everything
 
     phys_range out[16]{};
-
-    // Disjoint, partial left/right, full cover, interior split, multi-cut.
-    const phys_range base[] = {
-        {paddr(0x1000), 0x1000},
-        {paddr(0x3000), 0x5000},
-        {paddr(0x9000), 0x2000},
-        {paddr(0xc000), 0x1000},
-        {paddr(0xf000), 0     },
-    };
-    const phys_range cut[] = {
-        {paddr(0x0500), 0x0500}, // before everything
-        {paddr(0x2800), 0x1000}, // trims left of [0x3000, 0x8000)
-        {paddr(0x4000), 0x1000}, // punches hole in [0x3800, 0x8000)
-        {paddr(0x6000), 0x0800}, // second hole
-        {paddr(0x7800), 0x1000}, // trims right of [0x6800, 0x8000)
-        {paddr(0x9000), 0x2000}, // covers [0x9000, 0xb000) completely
-        {paddr(0xe000), 0x1000}, // after everything
-    };
-
-    const size_t count = subtract_ranges(base, cut, out);
+    size_t count = 0;
+    base.for_each_difference(cut, [&](const phys_range& r) noexcept { out[count++] = r; });
     ASSERT_EQ(count, size_t{5});
-    EXPECT_EQ(out[0].base, paddr(0x1000));
-    EXPECT_EQ(out[0].size, uint64_t{0x1000});
-    EXPECT_EQ(out[1].base, paddr(0x3800));
-    EXPECT_EQ(out[1].size, uint64_t{0x0800});
-    EXPECT_EQ(out[2].base, paddr(0x5000));
-    EXPECT_EQ(out[2].size, uint64_t{0x1000});
-    EXPECT_EQ(out[3].base, paddr(0x6800));
-    EXPECT_EQ(out[3].size, uint64_t{0x1000});
-    EXPECT_EQ(out[4].base, paddr(0xc000));
-    EXPECT_EQ(out[4].size, uint64_t{0x1000});
+    EXPECT_EQ(out[0], (phys_range{paddr(0x1000), 0x1000}));
+    EXPECT_EQ(out[1], (phys_range{paddr(0x3800), 0x0800}));
+    EXPECT_EQ(out[2], (phys_range{paddr(0x5000), 0x1000}));
+    EXPECT_EQ(out[3], (phys_range{paddr(0x6800), 0x1000}));
+    EXPECT_EQ(out[4], (phys_range{paddr(0xc000), 0x1000}));
 
     // Single-range overload matches full subtraction for [0x3000, 0x8000).
     size_t single_count = 0;
     phys_range single_out[8]{};
-    for_each_subtracted_range(paddr(0x3000), paddr(0x8000), cut, [&](const phys_range& r) noexcept {
-        single_out[single_count++] = r;
-    });
+    for_each_subtracted_range(
+        paddr(0x3000),
+        paddr(0x8000),
+        cut.span(),
+        [&](const phys_range& r) noexcept { single_out[single_count++] = r; });
     ASSERT_EQ(single_count, size_t{3});
-    EXPECT_EQ(single_out[0].base, paddr(0x3800));
-    EXPECT_EQ(single_out[0].size, uint64_t{0x0800});
-    EXPECT_EQ(single_out[1].base, paddr(0x5000));
-    EXPECT_EQ(single_out[1].size, uint64_t{0x1000});
-    EXPECT_EQ(single_out[2].base, paddr(0x6800));
-    EXPECT_EQ(single_out[2].size, uint64_t{0x1000});
+    EXPECT_EQ(single_out[0], (phys_range{paddr(0x3800), 0x0800}));
+    EXPECT_EQ(single_out[1], (phys_range{paddr(0x5000), 0x1000}));
+    EXPECT_EQ(single_out[2], (phys_range{paddr(0x6800), 0x1000}));
 
     // Empty / inverted single range visits nothing.
     size_t empty_calls = 0;
-    for_each_subtracted_range(paddr(0x5000), paddr(0x5000), cut, [&](const phys_range&) noexcept {
+    for_each_subtracted_range(paddr(0x5000), paddr(0x5000), cut.span(), [&](const phys_range&) {
         ++empty_calls;
     });
-    for_each_subtracted_range(paddr(0x6000), paddr(0x5000), cut, [&](const phys_range&) noexcept {
+    for_each_subtracted_range(paddr(0x6000), paddr(0x5000), cut.span(), [&](const phys_range&) {
         ++empty_calls;
     });
     EXPECT_EQ(empty_calls, size_t{0});
 
-    // Empty cut returns non-empty base unchanged.
-    const size_t unchanged = subtract_ranges(base, {}, out);
-    ASSERT_EQ(unchanged, size_t{4});
-    EXPECT_EQ(subtract_ranges({}, cut, out), size_t{0});
+    // Empty cut leaves base unchanged; empty base emits nothing.
+    size_t unchanged = 0;
+    base.for_each_difference(std::span<const phys_range>{},
+                             [&](const phys_range&) { ++unchanged; });
+    EXPECT_EQ(unchanged, base.size());
+    size_t none = 0;
+    PhysRangeSet<4>{}.for_each_difference(cut, [&](const phys_range&) { ++none; });
+    EXPECT_EQ(none, size_t{0});
+
+    // page_aligned_cover: zero-size, aligned, unaligned, saturating top, and
+    // degenerate {UINT64_MAX, nonzero} saturated-to-empty range.
+    EXPECT_EQ(page_aligned_cover(paddr(0x1234), 0), (phys_range{paddr(0x1000), 0}));
+    EXPECT_EQ(page_aligned_cover(paddr(UINT64_MAX), 1),
+              (phys_range{align_down(paddr(UINT64_MAX)), 0}));
+    EXPECT_EQ(page_aligned_cover(paddr(0x2000), 0x3000), (phys_range{paddr(0x2000), 0x3000}));
+    EXPECT_EQ(page_aligned_cover(paddr(0x2100), 0x1000), (phys_range{paddr(0x2000), 0x2000}));
+    const phys_range top = page_aligned_cover(paddr(UINT64_MAX - 0x200), 0x1000);
+    EXPECT_EQ(top.base, paddr(UINT64_MAX & ~riscv::PGOFFSET_MASK));
+    EXPECT_EQ(range_end(top.base, top.size), paddr(UINT64_MAX));
+
+    // Direct-map exclusion scenario: subtract page 0 and unaligned no-map from
+    // usable U reserved (with RAM starting at 0x0).
+    PhysRangeSet<4> raw{};
+    ASSERT_TRUE(raw.insert(paddr(0x0000), 0x10000));
+    ASSERT_TRUE(raw.insert(paddr(0x4100), 0x0800));
+    PhysRangeSet<4> excl{};
+    ASSERT_TRUE(excl.insert(paddr(0), riscv::PGSIZE));
+    ASSERT_TRUE(excl.insert(page_aligned_cover(paddr(0x4100), 0x0800)));
+
+    size_t final_count = 0;
+    phys_range final_out[4]{};
+    raw.for_each_difference(excl,
+                            [&](const phys_range& r) noexcept { final_out[final_count++] = r; });
+    ASSERT_EQ(final_count, size_t{2});
+    EXPECT_EQ(final_out[0], (phys_range{paddr(0x1000), 0x3000}));
+    EXPECT_EQ(final_out[1], (phys_range{paddr(0x5000), 0xb000}));
 }
 
 TEST(HeapMathTest, SizeClassesExhaustive) {

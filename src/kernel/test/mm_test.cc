@@ -34,18 +34,18 @@ KTEST_CASE(mm, addr_ranges) {
     KTEST_EXPECT(page_overlaps(paddr(0x2000), paddr(0x2fff), 4));
     KTEST_EXPECT(!page_overlaps(paddr(0x2000), paddr(0x3000), 4));
 
-    phys_range raw[] = {
-        {paddr(0x5000), 0x1000},
-        {paddr(0x1000), 0x2000},
-        {paddr(0x2800), 0x1800},
-        {paddr(0x4000), 0x0800},
-    };
-    const size_t merged = normalize_ranges(std::span{raw});
-    KTEST_ASSERT_EQ(merged, size_t{2});
-    KTEST_EXPECT_EQ(raw[0].base, paddr(0x1000));
-    KTEST_EXPECT_EQ(raw[0].size, uint64_t{0x3800});
-    KTEST_EXPECT_EQ(raw[1].base, paddr(0x5000));
-    KTEST_EXPECT_EQ(raw[1].size, uint64_t{0x1000});
+    PhysRangeSet<8> set{};
+    KTEST_EXPECT(set.insert(paddr(0x5000), 0x1000));
+    KTEST_EXPECT(set.insert(paddr(0x1000), 0x2000));
+    KTEST_EXPECT(set.insert(paddr(0x2800), 0x1800));
+    KTEST_EXPECT(set.insert(paddr(0x4000), 0x0800));
+    KTEST_ASSERT_EQ(set.size(), size_t{2});
+    KTEST_EXPECT_EQ(set[0].base, paddr(0x1000));
+    KTEST_EXPECT_EQ(set[0].size, uint64_t{0x3800});
+    KTEST_EXPECT_EQ(set[1].base, paddr(0x5000));
+    KTEST_EXPECT_EQ(set[1].size, uint64_t{0x1000});
+    KTEST_EXPECT(set.overlaps(paddr(0x4000), 0x1000));
+    KTEST_EXPECT(!set.overlaps(paddr(0x4800), 0x0800));
 }
 
 KTEST_CASE(mm, phymem_alloc_free) {
@@ -400,7 +400,9 @@ KTEST_CASE(mm, kernel_translate) {
     const Vaddr guard_va = vm::k::stack_slot_base(slot_index) - riscv::PGSIZE;
     KTEST_EXPECT(!vm::k::translate(guard_va, riscv::PTE_R).has_value());
 
-    // User addresses and non-canonical Sv39 addresses are rejected.
+    // Null page, user addresses, and non-canonical Sv39 addresses are rejected.
+    KTEST_EXPECT(!vm::k::translate(vaddr(uint64_t{0}), riscv::PTE_R).has_value());
+    KTEST_EXPECT(!vm::k::translate(vaddr(uint64_t{0}), riscv::PTE_R | riscv::PTE_W).has_value());
     KTEST_EXPECT(!vm::k::translate(vm::u::BASE, riscv::PTE_R).has_value());
     KTEST_EXPECT(!vm::k::translate(vaddr(0x0000'8000'0000'0000ull), riscv::PTE_R).has_value());
 }

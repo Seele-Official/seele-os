@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -41,6 +42,20 @@ using namespace riscv::registers;
 // loader does not zero .bss. On QEMU the loader does zero it, so this is belt
 // and suspenders, not a fix for an observed failure.
 static constinit std::atomic<bool> g_started __attribute__((section(".data"))) = false;
+
+// Arrival-order counter defined in boot/start.cc and bumped by secondary harts
+// in boot/start.S via `amoadd.d` before entering start().
+extern "C" uint64_t boot_hart_seq;
+
+// Releasing boot-stack slots past `plat.harts().size()` trusts firmware's FDT
+// `/cpus` list to include every hart that will boot. Any extra hart that has
+// already passed `_entry` is caught before `phymem::init()`; an unlisted hart
+// leaving reset *after* `phymem::init()` cannot be detected before its slot is
+// handed to the allocator (the secondary assertion below remains a backstop).
+static size_t reserved_boot_stacks(const platform::Info& plat) noexcept {
+    const size_t harts = plat.harts().size();
+    return harts != 0 ? harts : boot::STACK_COUNT;
+}
 
 // Called from idle() only after switching to that thread's kernel stack; the
 // abandoned boot context must never resume after these pages are released.
@@ -103,8 +118,20 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 
         // Build the physical page allocator's free list from platform::MemoryMap.
         // The DTB is recorded in reserved(), so every borrowed string_view stays
-        // backed for the kernel's lifetime.
-        phymem::init(plat.memory());
+        // backed for the kernel's lifetime. Verify no already-arrived secondary
+        // hart claimed a boot stack beyond the prefix we keep reserved.
+        static_assert(std::atomic_ref<uint64_t>::is_always_lock_free,
+                      "boot_hart_seq read must be lock-free");
+        const size_t boot_stack_slots = reserved_boot_stacks(plat);
+        const uint64_t arrived_harts =
+            std::atomic_ref<uint64_t>{boot_hart_seq}.load(std::memory_order_acquire);
+        const uint64_t claimed_slots =
+            std::min<uint64_t>(arrived_harts, static_cast<uint64_t>(boot::STACK_COUNT));
+        SEELE_ASSERT(claimed_slots <= boot_stack_slots,
+                     "boot: {} harts already claimed boot stacks, exceeding FDT count ({})",
+                     claimed_slots,
+                     boot_stack_slots);
+        phymem::init(plat.memory(), boot_stack_slots);
         LOG_INFO("phymem: initialized");
 
         // Build the single shared kernel root page table (direct map, heap
@@ -146,6 +173,11 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
         // table, the system process, and drivers, then activate the same kernel
         // root page table and create this hart's idle thread in `kernel_proc()`.
         while(!g_started.load(std::memory_order_acquire)) {}
+        const size_t slots = reserved_boot_stacks(platform::info());
+        SEELE_ASSERT(cpuid() < slots,
+                     "boot: cpuid {} exceeds reserved boot stacks ({})",
+                     cpuid(),
+                     slots);
         hart::init(hartid);
         trap::init_hart();
 
