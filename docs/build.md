@@ -63,12 +63,18 @@ pixi run build build-custom
 
 ### 两套测试的定位
 
-- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境（避免宿主机编译器激活脚本污染交叉编译环境），使用 conda-forge 提供的 `gxx_linux-64`（GCC 16），开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译验证与硬件解耦的纯逻辑模块（[src/tests/host/](../src/tests/host/)）；通过定义 `SEELE_HOST=1`，使 [src/util/assert.h](../src/util/assert.h) 将断言失败直接格式化输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH` 死亡测试，并使 [src/kernel/fs/lock.h](../src/kernel/fs/lock.h) 将 `FsMutex` 切换为 `std::mutex` 以在宿主机直接验证 VFS 与 `MemFs`。
-- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），与默认 Release 构建的优化级别和日志阈值不同。`SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的单核与多核 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），通过 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤，运行完毕由 `sifive_test` 返回退出码 `0`/`1`；[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
+- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境，使用 conda-forge 提供的 `gxx_linux-64`（GCC 16）。该环境开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译 [src/tests/host/](../src/tests/host/) 中的纯逻辑单测。
+    - 通过定义 `SEELE_HOST=1`，[src/util/assert.h](../src/util/assert.h) 将断言失败输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH`。
+    - 同理，[src/kernel/fs/lock.h](../src/kernel/fs/lock.h) 将 `FsMutex` 切换为 `std::mutex`，以在宿主机验证 VFS 与 `MemFs`。
+- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），优化级别和日志阈值与默认 Release 不同。
+    - `SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。
+    - 运行完毕由 `sifive_test` 返回退出码 `0`/`1`。[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线
 
-- **硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic；工具链 freestanding 头文件额外包含仅限编译期（`consteval`）使用的 `<meta>` 反射支持，局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象，`std::atomic` 限于目标原生 lock-free 宽度。
+- **编译硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。
+- **运行时缺失项**：不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic。工具链 freestanding 头文件额外提供仅限编译期（`consteval`）使用的 `<meta>` 反射支持。
+- **静态对象与原子宽度**：局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象。`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
     - 共享 C 字符串库（`-fno-builtin`）：[src/libc/](../src/libc/)（内核 `seele_libc` 与用户 `seele_user_crt` 共用 `seele_string`）。
     - 内核 C++ 运行时与 `operator new/delete`：[src/kernel/cxx/](../src/kernel/cxx/)（失败统一转入 `panic`）。

@@ -7,20 +7,22 @@
 - **Git & scope discipline.** Inspect `git status` and relevant diffs before editing. Preserve pre-existing user changes and staged state; never auto-commit. Stay strictly in scope—do not opportunistically refactor or restyle unrelated files.
 - **Bound searches.** Search only `src/`, `docs/`, `tools/`, `cmake/`, and root config files. Never scan `.pixi/`, `node_modules/`, `build*/`, or `toolchain/` (managed dependencies, build outputs, or a separate repo).
 - **Test suite discipline.** Use the existing in-kernel KTest suite (`src/kernel/test/`, `pixi run test-kernel`) and host-side GoogleTest + ASan/UBSan suite (`src/tests/host/`, `pixi run test-host`, aggregated under `pixi run test`). Adding cases to these suites is encouraged; do not create a separate test harness or temporary automated boot scripts.
-- **Language conventions.** Code comments follow surrounding source (English). Project documentation (`README.md`, `docs/`) is written in Chinese while preserving code identifiers, paths, code blocks, and units verbatim. Keep source comments and docs in sync when behavior or cross-module contracts change; avoid duplicating per-header details into Markdown docs.
+- **Language conventions.** Code comments follow surrounding source (English). Project documentation (`README.md`, `docs/`) is written in Chinese while preserving code identifiers, paths, code blocks, and units verbatim. Keep source comments and docs in sync when behavior or cross-module contracts change.
+- **Documentation hygiene.** Do not patch existing doc bullets or table cells by appending `;` clauses or nested parentheses—rewrite, split into sub-items, or move per-module details into header comments. Keep bullets to one claim (1–2 sentences), table cells to short phrases/single sentences, each cross-module fact in one canonical place, and non-goals strictly negative (delete items once implemented). Update architecture docs only when changing dependency direction, boot order, global lock order, cross-module invariants, or non-goals; keep [docs/architecture.md](docs/architecture.md) as the global skeleton and put subsystem deep dives (> ~20 lines) under `docs/arch/`.
 
 ## Context Routing (Read Before Editing)
 
 Jump directly to the authoritative source headers and cross-module docs instead of scanning the repo blindly. Per-module API contracts, struct layouts, and config defaults live in source comments and [cmake/KernelConfig.cmake](cmake/KernelConfig.cmake). Use [README.md](README.md) for a high-level capability summary and [docs/conventions.md](docs/conventions.md) for naming, C++ Core Guidelines & freestanding rules, comments, and doc rules.
 
-| Task Area                         | Primary Source Paths                                                                                                    | Cross-Module Doc                             |
-| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| Boot & cross-module design        | `src/kernel/boot/` (`start.S`, `start.cc`, `stack.h`), `kmain.cc`, `arch/hart.*`, `linker.h`, `linker.ld`               | [docs/architecture.md](docs/architecture.md) |
-| Memory, Sv39 VM & heap            | `src/kernel/mm/` (`addr.h`, `kalloc.*`, `vm.*`, `heap.*`)                                                               | [docs/architecture.md](docs/architecture.md) |
-| FDT, devices, drivers, I/O        | `src/kernel/fdt/`, `platform/`, `dev/`, `drivers/`, `diag/console.*`, `diag/console_sink.h`, `src/util/interface.h`     | [docs/architecture.md](docs/architecture.md) |
-| Threads, user processes & locks   | `src/kernel/proc/`, `src/kernel/sched/`, `arch/trap.*`, `arch/tvec.S`, `concurrency/`, `src/uapi/`                      | [docs/architecture.md](docs/architecture.md) |
-| Logging, panic, backtrace & tests | `src/kernel/diag/` (`console.*`, `panic.*`, `stacktrace.*`), `src/util/format.*`, `src/kernel/test/`, `src/tests/host/` | [docs/build.md](docs/build.md)               |
-| Runtime, ABI & build tools        | `src/libc/`, `src/kernel/cxx/`, `src/user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                      | [docs/build.md](docs/build.md)               |
+| Task Area                         | Primary Source Paths                                                                                                    | Cross-Module Doc                                   |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Boot & cross-module design        | `src/kernel/boot/` (`start.S`, `start.cc`, `stack.h`), `kmain.cc`, `arch/hart.*`, `linker.h`, `linker.ld`               | [docs/architecture.md](docs/architecture.md)       |
+| Memory, Sv39 VM & heap            | `src/kernel/mm/` (`addr.h`, `kalloc.*`, `vm.*`, `heap.*`)                                                               | [docs/arch/mm.md](docs/arch/mm.md)                 |
+| FDT, devices, drivers, I/O        | `src/kernel/fdt/`, `platform/`, `dev/`, `drivers/`, `diag/console.*`, `diag/console_sink.h`, `src/util/interface.h`     | [docs/architecture.md](docs/architecture.md)       |
+| Threads, user processes & locks   | `src/kernel/proc/`, `src/kernel/sched/`, `arch/trap.*`, `arch/tvec.S`, `concurrency/`, `src/uapi/`                      | [docs/arch/proc-sched.md](docs/arch/proc-sched.md) |
+| VFS, MemFs & DevFs                | `src/kernel/fs/` (`filesystem.h`, `namespace.*`, `chan.*`, `open_file.*`, `memfs.*`, `devfs.*`, `vfs.*`)                | [docs/arch/fs.md](docs/arch/fs.md)                 |
+| Logging, panic, backtrace & tests | `src/kernel/diag/` (`console.*`, `panic.*`, `stacktrace.*`), `src/util/format.*`, `src/kernel/test/`, `src/tests/host/` | [docs/build.md](docs/build.md)                     |
+| Runtime, ABI & build tools        | `src/libc/`, `src/kernel/cxx/`, `src/user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                      | [docs/build.md](docs/build.md)                     |
 
 ## Hard Invariants & Gotchas
 

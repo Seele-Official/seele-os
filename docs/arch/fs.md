@@ -1,0 +1,24 @@
+# 虚拟文件系统（VFS）
+
+本文记录 Plan 9 风格对称 VFS 模型、路径与卸载语义、流设备旁路、双端一致性与 VFS 锁序。接口契约与内部结构见 [filesystem.h](../../src/kernel/fs/filesystem.h)、[namespace.h](../../src/kernel/fs/namespace.h)、[chan.h](../../src/kernel/fs/chan.h)、[open_file.h](../../src/kernel/fs/open_file.h)、[memfs.h](../../src/kernel/fs/memfs.h)、[devfs.h](../../src/kernel/fs/devfs.h)、[vfs.h](../../src/kernel/fs/vfs.h) 与 [lock.h](../../src/kernel/fs/lock.h)。
+
+## 核心抽象与根命名空间
+
+- **对称后端协议**：`Namespace`、`Chan` 与 `OpenFile` 仅经 9P 风格的 `Filesystem` 接口与 move-only RAII `OwnedFid` 访问后端，不依赖具体文件系统实现。
+- **路径游标与打开会话分离**：`Chan` 是不可变的未打开路径游标。`OpenFile` 是带同步偏移游标的已打开会话，直接存入进程 `FdTable`。
+- **无 `cwd` 的挂载命名空间**：`Namespace` 按 `(Filesystem*, qid.path)` 维护挂载表，自身不保存 `cwd`。相对路径基准 `Chan` 由调用方（如 `Process`）显式传入。
+- **根命名空间初始化**：`fs::init()` 在开中断的 `kernel_init` 线程中创建以 `MemFs` 为根的 `Namespace`，建立 `/dev` 并挂载 `DevFs`。根 `Namespace` 以手动 retain 的裸指针保存，避免触发全局析构（`__cxa_atexit`）。
+
+## 关键设计取舍
+
+- **词法 `..` 归约**：设计上不含符号链接与硬链接。`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../../src/kernel/fs/path.h)）。
+- **分离式（detach）卸载**：`unmount()` 仅在目标挂载下方存在嵌套子挂载时返回 `BUSY`。其余情况直接摘除挂载项，已持有的 `Chan` 与 `OpenFile` 经引用计数继续有效。
+- **流设备旁路（`QidType::Stream`）**：`DevFs` 将 `/dev/console`、`/dev/null` 与 `/dev/zero` 标记为流节点。`OpenFile` 对流节点绕过 `OpenFile::m_lock` 直接透传底层设备，并对 `seek()`、`pread()`、`pwrite()` 返回 `SPIPE`，避免阻塞控制台读写互相卡死或无法响应 `kill`。
+- **双端一致构建**：[lock.h](../../src/kernel/fs/lock.h) 借 `FsMutex` 在内核映射 `::Mutex`、在宿主机单测映射 `std::mutex`。各 VFS 堆对象与 `MemFs`、`DevFs` 内部结构均受 `heap::MAX_SIZE` 约束，确保内核与 `test-host` 共用同一实现。
+
+## 锁序与并发不变量
+
+- VFS 锁序为 `Namespace::m_lock → OpenFile::m_lock → Filesystem`。
+- 持 `Namespace::m_lock` 期间严禁调用任何 `Filesystem` 虚方法，也不得释放 `Chan`、`Filesystem` 或挂载节点的最后一个 `RefPtr`，以防持锁重入 `clunk()`。
+- `DevFs::m_lock` 仅保护槽位表，调用 `dev::CharDevice` 前必须释放。
+- 内核下 `FsMutex` 为可睡眠互斥锁，严禁在无当前线程、关中断（`SIE = 0`）、`idle` 或持自旋锁的上下文加锁。

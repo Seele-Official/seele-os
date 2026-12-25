@@ -1,0 +1,33 @@
+# 进程、调度与用户态边界
+
+本文记录多 hart 调度、两阶段睡眠握手、进程生命周期与退出清理、统一 `FdTable` 及 `spawn` 与系统调用边界。接口契约见 [schedule.h](../../src/kernel/sched/schedule.h)、[wait_queue.h](../../src/kernel/concurrency/wait_queue.h)、[process.h](../../src/kernel/proc/process.h)、[fd_table.h](../../src/kernel/proc/fd_table.h)、[user_programs.h](../../src/kernel/proc/user_programs.h)、[dispatch.h](../../src/kernel/syscall/dispatch.h) 与 [syscall_table.h](../../src/uapi/syscall_table.h)。
+
+## 多 hart 调度与阻塞握手
+
+- **稠密 `cpuid` 与每 hart 独立队列**：硬件 `hartid` 仅用于固件交互，内核统一用存入 `tp` 的稠密 `cpuid` 索引 `PerHart<T>` 分片、锁所有者与启动栈。每个 hart 维护独立的调度器与 `idle`，线程不跨 hart 迁移。
+- **两阶段阻塞握手**：`sched::prepare_sleep()` 返回 move-only 的 `sched::SleepTicket`，须由 `sched::sleep()` 显式消费。`WaitQueue::wait()` 将 `sched::might_sleep()` 校验、加锁检查、`prepare_sleep()`、睡眠与 `finish_wait()` 收拢在单一作用域内。
+- **三级睡眠与无丢失唤醒**：调度层支持 `Uninterruptible`、`Killable` 与 `Interruptible` 睡眠，通过 Dekker store-load 配对避免并发唤醒或打断丢失。等待者醒来后须在 `WaitQueue::wait()` 内重新获取外部锁作为屏障，消除并发打断下的栈上节点与对象回收竞态。
+- **调度器叶锁**：每 hart 调度器锁是全内核严格叶锁。持锁期间禁止嵌套其他锁或调用常规 `LOG_*`。
+- **调度切换前提**：`sleep()`、`schedule()`、`yield()` 与 `exit_current()` 均要求本地关中断（`SIE = 0`）且不持任何自旋锁。跨进程切换页表由 C++ 调度层在 `switch_context()` 前完成。
+
+## 进程生命周期与退出清理
+
+- **系统进程与用户进程**：`PID 0` 是借用共享内核页表的系统进程。用户进程（`PID >= 1`）拥有私有用户地址空间、独立堆分配的 `FdTable`，以及默认继承自父进程的 VFS `Namespace` 与 `cwd`。
+- **开中断同步退出清理**：所有用户线程退出路径必须在关中断调用 `sched::exit_current()` 之前，于开中断线程上下文执行 `Process::retire_current_thread()`。当最后一个活跃线程退出（或 0 线程 `terminate()`）时，在锁外同步清空 `FdTable` 并释放 `cwd` 与 `Namespace`。
+- **关中断回收边界**：上述同步清理保证随后在关中断或 `idle` 上下文执行的 `reap_thread()` 与 `on_zero_refs()` 永不触发可睡眠的 `FsMutex::lock()`。
+- **切出后即时回收**：线程退出时挂入调度器待回收槽。切换到目标线程栈后，由 `sched::finish_switch()` 立即调用 `proc::reap_thread()` 回收内核栈槽、线程对象与最后一个线程对应的用户地址空间。
+- **弱链表防遍历 UAF**：`ProcessManager` 通过弱链表与 `try_retain()` 防止并发遍历期间出现悬空引用。
+
+## 用户态边界、FdTable 与 spawn
+
+- **反射生成系统调用分发**：`trap::usertrap()` 经 [dispatch.h](../../src/kernel/syscall/dispatch.h) 分发系统调用。分发表与用户态桩由 C++26 反射遍历 `uapi::abi` 注解声明自动生成，系统调用列表见 [syscall_table.h](../../src/uapi/syscall_table.h)。
+- **统一 0 基 `FdTable`**：每进程 `FdTable` 统一容纳 `fs::OpenFile` 与 `ProcessHandle`，`dup` 与 `dup2` 对两类对象通用。`FdTable` 锁为严格叶锁，绝不在锁内嵌套其他锁或释放对象引用。
+- **`spawn` 资源准备与原子注册**：`sys_spawn()` 经 `uapi::spawn_opts` 接收 `argv`（使用单页暂存，不占用内核栈）与 `fd_map`。在完成参数校验、父进程 fd 快照、ELF 加载、初始栈构建及 `FdTable` 填充后，才单步调用 `proc::create_process()` 创建并注册子进程。
+- **`fd_map` 叠加语义**：子进程先继承父进程 fd `0/1/2`，再按 `fd_map` 覆写或关闭指定描述符。
+- **初始用户栈布局**：[user_programs.h](../../src/kernel/proc/user_programs.h) 按 RISC-V SysV 约定写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../src/user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。
+- **内置用户程序与初始 stdio**：内置用户 ELF64 经 `#embed` 嵌入内核。初始用户进程由内核打开 `/dev/console` 挂接为 fd `0/1/2`。
+
+## 锁序
+
+- 全局层级为 `ProcessManager → Process → 调度器`，其中 `调度器` 与 `FdTable` 锁均为严格叶锁。
+- `FdTable::clear()`、VFS 引用释放、`Latch` 以及页表和栈槽回收一律在释放 `Process` 锁后执行。

@@ -1,13 +1,21 @@
 # 系统架构
 
-本文只记录源码局部难以直接看清的跨模块视图：分层边界、启动时序、虚拟地址空间、核心设计取舍、全局不变量与当前边界。各子系统的接口契约、结构体布局与实现细节以对应头文件与源文件注释为准。
+本文是系统全局架构骨架，记录分层边界、启动交接、全局锁序、跨模块硬不变量与当前非目标。子系统跨模块设计见下方专题页，单模块接口与实现细节以源码注释为准。
+
+## 子系统专题
+
+| 专题                             | 涵盖内容                                                                  |
+| -------------------------------- | ------------------------------------------------------------------------- |
+| [内存与 Sv39](arch/mm.md)        | 地址空间布局、共享根项冻结、共享内核栈窗口、`SUM = 0` 拷贝与堆/物理页分工 |
+| [进程与调度](arch/proc-sched.md) | 多 hart 调度、睡眠握手、退出清理、统一 `FdTable`、`spawn` 与系统调用边界  |
+| [虚拟文件系统](arch/fs.md)       | Plan 9 对称 VFS、词法路径与分离式卸载、流设备旁路与 VFS 锁序              |
 
 ## 设计原则
 
-- **自主完成 M-mode 引导**：QEMU 以 `-bios none` 启动，内核自行配置 PMP、trap 委托、计数器访问与 Sstc，经 `mret` 进入 S-mode。
-- **freestanding 运行时**：不链接宿主运行时，仅使用工具链 freestanding 头文件与仓库自带运行时符号；编译约束与运行时归属见 [build.md](build.md)。
-- **启动期建立静态拓扑**：内存区域、设备、平台表、系统进程与初始线程均在启动期建立；运行期支持内核堆按需增长以及用户进程/线程的创建与退出即时回收。
-- **固定容量与显式失败**：平台表采用构建期固定容量（见 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake)）；`usable`、设备与 hart 等发现表超限时告警并截断，保留内存（`reserved` / `no-map`）先原地归并压缩、仍超限或地址回绕时直接 panic（防止误分配或映射保留区），注册接口返回失败，页表或线程栈等关键资源耗尽时 panic。
+- **自主完成 M-mode 引导**：QEMU 以 `-bios none` 启动。内核自行配置 PMP、trap 委托、计数器访问与 Sstc，经 `mret` 进入 S-mode。
+- **freestanding 运行时**：不链接宿主运行时，仅使用工具链 freestanding 头文件与仓库自带运行时符号。编译约束与归属见 [build.md](build.md)。
+- **启动期建拓扑，运行期动态扩展**：内存区域、设备、平台表与系统进程在启动期建立。运行期支持内核堆按需增长以及用户进程和线程的创建与即时回收。
+- **固定容量与显式失败**：平台表容量由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义。`usable`、设备与 hart 等发现表超限时告警并截断，保留内存先原地归并压缩、仍超限或回绕则 panic，关键资源耗尽时 panic。
 
 ## 模块分层与依赖边界
 
@@ -30,14 +38,19 @@ diag                                  同步日志、紧急输出、panic 与帧
 util + libc + cxx + user/crt          共享 freestanding 工具与运行时
 ```
 
-| 边界               | 约定                                                                                                                                                                                                                                                                                                                    | 权威入口                                                                                                                                                                                                                                                                              |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| FDT → 平台 → 驱动  | `fdt/` 与 `platform/` 严格位于 `drivers/` 之下（禁止反向包含）；`Device` 仅保存 FDT 偏移，驱动不直接包含 `fdt.h`                                                                                                                                                                                                        | [fdt.h](../src/kernel/fdt/fdt.h)、[device.h](../src/kernel/platform/device.h)、[registry.h](../src/kernel/drivers/registry.h)                                                                                                                                                         |
-| 平台 → VM / MMIO   | `vm::k::init()` 映射启动期发现的 RAM 与设备 MMIO；`mmio::map()` 仅借用已建好的 direct-map 别名，不新建页表项                                                                                                                                                                                                            | [vm.h](../src/kernel/mm/vm.h)、[mmio.h](../src/kernel/platform/mmio.h)                                                                                                                                                                                                                |
-| 控制器/设备 → trap | 控制器实现 `trap::ExternalController`，外设实现 `trap::ExternalHandler`；`trap` 不依赖具体硬件类型                                                                                                                                                                                                                      | [trap.h](../src/kernel/arch/trap.h)、[plic.cc](../src/kernel/drivers/irq/plic.cc)                                                                                                                                                                                                     |
-| 驱动 → 设备抽象    | 通过无 RTTI 的 `Implements` / `interface_cast` 非互斥暴露 `console::Sink`、`dev::CharDevice`、`dev::PowerDevice` 与 `dev::BlockDevice`；`drivers::probe_result` 区分 `Bound` / `Absent` / `Failed`（后二者回滚驱动私有 arena），`drivers::alloc_private<T>()` 供总线分发器按需分配                                      | [interface.h](../src/util/interface.h)、[console_sink.h](../src/kernel/diag/console_sink.h)、[char_device.h](../src/kernel/dev/char_device.h)、[power.h](../src/kernel/dev/power.h)、[block_device.h](../src/kernel/dev/block_device.h)                                               |
-| 内核 ↔ 用户态      | 静态 ELF64 经 `#embed` 嵌入内核；`trap::usertrap()` 经 [syscall/dispatch.h](../src/kernel/syscall/dispatch.h) 分发（由 C++26 反射遍历 `uapi::abi` 注解声明自动生成分发表与用户态桩）；通过 0 基 `FdTable`（统一容纳 `fs::OpenFile` 与 `ProcessHandle`）、`spawn_opts` 与 RISC-V SysV `argc`/`argv` 栈布局交互           | [syscall.h](../src/uapi/syscall.h)、[syscall_decl.h](../src/uapi/syscall_decl.h)、[syscall_table.h](../src/uapi/syscall_table.h)、[dispatch.h](../src/kernel/syscall/dispatch.h)、[fd_table.h](../src/kernel/proc/fd_table.h)、[process.h](../src/kernel/proc/process.h)              |
-| VFS ↔ 文件系统实现 | `Namespace`、`Chan` 与 `OpenFile` 仅经 9P 风格 `Filesystem` 接口与 `OwnedFid` 交互，不依赖具体后端；[lock.h](../src/kernel/fs/lock.h) 借 `FsMutex` 适配内核 `Mutex` 与宿主机 `std::mutex`；`fs::init()` 在内核根目录（`MemFs`）创建 `/dev` 并挂载 `DevFs`，并经 `Process`（`m_ns` / `m_cwd`）与 `syscall/` 暴露给用户态 | [filesystem.h](../src/kernel/fs/filesystem.h)、[namespace.h](../src/kernel/fs/namespace.h)、[chan.h](../src/kernel/fs/chan.h)、[open_file.h](../src/kernel/fs/open_file.h)、[memfs.h](../src/kernel/fs/memfs.h)、[devfs.h](../src/kernel/fs/devfs.h)、[vfs.h](../src/kernel/fs/vfs.h) |
+| 边界               | 约定                                                                                  | 权威入口                                                                                                                                                                                                                                |
+| ------------------ | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| FDT → 平台 → 驱动  | `fdt/` 与 `platform/` 严格位于 `drivers/` 之下，驱动不直接包含 `fdt.h`                | [fdt.h](../src/kernel/fdt/fdt.h)、[device.h](../src/kernel/platform/device.h)、[registry.h](../src/kernel/drivers/registry.h)                                                                                                           |
+| 平台 → VM / MMIO   | `vm::k::init()` 统一建图，`mmio::map()` 仅借用已有 direct-map 别名                    | [vm.h](../src/kernel/mm/vm.h)、[mmio.h](../src/kernel/platform/mmio.h)                                                                                                                                                                  |
+| 控制器/设备 → trap | 控制器与外设分别实现 `ExternalController` 与 `ExternalHandler`，`trap` 不依赖具体硬件 | [trap.h](../src/kernel/arch/trap.h)、[plic.cc](../src/kernel/drivers/irq/plic.cc)                                                                                                                                                       |
+| 驱动 → 设备抽象    | 经无 RTTI 的 `Implements` / `interface_cast` 暴露设备接口，probe 失败或缺失回滚 arena | [interface.h](../src/util/interface.h)、[console_sink.h](../src/kernel/diag/console_sink.h)、[char_device.h](../src/kernel/dev/char_device.h)、[power.h](../src/kernel/dev/power.h)、[block_device.h](../src/kernel/dev/block_device.h) |
+| 内核 ↔ 用户态      | 经反射生成的 syscall 分发表、0 基 `FdTable` 与 SysV 初始栈交互                        | [proc-sched.md](arch/proc-sched.md)、[syscall_table.h](../src/uapi/syscall_table.h)                                                                                                                                                     |
+| VFS ↔ 文件系统实现 | 上层仅通过 9P 风格 `Filesystem` 与 `OwnedFid` 访问后端                                | [fs.md](arch/fs.md)、[filesystem.h](../src/kernel/fs/filesystem.h)                                                                                                                                                                      |
+
+## 设备与 I/O 设计取舍
+
+- **串口 I/O 按调度语义正交拆分**：[console::Sink](../src/kernel/diag/console_sink.h) 负责不可调度的同步日志与无锁 panic 通道，[dev::CharDevice](../src/kernel/dev/char_device.h) 负责可睡眠的交互读写。两者分离避免日志或中断路径依赖调度器或引入锁环。
+- **驱动对象静态生命周期**：已探测驱动对象存活至内核结束，从驱动私有 arena（`drivers::alloc_private<T>()`）分配而非占用内核堆。probe 返回失败或缺失时自动回滚该次 arena 分配。
 
 ## 启动与交接顺序
 
@@ -45,68 +58,47 @@ util + libc + cxx + user/crt          共享 freestanding 工具与运行时
 
 ### boot hart（硬件 hart 0，`cpuid = 0`）
 
-| 阶段           | 关键动作                                                                                                                                                                                                                                                                                                                                                                                                                | 完成后满足的前置条件                                                              |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| M-mode 入口    | [boot/start.S](../src/kernel/boot/start.S) 分配 boot 栈、置 `tp = 0`；[boot/start.cc](../src/kernel/boot/start.cc) 配置机器状态并以 `satp = 0` 进 S-mode                                                                                                                                                                                                                                                                | 具备可用栈，物理 RAM 与 MMIO 可直访，全局 C++ 对象未构造                          |
-| 早期发现       | 清 `.bss`、`cxx::init()` 执行 `.init_array`；`platform::init()` 绑定 DTB、尽力挂接 early console 并枚举拓扑与设备                                                                                                                                                                                                                                                                                                       | DTB、内存表与设备资源表只读就绪；early console 可输出                             |
-| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                                                                                                                                                                                                                                                                                                                     | 物理页可分配，共享内核根项冻结，高位堆与内核栈窗口可用                            |
-| 内核对象与驱动 | `proc::init()` 建立 `PID 0` 系统进程并创建 `idle`；`drivers::probe_all()` 按 `Core → Device → Late` 探测并挂接正式外设                                                                                                                                                                                                                                                                                                  | 外部中断、正式串口与关机设备就绪                                                  |
-| 初始线程与发布 | 入队 boot hart 的 `kernel_init` 内核线程，以 release 内存序发布 `g_started` 并切入 `idle()`；`kernel_init` 开中断后调用 `fs::init()` 建立以 `MemFs` 为根的 `Namespace`、创建 `/dev` 并挂载 `DevFs(dev::active_char())`，随后进入 `ktest::runner_entry()`（测试构建）或在存在活跃 `dev::CharDevice` 时经 `spawn_user_program("shell")` 加载 `#embed` 的 `shell`（打开 `/dev/console` 为 fd `0/1/2`，构造 `argc = 1` 栈） | secondary 可继续启动；boot 上下文不再恢复；VFS 与初始工作负载在完整线程上下文就绪 |
+| 阶段           | 关键动作                                                                                                           | 完成后满足的前置条件                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
+| M-mode 入口    | [start.S](../src/kernel/boot/start.S) 分配 boot 栈并置 `tp = 0`，[start.cc](../src/kernel/boot/start.cc) 进 S-mode | 具备可用栈，物理内存可直访，全局 C++ 对象未构造          |
+| 早期发现       | 清 `.bss`、执行 `cxx::init()`，`platform::init()` 绑定 DTB、挂接 early console 并枚举拓扑与设备                    | DTB、内存表与设备表只读就绪，early console 可输出        |
+| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                | 物理页可分配，共享根项冻结，高位堆与栈窗口可用           |
+| 内核对象与驱动 | `proc::init()` 建 `PID 0` 与 `idle`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设                     | 外部中断、正式串口与关机设备就绪                         |
+| 初始线程与发布 | 入队 `kernel_init`，release 发布 `g_started` 并切入 `idle()`；`kernel_init` 调 `fs::init()` 后跑测试或拉起 `shell` | secondary 可继续启动，VFS 与初始工作负载在线程上下文就绪 |
 
 ### secondary hart（原子分配稠密 `cpuid = 1, 2, ...`）
 
-secondary 完成 M-mode 交接后 acquire 等待 `g_started`，随后直接启用共享内核根表 `vm::k::pagetable()`，在系统进程 `proc::kernel_proc()` 内创建各自的 `idle`（测试构建额外入队 `ktest` 工作线程）并切入 `idle()`；不重复平台发现、驱动 probe 或创建 shell。
+secondary 完成 M-mode 交接后 acquire 等待 `g_started`，启用共享内核根表，在 `proc::kernel_proc()` 内创建各自的 `idle` 并切入。它不重复平台发现、驱动 probe 或创建 shell，测试构建会额外入队 `ktest` 工作线程。
 
-各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，安装 `stvec`、配置定时器并开启中断，随后循环 `wfi()`。
+各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，随后安装 `stvec`、配置定时器、开启中断并循环 `wfi()`。
 
-## 虚拟地址空间布局（Sv39）
+## 全局锁序与跨模块不变量
 
-内核采用 Sv39（direct map 贪心使用 1 GiB / 2 MiB / 4 KiB 大页，用户态 `vm::u` 保持 4 KiB 页），恒等 direct map（`PAGE_OFFSET = 0`）；`vm::k::p2v()` / `v2p()` 仅限 direct-map 区间，不得用于用户地址、高位堆或内核栈。核心 Sv39 算法抽离在 [sv39.h](../src/kernel/mm/sv39.h)，其余细节见 [vm.h](../src/kernel/mm/vm.h)、[kalloc.h](../src/kernel/mm/kalloc.h) 与 [heap.h](../src/kernel/mm/heap.h)。
+### 全局锁序
 
-| Sv39 根项        | 范围与用途                                                                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0–127            | direct-map 窗口 `[0, 128 GiB)`：内核镜像（按段分权 W^X），以及减去镜像、启动栈、物理 0 页与 `no-map` 保留区后贪心大页映射的 RAM/保留区/MMIO |
-| 128–255          | 进程私有用户虚拟空间 `[0x0000_0020_0000_0000, 0x0000_0040_0000_0000)`（128 GiB，`PTE_U=1`，4 KiB 页）                                       |
-| 256–262          | 共享内核堆（`HEAP_BASE`）：7 个 1 GiB 小对象 arena，每大小类别一个，按页增长                                                                |
-| 263–507、509–511 | 保留未用                                                                                                                                    |
-| 508              | 共享线程内核栈窗口（`STACK_WINDOW_BASE`，1 GiB）：每线程独占全局唯一带 guard 页的栈槽                                                       |
+- **常规日志与 panic**：常规输出锁序为 `console → UART` 且不触发唤醒。panic 路径先关本地 `SIE` 并置闩锁屏蔽设备中断，再经 `console::Sink::write_emergency()` 无锁轮询输出。
+- **交互字符设备**：锁序为 `Mutex → UART → 调度器`。睡眠前必须释放 UART 自旋锁。
+- **块设备**：锁序为 `VirtioBlk::m_lock → 调度器`。DMA 页翻译必须先于获取 `m_lock`，持锁期间禁止常规 `LOG_*`。
+- **通用 `WaitQueue` 唤醒**：唤醒在外部原语或设备锁内直接执行（`Primitive/Device → 调度器`）。等待者醒来后在外部锁内完成 `finish_wait()`。
+- **进程与调度**：锁序为 `ProcessManager → Process → 调度器`，细则见 [proc-sched.md](arch/proc-sched.md)。
+- **VFS**：锁序为 `Namespace::m_lock → OpenFile::m_lock → Filesystem`，细则见 [fs.md](arch/fs.md)。
 
-**根页表冻结规则**：`vm::k::init()` 构建 direct map（根项 0–127，允许 1 GiB 叶表项）并为根项 256–262 与 508 预建共享 level-1 表后冻结所有共享内核根项。用户进程通过 `vm::create_process_pagetable()` 原样复制共享根项并独享 128–255；运行期堆与内核栈扩展仅写入共享子树下级页表，避免跨进程同步根项。`vm::k::translate()` 对冻结的 direct-map 根项（0–127）走无锁快路径，仅对高位动态子树加 `g_kernel_pt_lock`。
+### 跨模块硬不变量
 
-## 核心设计取舍
+- 分页启用（`vm::enable()`）前，包括 `.init_array` 构造期，不得触发 `new` 或解引用高位堆与线程栈对象。
+- boot 上下文切入 `idle()` 是单向交接，启动栈页被归还后永不恢复。
+- DTB、静态 `fdt::Tree` 与已探测驱动对象存活至内核结束，上层借用的指针与 `string_view` 依赖该生命周期。
+- 外部中断控制器与 handler 注册早于 `g_started` 发布与中断开启，运行期分发表只读。
+- 调度切换前提是本地关中断（`SIE = 0`）且不持任何自旋锁。
+- 修改 `kernel_context`、`trap_frame`、`trap_scratch` 或 boot 栈布局时，必须同步核对汇编偏移与 `static_assert`。
 
-- **稠密 `cpuid` 与每 hart 队列**：硬件 `hartid` 仅用于固件交互；内核统一以存入 `tp` 的稠密 `cpuid` 索引各模块私有的 `PerHart<T>` 分片、锁所有者与启动栈池。调度队列（`ready` / `sleeping`）与 `idle` 按 hart 独立维护在 `sched` 内部的每 hart 调度器中，不跨 hart 迁移。
-- **全局共享内核栈窗口且回收不撤映射**：所有线程栈位于根项 508 共享子树，使跨 hart、跨进程与中断上下文都能直接安全访问阻塞线程栈上的 `WaitQueue::waiter` 节点；栈槽回收仅挂回侵入式空闲链而不撤销页表映射，从而避免在尚无跨 hart TLB shootdown 时出现陈旧翻译。
-- **跨特权级拷贝保持 `sstatus.SUM = 0`**：内核全程禁止直接解引用用户虚拟地址，`vm::copy_from_user()` / `copy_to_user()` 通过软件遍历目标进程页表并校验 `PTE_V | PTE_U` 及权限后经 direct-map 完成拷贝，防止非法用户指针触发内核态缺页。
-- **串口 I/O 按调度语义正交拆分**：[console::Sink](../src/kernel/diag/console_sink.h) 负责不可调度的同步日志与无锁 panic 通道，[dev::CharDevice](../src/kernel/dev/char_device.h) 负责可睡眠的交互式读写（syscall）；驱动按需组合二者，避免日志或中断路径依赖调度器或引入锁环。
-- **两阶段阻塞握手、可中断睡眠与切出后即时回收**：`sched::prepare_sleep()` 返回 move-only 的 `sched::SleepTicket` 并由 `sched::sleep(SleepTicket&&)` 显式消费（见 [schedule.h](../src/kernel/sched/schedule.h)），同步原语通过 `WaitQueue::wait()`（见 [wait_queue.h](../src/kernel/concurrency/wait_queue.h)）将 `sched::might_sleep()` 契约校验、加锁检查、`prepare_sleep()`、睡眠与 `finish_wait()` 收拢在单一作用域内；支持 `Uninterruptible`、`Killable` 与 `Interruptible` 三级睡眠语义，通过 Dekker store-load 配对避免并发唤醒/打断丢失；等待者醒来后须在 `WaitQueue::wait()` 内重新获取外部锁作为屏障，配合每 hart 调度器叶锁模型消除并发打断下的栈上节点与对象回收竞态；线程/进程退出时挂入调度器待回收槽，在切到目标线程栈后由 `sched::finish_switch()` 立即调用 `proc::reap_thread()` 回收内核栈槽、线程对象及最后一个线程对应的用户地址空间。
-- **Plan 9 风格对称 VFS、词法 `..` 与分离式卸载**：[src/kernel/fs/](../src/kernel/fs/) 以 `Filesystem` 与 move-only RAII `OwnedFid` 为统一后端协议，区分不可变未打开路径游标 `Chan` 与带同步偏移游标的已打开会话 `OpenFile`，由 `Namespace` 按 `(Filesystem*, qid.path)` 维护挂载表（不持有 `cwd`，相对路径由调用方显式传入基准 `Chan`）；因设计上不包含符号链接与硬链接，`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../src/kernel/fs/path.h)）；`unmount()` 仅在目标挂载之下存在嵌套子挂载时返回 `BUSY`，否则采用 detach 语义摘除挂载项，已持有的 `Chan`/`OpenFile` 经引用计数继续有效；`fs::init()`（见 [vfs.h](../src/kernel/fs/vfs.h)）以手动 retain 的裸指针保存内核根 `Namespace` 以避免全局析构（`__cxa_atexit`）；为适配内核堆上限（`heap::MAX_SIZE` ≤ 1024 字节），`DevFs`（内置定长 `fid_slot` 表，零 per-fid 堆分配）及各 VFS 堆对象、`MemFs` 内部节点与 512 字节 `mem_chunk` 链均通过 `static_assert` 约束在 `heap::MAX_SIZE`（1024 字节）以内。
-- **统一 0 基 `FdTable` 与 `QidType::Stream` 流旁路**：用户进程 `Process` 持有独立堆分配的 `UniquePtr<FdTable>`（使 `Process` 本体及 `FdTable` 均控制在 `heap::MAX_SIZE` 以内），以 0 基描述符（`0..31`，`uapi::Fd`）统一管理 `FdObject`（`RefPtr<fs::OpenFile>` 与 `RefPtr<Process>`），`dup`/`dup2` 对两类对象通用。`DevFs` 暴露 `/dev/console`、`/dev/null` 与 `/dev/zero` 为带 `QidType::Stream` 标志的节点；`OpenFile` 对 `Stream` 节点绕过 `OpenFile::m_lock` 直接透传至底层设备（且 `DevFs` 在调用 `dev::CharDevice` 前释放自身锁），避免阻塞控制台读写在 `OpenFile` 锁上互相卡死或不可打断地阻塞 `kill`，同时在 `seek()` / `pread()` / `pwrite()` 上返回 `uapi::err::SPIPE`；初始用户进程由内核打开 `/dev/console` 挂接 fd `0/1/2`。
-- **进程 VFS 状态与开中断同步退出清理**：用户进程（`PID >= 1`）在 `Process` 内持有 `m_ns`（`RefPtr<fs::Namespace>`）、`m_cwd`（`RefPtr<fs::Chan>`）与 `m_active_threads`，默认继承自父进程（初始用户进程取 `fs::root_namespace()` 与 `/`）。所有用户线程退出路径必须在关中断调用 `sched::exit_current()` 前的开中断线程上下文执行 `Process::retire_current_thread()`，在 `m_active_threads` 归零时于锁外同步执行 `m_fds->clear()` 并释放 `m_cwd`/`m_ns`（0 线程 `terminate()` 亦在调用方开中断上下文同步清理），确保在关中断或 `idle` 上下文执行的 `reap_thread()` 与 `on_zero_refs()` 永不触发可睡眠的 `FsMutex::lock()`。
-- **`spawn` 参数栈布局与 fd 叠加映射**：[user_programs.h](../src/kernel/proc/user_programs.h) 中的 `setup_initial_user_stack()` 按 RISC-V SysV 布局在 `vm::u::STACK_TOP` 下方写入 16 字节对齐的 `[argc, argv[0..argc-1], nullptr]` 与 NUL 结尾字符串（无参数默认构造 `argc = 1` 的 `{prog_name, nullptr}`），由 [start.S](../src/user/crt/start.S) 读取 `a0`/`a1` 转入 `__user_start(argc, argv)`；`sys_spawn()` 通过 `uapi::spawn_opts` 接收 `argv`（利用单页暂存而非占用 16 KiB 内核栈）与 `fd_map`（叠加语义：子进程先继承父进程 `0/1/2`，再按序以 `parent_fd` 覆写或以 `INVALID_FD` 关闭 `child_fd`），先行校验参数、快照父进程 fd、加载 ELF/用户栈并填好独立 `FdTable` 后，再单步调用 `proc::create_process()` 构造并注册子进程。
+## 当前非目标与限制
 
-## 跨模块不变量与锁序
+以下仅列出当前演进阶段明确不支持或尚未实现的能力：
 
-| 不变量 / 规则                                                                 | 约束说明                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 高位堆与线程栈仅在 `vm::enable()` 后访问                                      | 分页启用前（含 `.init_array` 构造期）不得触发 `new` 或解引用堆对象                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| boot 上下文切入 `idle()` 为单向交接                                           | `idle()` 会归还本 hart 启动栈页，旧 boot 上下文永不恢复                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| DTB、静态 `fdt::Tree` 与已探测驱动对象存活至内核结束                          | 设备名、属性 `string_view` 与子系统设备指针均借用其存储；DTB 自身已记入保留区以防物理池误分配                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| 外部中断控制器与 handler 注册早于 `g_started` 发布与中断开启                  | 运行期分发表只读，无并发注销或热插拔                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| 正常输出锁序：`console → UART`（无唤醒）；交互写锁序：`Mutex → UART → 调度器` | 睡眠前必须释放 UART 自旋锁；`WaitQueue` 唤醒在外部原语/设备锁内直接执行（`Primitive/Device → 调度器`），等待者醒来后在外部锁内完成 `finish_wait()`                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| 块设备锁序：`VirtioBlk::m_lock → 调度器`                                      | DMA 缓冲区经 `vm::k::translate()`（持 `g_kernel_pt_lock`）逐页翻译必须发生在获取 `VirtioBlk::m_lock` 之前，禁止嵌套；持 `m_lock` 期间禁止调用常规 `LOG_*`；等待槽位与 DMA 完成一律采用 `SleepMode::Uninterruptible`                                                                                                                                                                                                                                                                                                                                                      |
-| panic 路径完全绕过常规锁                                                      | 先关本地 `SIE` 并置 panic 闩锁屏蔽设备中断（常规日志丢弃），再经 `console::Sink::write_emergency()` 轮询输出                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| 进程与调度锁序：`ProcessManager → Process → 调度器`                           | 每 hart 调度器锁为全内核严格叶锁（持锁期间禁止嵌套其他锁或调用常规 `LOG_*`）；`ProcessManager` 经弱链表与 `try_retain()` 防止并发遍历 UAF；`FdTable` 锁为严格叶锁（不嵌套且不在锁内释放引用）；`FdTable::clear()`、VFS 引用释放、`Latch` 及页表/栈回收一律在释放 `Process` 锁后执行；用户线程必须在关中断切入 `sched::exit_current()` 前于 `SIE = 1` 下完成 `retire_current_thread()`                                                                                                                                                                                    |
-| VFS 锁序：`Namespace::m_lock → OpenFile::m_lock → Filesystem`                 | 持 `Namespace::m_lock` 期间严禁调用任何 `Filesystem` 虚方法或释放 `Chan`、`Filesystem` 及挂载节点的最后一个 `RefPtr`（避免持锁重入 `clunk()` 等回调）；`OpenFile` 对 `Stream` 节点绕过 `OpenFile::m_lock`，且 `DevFs::m_lock` 仅保护槽位表并在调用 `dev::CharDevice` 前释放；内核下 `FsMutex` 直接别名 `::Mutex`（`fs::init()` 与初始用户进程创建均在开中断的 `kernel_init` 线程中执行，严禁在无当前线程、`SIE = 0`、`idle` 或持自旋锁时加锁）；见 [lock.h](../src/kernel/fs/lock.h)、[namespace.h](../src/kernel/fs/namespace.h) 与 [devfs.h](../src/kernel/fs/devfs.h) |
-| 调度切换前提：关本地中断（`SIE = 0`）且不持任何自旋锁                         | 严禁持自旋锁调用 `sleep()`、`schedule()`、`yield()` 或 `exit_current()`；跨进程切页表由 C++ 调度层在 `switch_context()` 前完成                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| 汇编偏移锁定                                                                  | 修改 `kernel_context`、`trap_frame`、`trap_scratch` 或 boot 栈布局须同步核对对应汇编与 `static_assert`                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-
-## 当前边界与非目标
-
-以下为当前演进阶段的明确边界（非疏漏）：
-
-- **硬件与中断**：仅面向 QEMU `virt`，boot hart 固定为硬件 hart 0；PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁；VirtIO 仅实现现代 MMIO v2 与 `virtio-blk`（`DeviceID == 2`）原始块设备驱动，其余空槽或未支持 `DeviceID` 标记为 `Status::Absent`，尚无块缓存、分区表或持久化磁盘文件系统。
-- **内存管理**：无跨 hart TLB shootdown、无按需分页、无栈溢出恢复；内核堆仅支持 ≤ 1024 字节且不归还数据页，物理页分配器（buddy）仅维护 `is_free` 位图，经 `phymem::UniquePage` / `PageBlock { addr, size }` 显式携带块大小并支持重复释放与对齐校验，无引用计数。
-- **进程与调度**：支持多用户线程、基于 trap 边界的协同退出、`Uninterruptible` / `Killable` / `Interruptible` 睡眠与阻塞打断（覆盖 `WaitQueue`、`Mutex`、`Semaphore`、`Latch`、`Process::wait_*` 与 `dev::CharDevice`/`Ns16550`），统一 0 基每进程 `FdTable`（管理 `OpenFile` 与 `ProcessHandle`，支持 `dup`/`dup2`）、进程级 VFS `Namespace` / `cwd` 继承、命令行 `argc`/`argv` 与 `spawn_opts::fd_map` 叠加重定向，以及完整进程/线程/文件/目录/关机系统调用（列表见 [syscall_table.h](../src/uapi/syscall_table.h)）；内置用户程序仍经 `#embed` 驻留 `user_programs`（尚未挂载至 `/bin`）；尚无 POSIX 信号、睡眠超时、管道/Socket 等进程间通信、`fork`/`exec`、优先级、跨 hart 调度迁移或唤醒 IPI；上下文切换不保存/恢复浮点寄存器。
-- **文件系统（VFS）**：已实现 9P 风格对称 VFS（`Filesystem`、`OwnedFid`、`Chan`、`OpenFile`、`Namespace`）、内存后端 `MemFs` 与设备文件系统 `DevFs`（`/dev/console`、`/dev/null`、`/dev/zero`），经 `fs::init()` 建立根命名空间并全面接入 `Process`/`FdTable`/系统调用及宿主机 `test-host`；尚未实现 union mount（当前仅支持 `MountFlags::Replace`）、`/bin` 或内核状态虚拟文件系统、持久化磁盘文件系统、符号链接/硬链接或路径权限鉴权。
-- **设备与诊断**：平台表与驱动 arena 为固定容量，不支持设备卸载或热插拔；日志级别仅支持编译期过滤（`SEELE_LOG_LEVEL`），无运行期调整；默认构建 panic 后仅停住当前 hart（无内核转储或跨特权级用户栈回溯）。
+- **硬件与驱动**：仅面向 QEMU `virt` 且 boot hart 固定为硬件 hart 0。PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁。
+- **块设备与驱动框架**：VirtIO 仅实现现代 MMIO v2 的原始 `virtio-blk` 读写，尚无块缓存、分区表或持久化磁盘文件系统。不支持设备卸载或热插拔。
+- **内存管理**：无跨 hart TLB shootdown、按需分页或栈溢出恢复。内核堆不归还数据页，物理页分配器无引用计数。
+- **进程与调度**：内置用户程序仍经 `#embed` 驻留内核而未挂载到 `/bin`。尚无 POSIX 信号、睡眠超时、管道或 Socket、`fork`/`exec`、优先级、跨 hart 迁移、唤醒 IPI 或浮点寄存器上下文保存。
+- **文件系统**：尚无 union mount、`/bin` 或内核状态虚拟文件系统、持久化磁盘文件系统、符号链接、硬链接或路径权限鉴权。
+- **诊断**：日志级别仅支持编译期过滤（`SEELE_LOG_LEVEL`），无运行期调整。默认构建 panic 后仅停住当前 hart，无内核转储或跨特权级用户栈回溯。
