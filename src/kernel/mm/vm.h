@@ -18,13 +18,13 @@
 //     using greedy 1 GiB / 2 MiB / 4 KiB leaves (see namespace `vm::k`).
 //   - Per-process user space (root entries 128..255): private U-mode 4 KiB
 //     mappings (see namespace `vm::u`).
-//   - Heap window (root entries 256..262): seven 1 GiB arenas, grown on demand
-//     (see namespace `vm::k`).
+//   - Heap window (root entry 256): 12 64 MiB arenas (768 MiB total) sharing
+//     one 1 GiB level-2 entry, grown on demand (see namespace `vm::k`).
 //   - Shared kernel-stack window (root entry 508): 1 GiB arena of guarded
 //     per-thread kernel stacks shared across all harts and processes
 //     (see namespace `vm::k`).
 //
-// Shared kernel root entries (0..127, 256..262, and 508) freeze when
+// Shared kernel root entries (0..127, 256, and 508) freeze when
 // `vm::k::init()` returns; the system process runs directly on
 // `vm::k::pagetable()`, and additional process roots created via
 // `vm::create_process_pagetable()` copy those frozen entries verbatim while
@@ -145,12 +145,13 @@ constexpr Vaddr STACK_BASE = STACK_TOP - STACK_SIZE;
     return stack_slot_top(index) - STACK_SIZE;
 }
 
-// Kernel heap window at the start of Sv39's high canonical half: one 1 GiB
-// level-2 entry per heap size class (matching heap::CLASS_COUNT), mapped on
-// demand so free() can derive the class directly from the address.
+// Kernel heap window at the start of Sv39's high canonical half: 12 fixed
+// 64 MiB arenas (matching heap::CLASS_COUNT) packed inside Sv39 root entry
+// 256 (1 GiB), mapped on demand so free() can derive the class directly from
+// the address while reserving only one L1 page table.
 constexpr Vaddr HEAP_BASE = vaddr(~(riscv::sv39::HALF_SIZE - 1));
-constexpr uint64_t HEAP_ARENA_SIZE = riscv::sv39::PGSIZE_1G;  // one Sv39 level-2 entry
-constexpr uint64_t HEAP_ARENA_COUNT = 7;                      // 16, 32, 64, 128, 256, 512, 1024
+constexpr uint64_t HEAP_ARENA_SIZE = 64ull * 1024 * 1024;  // 64 MiB per class (16 fit in 1 GiB)
+constexpr uint64_t HEAP_ARENA_COUNT = 12;                  // matches heap::CLASS_COUNT
 
 // Base address of heap arena `index` (index == HEAP_ARENA_COUNT gives the end).
 [[nodiscard]] constexpr Vaddr heap_arena(uint64_t index) noexcept {
@@ -214,7 +215,7 @@ void map(Vaddr va, phymem::UniquePage block) noexcept;
 
 // Per-process user virtual address space occupying Sv39 root entries 128..255
 // ([BASE, TOP), 128 GiB). Completely disjoint from the kernel direct map
-// (0..127), heap (256..262), and shared kstack window (508), so every user
+// (0..127), heap (256), and shared kstack window (508), so every user
 // process owns its own private subtrees under entries 128..255.
 namespace u {
 

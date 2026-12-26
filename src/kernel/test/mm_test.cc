@@ -181,7 +181,9 @@ KTEST_CASE(mm, heap_size_classes) {
         KTEST_ASSERT_NE(blocks[cls], nullptr);
 
         const Vaddr addr = vaddr(blocks[cls]);
-        KTEST_EXPECT_EQ(to_uint64(addr) % size, uint64_t{0});
+        KTEST_EXPECT_EQ((addr - vm::k::heap_arena(cls)) % size, uint64_t{0});
+        const uint64_t natural_align = size & (~size + 1);
+        KTEST_EXPECT_EQ(to_uint64(addr) % natural_align, uint64_t{0});
         KTEST_EXPECT(range_contains(vm::k::heap_arena(cls), vm::k::heap_arena(cls + 1), addr));
         memset(blocks[cls], static_cast<int>(0x30 + cls), size);
     }
@@ -194,7 +196,7 @@ KTEST_CASE(mm, heap_size_classes) {
         heap::free(blocks[cls]);
     }
 
-    // Over-aligned allocation promotes into the matching size-class arena.
+    // Over-aligned allocation promotes into the smallest class divisible by align.
     void* aligned = heap::alloc(16, 256);
     KTEST_ASSERT_NE(aligned, nullptr);
     KTEST_EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned) % 256, uintptr_t{0});
@@ -202,6 +204,53 @@ KTEST_CASE(mm, heap_size_classes) {
                                 vm::k::heap_arena(heap::class_of(256) + 1),
                                 vaddr(aligned)));
     heap::free(aligned);
+
+    void* aligned_80 = heap::alloc(80, 64);
+    KTEST_ASSERT_NE(aligned_80, nullptr);
+    KTEST_EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned_80) % 64, uintptr_t{0});
+    KTEST_EXPECT(range_contains(vm::k::heap_arena(heap::class_of(128)),
+                                vm::k::heap_arena(heap::class_of(128) + 1),
+                                vaddr(aligned_80)));
+    heap::free(aligned_80);
+
+    void* aligned_260 = heap::alloc(260, 128);
+    KTEST_ASSERT_NE(aligned_260, nullptr);
+    KTEST_EXPECT_EQ(reinterpret_cast<uintptr_t>(aligned_260) % 128, uintptr_t{0});
+    KTEST_EXPECT(range_contains(vm::k::heap_arena(heap::class_of(384)),
+                                vm::k::heap_arena(heap::class_of(384) + 1),
+                                vaddr(aligned_260)));
+    heap::free(aligned_260);
+
+    // Cross-page contiguous carving for a non-power-of-two class (768 B):
+    // 11 objects guarantee the LIFO free list hands out the slot spanning the
+    // first 4 KiB boundary ([3840, 4608)).
+    constexpr size_t CROSS_CLASS_SIZE = 768;
+    constexpr size_t CROSS_COUNT = 11;
+    const size_t cross_cls = heap::class_of(CROSS_CLASS_SIZE);
+    void* cross_blocks[CROSS_COUNT]{};
+    bool saw_cross_page = false;
+    for(size_t i = 0; i < CROSS_COUNT; ++i) {
+        cross_blocks[i] = heap::alloc(CROSS_CLASS_SIZE);
+        KTEST_ASSERT_NE(cross_blocks[i], nullptr);
+        const Vaddr addr = vaddr(cross_blocks[i]);
+        KTEST_EXPECT(
+            range_contains(vm::k::heap_arena(cross_cls), vm::k::heap_arena(cross_cls + 1), addr));
+        KTEST_EXPECT_EQ((addr - vm::k::heap_arena(cross_cls)) % CROSS_CLASS_SIZE, uint64_t{0});
+        if((to_uint64(addr) & riscv::PGOFFSET_MASK) + CROSS_CLASS_SIZE > riscv::PGSIZE) {
+            saw_cross_page = true;
+        }
+        memset(cross_blocks[i], static_cast<int>(0xa0 + i), CROSS_CLASS_SIZE);
+    }
+    KTEST_EXPECT(saw_cross_page);
+    for(size_t i = 0; i < CROSS_COUNT; ++i) {
+        const auto* bytes = static_cast<const uint8_t*>(cross_blocks[i]);
+        const uint8_t expected = static_cast<uint8_t>(0xa0 + i);
+        for(size_t off = 0; off < CROSS_CLASS_SIZE; ++off) {
+            KTEST_EXPECT_EQ(bytes[off], expected);
+        }
+        heap::free(cross_blocks[i]);
+    }
+
     heap::free(nullptr);
 
     auto* boxed = new uint64_t{0xdead'beef'cafe'babeull};
@@ -243,7 +292,7 @@ KTEST_CASE(mm, kstack_slots_and_pagetable) {
     reused.reset();
 
     // Process page tables clone frozen kernel root entries (direct map 0..127,
-    // heap 256..262, and shared root-508 kstack) while leaving user entries
+    // heap 256, and shared root-508 kstack) while leaving user entries
     // 128..255 private and zero-initialized.
     vm::UniquePageTable proc_pt = vm::create_process_pagetable();
     KTEST_ASSERT(static_cast<bool>(proc_pt));
@@ -254,6 +303,7 @@ KTEST_CASE(mm, kstack_slots_and_pagetable) {
     KTEST_EXPECT_EQ((*proc_root)[128], uint64_t{0});
     KTEST_EXPECT_EQ((*proc_root)[255], uint64_t{0});
     KTEST_EXPECT_EQ((*proc_root)[256], (*kernel_root)[256]);
+    KTEST_EXPECT_EQ((*proc_root)[257], uint64_t{0});
     KTEST_EXPECT_EQ((*proc_root)[508], (*kernel_root)[508]);
     KTEST_EXPECT(((*proc_root)[508] & riscv::PTE_V) != 0);
 }

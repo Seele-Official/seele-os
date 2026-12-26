@@ -221,4 +221,25 @@ TEST(HeapMathTest, SizeClassesExhaustive) {
     }
 }
 
+TEST(HeapMathTest, AlignedClassAndFragmentation) {
+    for(size_t req = 0; req <= heap::MAX_SIZE; ++req) {
+        if(req >= 33) {
+            const size_t slot = heap::class_size(heap::class_of(req));
+            EXPECT_LT((slot - req) * 3, slot) << "req=" << req << " slot=" << slot;
+        }
+        for(size_t align = 1; align <= heap::MAX_SIZE; align <<= 1) {
+            const size_t cls = heap::class_of(req, align);
+            ASSERT_LT(cls, heap::CLASS_COUNT) << "req=" << req << " align=" << align;
+            const size_t slot = heap::class_size(cls);
+            EXPECT_GE(slot, req) << "req=" << req << " align=" << align;
+            EXPECT_EQ(slot % align, size_t{0}) << "req=" << req << " align=" << align;
+            for(size_t prev = 0; prev < cls; ++prev) {
+                const size_t prev_slot = heap::class_size(prev);
+                EXPECT_TRUE(prev_slot < req || prev_slot % align != 0)
+                    << "req=" << req << " align=" << align << " prev=" << prev;
+            }
+        }
+    }
+}
+
 }  // namespace

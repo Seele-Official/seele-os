@@ -15,7 +15,7 @@
 
 namespace {
 
-// The heap and the address layout describe the same seven classes from two
+// The heap and the address layout describe the same size classes from two
 // sides: heap::class_size(index) is what one object of arena `index` occupies,
 // so the two tables have to agree and the arithmetic below has to stay exact.
 static_assert(heap::CLASS_COUNT == vm::k::HEAP_ARENA_COUNT,
@@ -23,7 +23,11 @@ static_assert(heap::CLASS_COUNT == vm::k::HEAP_ARENA_COUNT,
 static_assert(std::has_single_bit(vm::k::HEAP_ARENA_SIZE),
               "an arena must be a power of two, so the class is a slice of the address");
 static_assert(std::has_single_bit(heap::MIN_SIZE) && heap::MIN_SIZE <= riscv::PGSIZE,
-              "a power-of-two class size divides a page exactly");
+              "MIN_SIZE must be a power of two no larger than a page");
+static_assert(heap::MAX_SIZE <= riscv::PGSIZE,
+              "each mapped page must yield at least one object of the largest class");
+static_assert(vm::k::HEAP_ARENA_SIZE >= heap::MAX_SIZE,
+              "each arena must hold at least one object of the largest class");
 
 // A free object holds the link to the next free object in its first bytes, so
 // the free list needs no storage of its own -- the same trick phymem plays with
@@ -52,6 +56,14 @@ struct freelist {
     // [heap_arena(index), heap_arena(index) + mapped_bytes), and the next page to
     // map starts right at its end.
     uint64_t mapped_bytes = 0;
+
+    // How many bytes from the arena base have been carved into whole objects.
+    // Non-power-of-two class sizes do not divide PGSIZE evenly, so carving
+    // contiguously across mapped pages eliminates page-tail waste and keeps
+    // every object at an exact multiple of class_size(index) from the arena
+    // base. [carved_bytes, mapped_bytes) is a partial tail waiting for the next
+    // mapped page.
+    uint64_t carved_bytes = 0;
 
     // Serializes this class only. Allocating another class -- or another hart
     // allocating the same class -- is unaffected.
@@ -97,12 +109,12 @@ constinit freelist g_lists[heap::CLASS_COUNT];
 // Called with the class lock held, and only when that free list is empty.
 //
 // Returns false when there is nothing to grow into -- phymem is exhausted, or
-// the arena (one level-2 entry, 1 GiB) is full -- and leaves everything
+// the arena (vm::k::HEAP_ARENA_SIZE, 64 MiB) is full -- and leaves everything
 // unchanged.
 [[nodiscard]] bool extend(freelist& list, std::size_t index) noexcept {
-    // The arena is one level-2 entry, so running past its end means the class has
-    // used up its whole 1 GiB; that is a "no memory" answer, like phymem drying
-    // up, not a bug.
+    // Running past the end of the arena means the class has used up its whole
+    // HEAP_ARENA_SIZE (64 MiB); that is a "no memory" answer, like phymem
+    // drying up, not a bug.
     if(list.mapped_bytes >= vm::k::HEAP_ARENA_SIZE) {
         return false;
     }
@@ -112,19 +124,21 @@ constinit freelist g_lists[heap::CLASS_COUNT];
         return false;
     }
 
-    const Vaddr va = vm::k::heap_arena(index) + list.mapped_bytes;
+    const Vaddr arena_base = vm::k::heap_arena(index);
+    const Vaddr va = arena_base + list.mapped_bytes;
     vm::k::map(va, std::move(page));
     list.mapped_bytes += riscv::PGSIZE;
 
-    // Every class size divides PGSIZE, so the page becomes exactly
-    // PGSIZE / size objects with no tail. Pushing them in increasing address
-    // order leaves the page's highest address at the head of the list, so a
-    // fresh page is handed out from the top down.
+    // Carve whole objects contiguously from carved_bytes up to mapped_bytes so
+    // non-power-of-two classes leave no unused tail at page boundaries and can
+    // span into the newly mapped page. Pushing in increasing offset order
+    // leaves the highest newly carved slot at the head of the free list.
     const uint64_t object_size = heap::class_size(index);
-    for(uint64_t offset = 0; offset < riscv::PGSIZE; offset += object_size) {
-        free_node* node = to_pointer<free_node>(va + offset);
+    while(list.carved_bytes + object_size <= list.mapped_bytes) {
+        free_node* node = to_pointer<free_node>(arena_base + list.carved_bytes);
         node->next = list.free_list;
         list.free_list = node;
+        list.carved_bytes += object_size;
     }
     return true;
 }
@@ -150,10 +164,10 @@ void* alloc(std::size_t size, std::size_t align) noexcept {
                  align,
                  MAX_SIZE);
 
-    // Promote the class until its object size covers both the request and the
-    // alignment: an object of class k starts at a multiple of class_size(k) from
-    // a page-aligned arena, so the class size is also the alignment it gets.
-    const std::size_t index = class_of(size > align ? size : align);
+    // Pick the smallest class covering `size` whose object size is a multiple
+    // of `align`. Each arena starts on a 1 GiB boundary, so a slot at offset
+    // `k * class_size` inherits every power-of-two factor dividing class_size.
+    const std::size_t index = class_of(size, align);
     freelist& list = g_lists[index];
 
     LockGuard guard{list.lock};
@@ -186,18 +200,18 @@ void free(void* pointer) noexcept {
 
     LockGuard guard{list.lock};
 
-    // An aligned address inside a mapped page always names an object slot, and
-    // the mapped part of the arena is exactly [heap_arena(index), +mapped_bytes):
-    // both checks together reject a pointer into an unmapped page, an interior
-    // pointer, and a pointer to another class. mapped_bytes is read under the
+    // An aligned address inside the carved range always names an object slot,
+    // and carved slots occupy [heap_arena(index), +carved_bytes): both checks
+    // together reject an unmapped page, an uncarved page tail, an interior
+    // pointer, and a pointer to another class. carved_bytes is read under the
     // lock because that is what extend() writes it under.
     const uint64_t arena_offset = address - vm::k::heap_arena(index);
     SEELE_ASSERT(arena_offset % object_size == 0,
                  "heap: free({}) is not a {}-byte object",
                  address,
                  object_size);
-    SEELE_ASSERT(arena_offset < list.mapped_bytes,
-                 "heap: free({}) is in a page the heap never mapped",
+    SEELE_ASSERT(arena_offset < list.carved_bytes,
+                 "heap: free({}) is outside the carved objects of this class",
                  address);
 
     free_node* node = reinterpret_cast<free_node*>(pointer);

@@ -73,32 +73,34 @@ static_assert(to_uint64(vm::k::stack_slot_base(vm::k::STACK_MAX_THREADS - 1)) -
 // Sv39 root-table partition:
 //   - 0..127:   direct map (128 GiB, frozen and copied; may hold 1 GiB leaves)
 //   - 128..255: private per-process user space (128 GiB, zero in kernel root)
-//   - 256..262: shared kernel heap arenas (7 GiB, frozen table links)
+//   - 256:      shared kernel heap arenas (12 x 64 MiB = 768 MiB, frozen table link)
 //   - 508:      shared kernel-stack window (1 GiB, frozen table link)
 constexpr uint64_t DIRECT_MAP_ROOT_COUNT = vm::detail::vpn<2>(vm::k::p2v(vm::k::DIRECT_MAP_END));
 constexpr uint64_t USER_ROOT_BEGIN = vm::detail::vpn<2>(vm::u::BASE);
 constexpr uint64_t USER_ROOT_END = vm::detail::vpn<2>(vm::u::TOP - 1) + 1;
 constexpr uint64_t HEAP_ROOT_BEGIN = vm::detail::vpn<2>(vm::k::heap_arena(0));
-constexpr uint64_t HEAP_ROOT_END = vm::detail::vpn<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT));
+constexpr uint64_t HEAP_ROOT_END =
+    vm::detail::vpn<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT) - 1) + 1;
 
 static_assert(DIRECT_MAP_ROOT_COUNT == 128, "direct map must occupy root entries 0..127");
 static_assert(USER_ROOT_BEGIN == DIRECT_MAP_ROOT_COUNT,
               "user space must start immediately above the direct map");
 static_assert(USER_ROOT_END == 256, "user space must end at the top of Sv39's low half");
-static_assert(HEAP_ROOT_BEGIN == 256, "heap arenas must start at root entry 256");
-static_assert(HEAP_ROOT_END == 263, "seven heap arenas occupy root entries 256..262");
+static_assert(HEAP_ROOT_BEGIN == 256, "heap window must start at root entry 256");
+static_assert(HEAP_ROOT_END == 257, "heap arenas fit inside Sv39 root entry 256");
 static_assert(HEAP_ROOT_END <= KSTACK_ROOT_INDEX,
               "heap root entries must stay below the kstack root entry");
 
 static_assert(to_uint64(vm::k::HEAP_BASE) == 0xffff'ffc0'0000'0000ull,
               "the heap window must start at the bottom of Sv39's high half");
+static_assert(to_uint64(vm::k::HEAP_BASE) % riscv::sv39::PGSIZE_1G == 0,
+              "heap window must start on an Sv39 level-2 boundary");
 static_assert(to_uint64(vm::k::HEAP_BASE) % vm::k::HEAP_ARENA_SIZE == 0,
-              "heap arena 0 must start on an Sv39 level-2 boundary");
-static_assert(vm::k::HEAP_ARENA_SIZE % riscv::PGSIZE == 0,
-              "a heap arena must be a whole number of pages");
-static_assert(vm::detail::vpn<2>(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT - 1)) ==
-                  vm::detail::vpn<2>(vm::k::heap_arena(0)) + vm::k::HEAP_ARENA_COUNT - 1,
-              "the heap arenas must be consecutive Sv39 level-2 entries");
+              "heap arena 0 must be aligned to HEAP_ARENA_SIZE");
+static_assert(vm::k::HEAP_ARENA_SIZE % riscv::sv39::PGSIZE_2M == 0,
+              "a heap arena must align to Sv39 level-1 entries");
+static_assert(vm::k::HEAP_ARENA_COUNT * vm::k::HEAP_ARENA_SIZE <= riscv::sv39::PGSIZE_1G,
+              "all heap arenas fit within one 1 GiB Sv39 root entry");
 static_assert(vm::k::heap_arena(vm::k::HEAP_ARENA_COUNT) <= vm::k::STACK_WINDOW_BASE,
               "the heap window must stay below the kstack window");
 static_assert(vm::u::BASE == vm::k::p2v(vm::k::DIRECT_MAP_END),
@@ -485,26 +487,26 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
         .tables_allocated = stats.tables_allocated,
     };
 
-    // Reserve empty level-1 tables for all seven heap arenas (256..262) and for
-    // the shared kernel-stack window (508) so every shared root entry is final
-    // when init() returns. Root entries 128..255 stay empty for per-process
-    // user mappings.
+    // Reserve empty level-1 tables for the shared heap root entry (256, holding
+    // all 12 64 MiB arenas) and for the shared kernel-stack window (508) so
+    // every shared root entry is final when init() returns. Root entries
+    // 128..255 stay empty for per-process user mappings.
     for(uint64_t index = USER_ROOT_BEGIN; index < USER_ROOT_END; ++index) {
         SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[index]),
                      "vm: user root entry {} is unexpectedly occupied by the direct map",
                      index);
     }
-    for(uint64_t index = 0; index < HEAP_ARENA_COUNT; ++index) {
-        SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[detail::vpn<2>(heap_arena(index))]),
-                     "vm: the direct map already uses heap arena {}",
+    for(uint64_t index = HEAP_ROOT_BEGIN; index < HEAP_ROOT_END; ++index) {
+        SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[index]),
+                     "vm: the direct map already uses heap root entry {}",
                      index);
     }
     SEELE_ASSERT(!detail::is_valid((*g_kernel_pagetable)[KSTACK_ROOT_INDEX]),
                  "vm: root entry {} is already in use",
                  KSTACK_ROOT_INDEX);
 
-    for(uint64_t index = 0; index < HEAP_ARENA_COUNT; ++index) {
-        reserve_empty_level1(g_kernel_pagetable, detail::vpn<2>(heap_arena(index)), "heap");
+    for(uint64_t index = HEAP_ROOT_BEGIN; index < HEAP_ROOT_END; ++index) {
+        reserve_empty_level1(g_kernel_pagetable, index, "heap");
     }
     reserve_empty_level1(g_kernel_pagetable, KSTACK_ROOT_INDEX, "kstack");
 
