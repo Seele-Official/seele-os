@@ -23,6 +23,11 @@ template <typename List>
 
 }  // namespace
 
+FidToken MemFs::encode_fid(mem_fid* entry) noexcept {
+    SEELE_ASSERT(entry != nullptr, "MemFs::encode_fid() null entry");
+    return FidToken::from(entry);
+}
+
 MemFs::MemNode::~MemNode() noexcept {
     MemFs::free_chunks(*this);
 }
@@ -71,20 +76,19 @@ void MemFs::fill_stat(const MemNode& node, stat_info& out) noexcept {
     out.name = node.name;
 }
 
-MemFs::mem_fid* MemFs::find_fid_locked(FidId fid) noexcept {
-    if(fid == INVALID_FID) {
-        return nullptr;
-    }
-    return m_fids.find(fid);
+MemFs::mem_fid& MemFs::resolve_fid_locked(FidToken token) noexcept {
+    auto* entry = token.as<mem_fid*>();
+    SEELE_ASSERT(entry != nullptr, "MemFs: null fid token");
+    SEELE_ASSERT(entry->owner == this && entry->link.is_linked(), "MemFs: foreign or unlinked fid");
+    return *entry;
 }
 
 MemFs::mem_fid* MemFs::alloc_fid_locked(MemNode* node) noexcept {
     auto* fid = new mem_fid();
-    SEELE_ASSERT(m_next_fid != INVALID_FID, "MemFs::m_next_fid overflow");
-    fid->id = m_next_fid++;
+    fid->owner = this;
     fid->node = node;
     ++node->fid_count;
-    SEELE_ASSERT(m_fids.insert(fid), "MemFs::alloc_fid_locked() duplicate fid");
+    m_fids.push_back(fid);
     return fid;
 }
 
@@ -145,37 +149,35 @@ RefPtr<MemFs> MemFs::make() noexcept {
 Result<attach_result> MemFs::attach() noexcept {
     LockGuard guard{m_lock};
     mem_fid* fid = alloc_fid_locked(m_root);
-    return attach_result{.fid = fid->id, .root_qid = m_root->id};
+    return attach_result{.token = encode_fid(fid), .root_qid = m_root->id};
 }
 
-Result<FidId> MemFs::clone(FidId fid) noexcept {
+Result<FidToken> MemFs::clone(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* src = find_fid_locked(fid);
-    SEELE_ASSERT(src != nullptr, "MemFs::clone() unknown fid");
-    SEELE_ASSERT(!src->is_open, "MemFs::clone() on opened fid");
-    mem_fid* copy = alloc_fid_locked(src->node);
-    return copy->id;
+    mem_fid& src = resolve_fid_locked(token);
+    SEELE_ASSERT(!src.is_open, "MemFs::clone() on opened fid");
+    mem_fid* copy = alloc_fid_locked(src.node);
+    return encode_fid(copy);
 }
 
-Result<qid> MemFs::walk_one(FidId fid, std::string_view name) noexcept {
+Result<qid> MemFs::walk_one(FidToken token, std::string_view name) noexcept {
     SEELE_ASSERT(is_valid_name(name), "MemFs::walk_one() invalid name");
 
     MemNode* dead_node = nullptr;
     qid result_qid{};
     {
         LockGuard guard{m_lock};
-        mem_fid* entry = find_fid_locked(fid);
-        SEELE_ASSERT(entry != nullptr, "MemFs::walk_one() unknown fid");
-        SEELE_ASSERT(!entry->is_open, "MemFs::walk_one() on opened fid");
-        if(!fs::is_dir(entry->node->id)) {
+        mem_fid& entry = resolve_fid_locked(token);
+        SEELE_ASSERT(!entry.is_open, "MemFs::walk_one() on opened fid");
+        if(!fs::is_dir(entry.node->id)) {
             return std::unexpected(uapi::err::NOTDIR);
         }
-        MemNode* child = find_child_locked(*entry->node, name);
+        MemNode* child = find_child_locked(*entry.node, name);
         if(child == nullptr) {
             return std::unexpected(uapi::err::NOENT);
         }
-        dead_node = release_fid_node_locked(entry->node);
-        entry->node = child;
+        dead_node = release_fid_node_locked(entry.node);
+        entry.node = child;
         ++child->fid_count;
         result_qid = child->id;
     }
@@ -183,13 +185,12 @@ Result<qid> MemFs::walk_one(FidId fid, std::string_view name) noexcept {
     return result_qid;
 }
 
-Result<qid> MemFs::open(FidId fid, OpenMode mode) noexcept {
+Result<qid> MemFs::open(FidToken token, OpenMode mode) noexcept {
     SEELE_ASSERT(is_valid_open_mode(mode), "MemFs::open() invalid OpenMode");
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr, "MemFs::open() unknown fid");
-    SEELE_ASSERT(!entry->is_open, "MemFs::open() on already-opened fid");
-    MemNode& node = *entry->node;
+    mem_fid& entry = resolve_fid_locked(token);
+    SEELE_ASSERT(!entry.is_open, "MemFs::open() on already-opened fid");
+    MemNode& node = *entry.node;
     if(fs::is_dir(node.id)) {
         if(can_write(mode) || has_flag(mode, OpenMode::Trunc) || has_flag(mode, OpenMode::Append)) {
             return std::unexpected(uapi::err::ISDIR);
@@ -199,12 +200,13 @@ Result<qid> MemFs::open(FidId fid, OpenMode mode) noexcept {
         node.length = 0;
         ++node.id.version;
     }
-    entry->is_open = true;
-    entry->open_mode = mode;
+    entry.is_open = true;
+    entry.open_mode = mode;
     return node.id;
 }
 
-Result<qid> MemFs::create(FidId dir_fid, std::string_view name, OpenMode mode, Mode perm) noexcept {
+Result<qid>
+    MemFs::create(FidToken dir_token, std::string_view name, OpenMode mode, Mode perm) noexcept {
     SEELE_ASSERT(is_valid_open_mode(mode), "MemFs::create() invalid OpenMode");
     SEELE_ASSERT(is_valid_name(name), "MemFs::create() invalid name");
     const bool make_dir = fs::is_dir(perm);
@@ -214,10 +216,9 @@ Result<qid> MemFs::create(FidId dir_fid, std::string_view name, OpenMode mode, M
     }
 
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(dir_fid);
-    SEELE_ASSERT(entry != nullptr, "MemFs::create() unknown fid");
-    SEELE_ASSERT(!entry->is_open, "MemFs::create() on opened fid");
-    MemNode& dir = *entry->node;
+    mem_fid& entry = resolve_fid_locked(dir_token);
+    SEELE_ASSERT(!entry.is_open, "MemFs::create() on opened fid");
+    MemNode& dir = *entry.node;
     if(!fs::is_dir(dir.id)) {
         return std::unexpected(uapi::err::NOTDIR);
     }
@@ -244,19 +245,21 @@ Result<qid> MemFs::create(FidId dir_fid, std::string_view name, OpenMode mode, M
 
     [[maybe_unused]] MemNode* dead_dir = release_fid_node_locked(&dir);
     SEELE_ASSERT(dead_dir == nullptr, "MemFs::create() unexpectedly freed live dir");
-    entry->node = node;
+    entry.node = node;
     ++node->fid_count;
-    entry->is_open = true;
-    entry->open_mode = mode;
+    entry.is_open = true;
+    entry.open_mode = mode;
     return node->id;
 }
 
-Result<std::size_t> MemFs::read(FidId fid, uint64_t offset, std::span<std::byte> out) noexcept {
+Result<std::size_t> MemFs::read(FidToken token,
+                                uint64_t offset,
+                                std::span<std::byte> out) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr && entry->is_open && can_read(entry->open_mode),
-                 "MemFs::read() invalid fid or open mode");
-    MemNode& node = *entry->node;
+    const mem_fid& entry = resolve_fid_locked(token);
+    SEELE_ASSERT(entry.is_open && can_read(entry.open_mode),
+                 "MemFs::read() invalid fid open state");
+    MemNode& node = *entry.node;
     if(fs::is_dir(node.id)) {
         return std::unexpected(uapi::err::ISDIR);
     }
@@ -284,14 +287,14 @@ Result<std::size_t> MemFs::read(FidId fid, uint64_t offset, std::span<std::byte>
     return copied;
 }
 
-Result<std::size_t> MemFs::write(FidId fid,
+Result<std::size_t> MemFs::write(FidToken token,
                                  uint64_t offset,
                                  std::span<const std::byte> data) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr && entry->is_open && can_write(entry->open_mode),
-                 "MemFs::write() invalid fid or open mode");
-    MemNode& node = *entry->node;
+    const mem_fid& entry = resolve_fid_locked(token);
+    SEELE_ASSERT(entry.is_open && can_write(entry.open_mode),
+                 "MemFs::write() invalid fid open state");
+    MemNode& node = *entry.node;
     if(fs::is_dir(node.id)) {
         return std::unexpected(uapi::err::ISDIR);
     }
@@ -299,7 +302,7 @@ Result<std::size_t> MemFs::write(FidId fid,
         return 0;
     }
 
-    if(has_flag(entry->open_mode, OpenMode::Append)) {
+    if(has_flag(entry.open_mode, OpenMode::Append)) {
         offset = node.length;
     }
     if(data.size() > std::numeric_limits<uint64_t>::max() - offset) {
@@ -331,12 +334,14 @@ Result<std::size_t> MemFs::write(FidId fid,
     return copied;
 }
 
-Result<std::size_t> MemFs::read_dir(FidId fid, uint64_t offset, std::span<dir_entry> out) noexcept {
+Result<std::size_t> MemFs::read_dir(FidToken token,
+                                    uint64_t offset,
+                                    std::span<dir_entry> out) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr && entry->is_open && can_read(entry->open_mode),
-                 "MemFs::read_dir() invalid fid or open mode");
-    MemNode& dir = *entry->node;
+    const mem_fid& entry = resolve_fid_locked(token);
+    SEELE_ASSERT(entry.is_open && can_read(entry.open_mode),
+                 "MemFs::read_dir() invalid fid open state");
+    MemNode& dir = *entry.node;
     if(!fs::is_dir(dir.id)) {
         return std::unexpected(uapi::err::NOTDIR);
     }
@@ -358,20 +363,18 @@ Result<std::size_t> MemFs::read_dir(FidId fid, uint64_t offset, std::span<dir_en
     return count;
 }
 
-Result<stat_info> MemFs::stat(FidId fid) noexcept {
+Result<stat_info> MemFs::stat(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr, "MemFs::stat() unknown fid");
+    const mem_fid& entry = resolve_fid_locked(token);
     stat_info info;
-    fill_stat(*entry->node, info);
+    fill_stat(*entry.node, info);
     return info;
 }
 
-Result<void> MemFs::wstat(FidId fid, const stat_update& update) noexcept {
+Result<void> MemFs::wstat(FidToken token, const stat_update& update) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr, "MemFs::wstat() unknown fid");
-    MemNode& node = *entry->node;
+    const mem_fid& entry = resolve_fid_locked(token);
+    MemNode& node = *entry.node;
 
     // Validate every requested field before mutating node state.
     if(update.name.has_value()) {
@@ -424,11 +427,10 @@ Result<void> MemFs::wstat(FidId fid, const stat_update& update) noexcept {
     return {};
 }
 
-Result<void> MemFs::remove(FidId fid) noexcept {
+Result<void> MemFs::remove(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    mem_fid* entry = find_fid_locked(fid);
-    SEELE_ASSERT(entry != nullptr, "MemFs::remove() unknown fid");
-    MemNode& node = *entry->node;
+    const mem_fid& entry = resolve_fid_locked(token);
+    MemNode& node = *entry.node;
     if(node.parent == nullptr) {
         return std::unexpected(node.unlinked ? uapi::err::NOENT : uapi::err::BUSY);
     }
@@ -446,16 +448,12 @@ Result<void> MemFs::remove(FidId fid) noexcept {
     return {};
 }
 
-void MemFs::clunk(FidId fid) noexcept {
-    if(fid == INVALID_FID) {
-        return;
-    }
+void MemFs::clunk(FidToken token) noexcept {
     mem_fid* removed = nullptr;
     MemNode* dead_node = nullptr;
     {
         LockGuard guard{m_lock};
-        removed = find_fid_locked(fid);
-        SEELE_ASSERT(removed != nullptr, "MemFs::clunk() unknown or double-clunked fid");
+        removed = &resolve_fid_locked(token);
         m_fids.erase(removed);
         dead_node = release_fid_node_locked(removed->node);
     }

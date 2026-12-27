@@ -32,7 +32,7 @@ OpenFile::OpenFile(OwnedFid&& fid, qid id, OpenMode mode) noexcept :
 
 OpenFile::~OpenFile() noexcept {
     if(m_fid && has_flag(m_mode, OpenMode::RemoveOnClose)) {
-        (void)m_fid.fs()->remove(m_fid.id());
+        (void)m_fid.fs()->remove(m_fid.token());
     }
 }
 
@@ -50,10 +50,10 @@ Result<std::size_t> OpenFile::read(std::span<std::byte> out) noexcept {
         return std::unexpected(uapi::err::ISDIR);
     }
     if(fs::is_stream(m_qid)) {
-        return m_fid.fs()->read(m_fid.id(), 0, out);
+        return m_fid.fs()->read(m_fid.token(), 0, out);
     }
     LockGuard guard{m_lock};
-    const std::size_t n = SEELE_TRY(m_fid.fs()->read(m_fid.id(), m_offset, out));
+    const std::size_t n = SEELE_TRY(m_fid.fs()->read(m_fid.token(), m_offset, out));
     m_offset += n;
     return n;
 }
@@ -68,7 +68,7 @@ Result<std::size_t> OpenFile::pread(uint64_t offset, std::span<std::byte> out) n
     if(fs::is_stream(m_qid)) {
         return std::unexpected(uapi::err::SPIPE);
     }
-    return m_fid.fs()->read(m_fid.id(), offset, out);
+    return m_fid.fs()->read(m_fid.token(), offset, out);
 }
 
 Result<std::size_t> OpenFile::write(std::span<const std::byte> data) noexcept {
@@ -79,12 +79,12 @@ Result<std::size_t> OpenFile::write(std::span<const std::byte> data) noexcept {
         return std::unexpected(uapi::err::ISDIR);
     }
     if(fs::is_stream(m_qid)) {
-        return m_fid.fs()->write(m_fid.id(), 0, data);
+        return m_fid.fs()->write(m_fid.token(), 0, data);
     }
     LockGuard guard{m_lock};
-    const std::size_t n = SEELE_TRY(m_fid.fs()->write(m_fid.id(), m_offset, data));
+    const std::size_t n = SEELE_TRY(m_fid.fs()->write(m_fid.token(), m_offset, data));
     if(has_flag(m_mode, OpenMode::Append)) {
-        if(auto st = m_fid.fs()->stat(m_fid.id()); st) {
+        if(auto st = m_fid.fs()->stat(m_fid.token()); st) {
             m_offset = st->length;
         } else {
             m_offset += n;
@@ -105,7 +105,7 @@ Result<std::size_t> OpenFile::pwrite(uint64_t offset, std::span<const std::byte>
     if(fs::is_stream(m_qid)) {
         return std::unexpected(uapi::err::SPIPE);
     }
-    return m_fid.fs()->write(m_fid.id(), offset, data);
+    return m_fid.fs()->write(m_fid.token(), offset, data);
 }
 
 Result<std::size_t> OpenFile::read_dir(std::span<dir_entry> out) noexcept {
@@ -116,7 +116,7 @@ Result<std::size_t> OpenFile::read_dir(std::span<dir_entry> out) noexcept {
         return std::unexpected(uapi::err::NOTDIR);
     }
     LockGuard guard{m_lock};
-    const std::size_t n = SEELE_TRY(m_fid.fs()->read_dir(m_fid.id(), m_offset, out));
+    const std::size_t n = SEELE_TRY(m_fid.fs()->read_dir(m_fid.token(), m_offset, out));
     m_offset += n;
     return n;
 }
@@ -136,7 +136,7 @@ Result<uint64_t> OpenFile::seek(int64_t delta, SeekWhence whence, uint64_t max_o
             break;
         case SeekWhence::Cur: target = SEELE_TRY(apply_seek_delta(m_offset, delta)); break;
         case SeekWhence::End: {
-            const stat_info st = SEELE_TRY(m_fid.fs()->stat(m_fid.id()));
+            const stat_info st = SEELE_TRY(m_fid.fs()->stat(m_fid.token()));
             target = SEELE_TRY(apply_seek_delta(st.length, delta));
             break;
         }
@@ -155,11 +155,11 @@ uint64_t OpenFile::tell() const noexcept {
 }
 
 Result<stat_info> OpenFile::stat() const noexcept {
-    return m_fid.fs()->stat(m_fid.id());
+    return m_fid.fs()->stat(m_fid.token());
 }
 
 Result<void> OpenFile::wstat(const stat_update& update) const noexcept {
-    return m_fid.fs()->wstat(m_fid.id(), update);
+    return m_fid.fs()->wstat(m_fid.token(), update);
 }
 
 }  // namespace fs

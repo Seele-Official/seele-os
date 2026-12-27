@@ -29,25 +29,6 @@ public:
     Chan(Chan&&) = delete;
     Chan& operator= (Chan&&) = delete;
 
-    // Construct a `Chan` around an unopened `fid` at canonical absolute
-    // `canonical_path`. Precondition: `fid` is non-empty and `canonical_path`
-    // starts with '/'.
-    [[nodiscard]] static RefPtr<Chan> make(OwnedFid&& fid,
-                                           qid id,
-                                           const PathBuf& canonical_path) noexcept;
-
-    [[nodiscard]] Filesystem* filesystem() const noexcept {
-        return m_fid.fs();
-    }
-
-    [[nodiscard]] RefPtr<Filesystem> fs_ref() const noexcept {
-        return m_fid.fs_ref();
-    }
-
-    [[nodiscard]] FidId fid() const noexcept {
-        return m_fid.id();
-    }
-
     [[nodiscard]] qid qid_info() const noexcept {
         return m_qid;
     }
@@ -60,10 +41,6 @@ public:
         return fs::is_dir(m_qid);
     }
 
-    [[nodiscard]] Result<OwnedFid> clone_fid() const noexcept {
-        return m_fid.clone();
-    }
-
     [[nodiscard]] Result<stat_info> stat() const noexcept;
     [[nodiscard]] Result<void> wstat(const stat_update& update) const noexcept;
     [[nodiscard]] Result<void> remove() const noexcept;
@@ -74,6 +51,15 @@ public:
                                                   Mode perm) const noexcept;
 
 private:
+    friend class Namespace;
+
+    // Construct a `Chan` around an unopened `fid` at canonical absolute
+    // `canonical_path`. Precondition: `fid` is non-empty and `canonical_path`
+    // starts with '/'.
+    [[nodiscard]] static RefPtr<Chan> make(OwnedFid&& fid,
+                                           qid id,
+                                           const PathBuf& canonical_path) noexcept;
+
     Chan(OwnedFid&& fid, qid id, const PathBuf& canonical_path) noexcept;
 
     OwnedFid m_fid;

@@ -18,15 +18,15 @@ RefPtr<Chan> Chan::make(OwnedFid&& fid, qid id, const PathBuf& canonical_path) n
 }
 
 Result<stat_info> Chan::stat() const noexcept {
-    return m_fid.fs()->stat(m_fid.id());
+    return m_fid.fs()->stat(m_fid.token());
 }
 
 Result<void> Chan::wstat(const stat_update& update) const noexcept {
-    return m_fid.fs()->wstat(m_fid.id(), update);
+    return m_fid.fs()->wstat(m_fid.token(), update);
 }
 
 Result<void> Chan::remove() const noexcept {
-    return m_fid.fs()->remove(m_fid.id());
+    return m_fid.fs()->remove(m_fid.token());
 }
 
 Result<RefPtr<OpenFile>> Chan::open(OpenMode mode) const noexcept {
@@ -34,7 +34,7 @@ Result<RefPtr<OpenFile>> Chan::open(OpenMode mode) const noexcept {
         return std::unexpected(uapi::err::INVAL);
     }
     OwnedFid cloned = SEELE_TRY(m_fid.clone());
-    const qid opened_qid = SEELE_TRY(cloned.fs()->open(cloned.id(), mode));
+    const qid opened_qid = SEELE_TRY(cloned.fs()->open(cloned.token(), mode));
     return OpenFile::make(std::move(cloned), opened_qid, mode);
 }
 
@@ -54,7 +54,7 @@ Result<RefPtr<OpenFile>> Chan::create(std::string_view name,
         return std::unexpected(uapi::err::INVAL);
     }
     OwnedFid cloned = SEELE_TRY(m_fid.clone());
-    const qid created_qid = SEELE_TRY(cloned.fs()->create(cloned.id(), name, mode, perm));
+    const qid created_qid = SEELE_TRY(cloned.fs()->create(cloned.token(), name, mode, perm));
     return OpenFile::make(std::move(cloned), created_qid, mode);
 }
 

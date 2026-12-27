@@ -39,24 +39,26 @@ public:
     [[nodiscard]] static RefPtr<DevFs> make(dev::CharDevice* console = nullptr) noexcept;
 
     [[nodiscard]] Result<attach_result> attach() noexcept override;
-    [[nodiscard]] Result<FidId> clone(FidId fid) noexcept override;
-    [[nodiscard]] Result<qid> walk_one(FidId fid, std::string_view name) noexcept override;
-    [[nodiscard]] Result<qid> open(FidId fid, OpenMode mode) noexcept override;
-    [[nodiscard]] Result<qid>
-        create(FidId dir_fid, std::string_view name, OpenMode mode, Mode perm) noexcept override;
-    [[nodiscard]] Result<std::size_t> read(FidId fid,
+    [[nodiscard]] Result<FidToken> clone(FidToken token) noexcept override;
+    [[nodiscard]] Result<qid> walk_one(FidToken token, std::string_view name) noexcept override;
+    [[nodiscard]] Result<qid> open(FidToken token, OpenMode mode) noexcept override;
+    [[nodiscard]] Result<qid> create(FidToken dir_token,
+                                     std::string_view name,
+                                     OpenMode mode,
+                                     Mode perm) noexcept override;
+    [[nodiscard]] Result<std::size_t> read(FidToken token,
                                            uint64_t offset,
                                            std::span<std::byte> out) noexcept override;
-    [[nodiscard]] Result<std::size_t> write(FidId fid,
+    [[nodiscard]] Result<std::size_t> write(FidToken token,
                                             uint64_t offset,
                                             std::span<const std::byte> data) noexcept override;
-    [[nodiscard]] Result<std::size_t> read_dir(FidId fid,
+    [[nodiscard]] Result<std::size_t> read_dir(FidToken token,
                                                uint64_t offset,
                                                std::span<dir_entry> out) noexcept override;
-    [[nodiscard]] Result<stat_info> stat(FidId fid) noexcept override;
-    [[nodiscard]] Result<void> wstat(FidId fid, const stat_update& update) noexcept override;
-    [[nodiscard]] Result<void> remove(FidId fid) noexcept override;
-    void clunk(FidId fid) noexcept override;
+    [[nodiscard]] Result<stat_info> stat(FidToken token) noexcept override;
+    [[nodiscard]] Result<void> wstat(FidToken token, const stat_update& update) noexcept override;
+    [[nodiscard]] Result<void> remove(FidToken token) noexcept override;
+    void clunk(FidToken token) noexcept override;
 
 private:
     enum class Node : uint8_t {
@@ -76,8 +78,8 @@ private:
 
     explicit DevFs(dev::CharDevice* console) noexcept;
 
-    [[nodiscard]] fid_slot* find_slot_locked(FidId fid) noexcept;
-    [[nodiscard]] Result<FidId> alloc_slot_locked(Node node) noexcept;
+    [[nodiscard]] fid_slot* find_slot_locked(FidToken token) noexcept;
+    [[nodiscard]] Result<FidToken> alloc_slot_locked(Node node) noexcept;
 
     [[nodiscard]] static qid qid_for(Node node) noexcept;
     [[nodiscard]] static stat_info stat_for(Node node) noexcept;

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <type_traits>
 
 #include "uapi/syscall.h"
 #include "util/assert.h"
@@ -32,8 +34,29 @@ static_assert(DevFs::MAX_FIDS <= 0x10000U, "DevFs::MAX_FIDS must fit in 16-bit f
     return static_cast<OpenMode>(flags & SLOT_MODE_MASK);
 }
 
-[[nodiscard]] constexpr FidId encode_fid(std::size_t index, uint16_t gen) noexcept {
-    return (uint64_t{gen} << 16) | uint64_t{index};
+struct fid_token {
+    uint16_t index = 0;
+    uint16_t gen = 0;
+    uint32_t reserved = 0;
+};
+
+static_assert(sizeof(fid_token) == FidToken::SIZE);
+static_assert(std::has_unique_object_representations_v<fid_token>);
+
+[[nodiscard]] constexpr FidToken encode_token(std::size_t index, uint16_t gen) noexcept {
+    return FidToken::from(fid_token{
+        .index = static_cast<uint16_t>(index),
+        .gen = gen,
+        .reserved = 0U,
+    });
+}
+
+[[nodiscard]] constexpr std::optional<fid_token> decode_token(FidToken token) noexcept {
+    const fid_token decoded = token.as<fid_token>();
+    if(decoded.reserved != 0U || decoded.index >= DevFs::MAX_FIDS || decoded.gen == 0U) {
+        return std::nullopt;
+    }
+    return decoded;
 }
 
 }  // namespace
@@ -50,23 +73,19 @@ RefPtr<DevFs> DevFs::make(dev::CharDevice* console) noexcept {
     return RefPtr<DevFs>::adopt(new DevFs(console));
 }
 
-DevFs::fid_slot* DevFs::find_slot_locked(FidId fid) noexcept {
-    if(fid == INVALID_FID || (fid >> 32) != 0ULL) {
+DevFs::fid_slot* DevFs::find_slot_locked(FidToken token) noexcept {
+    const std::optional<fid_token> decoded = decode_token(token);
+    if(!decoded.has_value()) {
         return nullptr;
     }
-    const std::size_t index = static_cast<std::size_t>(fid & 0xFFFFULL);
-    const uint16_t gen = static_cast<uint16_t>((fid >> 16) & 0xFFFFULL);
-    if(index >= MAX_FIDS || gen == 0U) {
-        return nullptr;
-    }
-    fid_slot& slot = m_slots[index];
-    if(!is_slot_in_use(slot.flags) || slot.gen != gen) {
+    fid_slot& slot = m_slots[decoded->index];
+    if(!is_slot_in_use(slot.flags) || slot.gen != decoded->gen) {
         return nullptr;
     }
     return &slot;
 }
 
-Result<FidId> DevFs::alloc_slot_locked(Node node) noexcept {
+Result<FidToken> DevFs::alloc_slot_locked(Node node) noexcept {
     for(std::size_t i = 0; i < MAX_FIDS; ++i) {
         fid_slot& slot = m_slots[i];
         if(!is_slot_in_use(slot.flags)) {
@@ -75,7 +94,7 @@ Result<FidId> DevFs::alloc_slot_locked(Node node) noexcept {
             }
             slot.node = static_cast<uint8_t>(node);
             slot.flags = SLOT_IN_USE;
-            return encode_fid(i, slot.gen);
+            return encode_token(i, slot.gen);
         }
     }
     return std::unexpected(uapi::err::NOMEM);
@@ -115,13 +134,13 @@ stat_info DevFs::stat_for(Node node) noexcept {
 
 Result<attach_result> DevFs::attach() noexcept {
     LockGuard guard{m_lock};
-    const FidId fid = SEELE_TRY(alloc_slot_locked(Node::Root));
-    return attach_result{.fid = fid, .root_qid = qid_for(Node::Root)};
+    const FidToken token = SEELE_TRY(alloc_slot_locked(Node::Root));
+    return attach_result{.token = token, .root_qid = qid_for(Node::Root)};
 }
 
-Result<FidId> DevFs::clone(FidId fid) noexcept {
+Result<FidToken> DevFs::clone(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    const fid_slot* src = find_slot_locked(fid);
+    const fid_slot* src = find_slot_locked(token);
     if(src == nullptr) {
         return std::unexpected(uapi::err::BADF);
     }
@@ -131,9 +150,9 @@ Result<FidId> DevFs::clone(FidId fid) noexcept {
     return alloc_slot_locked(static_cast<Node>(src->node));
 }
 
-Result<qid> DevFs::walk_one(FidId fid, std::string_view name) noexcept {
+Result<qid> DevFs::walk_one(FidToken token, std::string_view name) noexcept {
     LockGuard guard{m_lock};
-    fid_slot* slot = find_slot_locked(fid);
+    fid_slot* slot = find_slot_locked(token);
     if(slot == nullptr) {
         return std::unexpected(uapi::err::BADF);
     }
@@ -162,12 +181,12 @@ Result<qid> DevFs::walk_one(FidId fid, std::string_view name) noexcept {
     return qid_for(target);
 }
 
-Result<qid> DevFs::open(FidId fid, OpenMode mode) noexcept {
+Result<qid> DevFs::open(FidToken token, OpenMode mode) noexcept {
     if(!is_valid_open_mode(mode)) {
         return std::unexpected(uapi::err::INVAL);
     }
     LockGuard guard{m_lock};
-    fid_slot* slot = find_slot_locked(fid);
+    fid_slot* slot = find_slot_locked(token);
     if(slot == nullptr) {
         return std::unexpected(uapi::err::BADF);
     }
@@ -184,16 +203,16 @@ Result<qid> DevFs::open(FidId fid, OpenMode mode) noexcept {
     return qid_for(node);
 }
 
-Result<qid> DevFs::create(FidId, std::string_view, OpenMode, Mode) noexcept {
+Result<qid> DevFs::create(FidToken, std::string_view, OpenMode, Mode) noexcept {
     return std::unexpected(uapi::err::ROFS);
 }
 
-Result<std::size_t> DevFs::read(FidId fid, uint64_t, std::span<std::byte> out) noexcept {
+Result<std::size_t> DevFs::read(FidToken token, uint64_t, std::span<std::byte> out) noexcept {
     Node node{};
     dev::CharDevice* console = nullptr;
     {
         LockGuard guard{m_lock};
-        const fid_slot* slot = find_slot_locked(fid);
+        const fid_slot* slot = find_slot_locked(token);
         if(slot == nullptr || !is_slot_open(slot->flags) ||
            !can_read(slot_open_mode(slot->flags))) {
             return std::unexpected(uapi::err::BADF);
@@ -219,12 +238,14 @@ Result<std::size_t> DevFs::read(FidId fid, uint64_t, std::span<std::byte> out) n
     return std::unexpected(uapi::err::BADF);
 }
 
-Result<std::size_t> DevFs::write(FidId fid, uint64_t, std::span<const std::byte> data) noexcept {
+Result<std::size_t> DevFs::write(FidToken token,
+                                 uint64_t,
+                                 std::span<const std::byte> data) noexcept {
     Node node{};
     dev::CharDevice* console = nullptr;
     {
         LockGuard guard{m_lock};
-        const fid_slot* slot = find_slot_locked(fid);
+        const fid_slot* slot = find_slot_locked(token);
         if(slot == nullptr || !is_slot_open(slot->flags) ||
            !can_write(slot_open_mode(slot->flags))) {
             return std::unexpected(uapi::err::BADF);
@@ -247,9 +268,11 @@ Result<std::size_t> DevFs::write(FidId fid, uint64_t, std::span<const std::byte>
     return std::unexpected(uapi::err::BADF);
 }
 
-Result<std::size_t> DevFs::read_dir(FidId fid, uint64_t offset, std::span<dir_entry> out) noexcept {
+Result<std::size_t> DevFs::read_dir(FidToken token,
+                                    uint64_t offset,
+                                    std::span<dir_entry> out) noexcept {
     LockGuard guard{m_lock};
-    const fid_slot* slot = find_slot_locked(fid);
+    const fid_slot* slot = find_slot_locked(token);
     if(slot == nullptr || !is_slot_open(slot->flags) || !can_read(slot_open_mode(slot->flags))) {
         return std::unexpected(uapi::err::BADF);
     }
@@ -270,30 +293,27 @@ Result<std::size_t> DevFs::read_dir(FidId fid, uint64_t offset, std::span<dir_en
     return count;
 }
 
-Result<stat_info> DevFs::stat(FidId fid) noexcept {
+Result<stat_info> DevFs::stat(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    const fid_slot* slot = find_slot_locked(fid);
+    const fid_slot* slot = find_slot_locked(token);
     if(slot == nullptr) {
         return std::unexpected(uapi::err::BADF);
     }
     return stat_for(static_cast<Node>(slot->node));
 }
 
-Result<void> DevFs::wstat(FidId, const stat_update&) noexcept {
+Result<void> DevFs::wstat(FidToken, const stat_update&) noexcept {
     return std::unexpected(uapi::err::ROFS);
 }
 
-Result<void> DevFs::remove(FidId) noexcept {
+Result<void> DevFs::remove(FidToken) noexcept {
     return std::unexpected(uapi::err::ROFS);
 }
 
-void DevFs::clunk(FidId fid) noexcept {
-    if(fid == INVALID_FID) {
-        return;
-    }
+void DevFs::clunk(FidToken token) noexcept {
     LockGuard guard{m_lock};
-    fid_slot* slot = find_slot_locked(fid);
-    SEELE_ASSERT(slot != nullptr, "DevFs::clunk() unknown or double-clunked fid");
+    fid_slot* slot = find_slot_locked(token);
+    SEELE_ASSERT(slot != nullptr, "DevFs::clunk() invalid, unknown, or double-clunked fid");
     slot->flags = 0U;
     slot->node = 0U;
 }

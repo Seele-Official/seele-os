@@ -23,6 +23,7 @@
 #include "fs/path.h"
 #include "fs/types.h"
 #include "uapi/syscall.h"
+#include "util/assert.h"
 #include "util/result.h"
 #include <gtest/gtest.h>
 
@@ -117,12 +118,12 @@ public:
         if(slot == nullptr) {
             return std::unexpected(uapi::err::NOMEM);
         }
-        return attach_result{.fid = slot->id, .root_qid = qid_for(NODE_ROOT)};
+        return attach_result{.token = slot->token, .root_qid = qid_for(NODE_ROOT)};
     }
 
-    Result<FidId> clone(FidId fid) noexcept override {
+    Result<FidToken> clone(FidToken token) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* src = find_slot_locked(fid);
+        Slot* src = find_slot_locked(token);
         if(src == nullptr) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -133,12 +134,12 @@ public:
         if(dst == nullptr) {
             return std::unexpected(uapi::err::NOMEM);
         }
-        return dst->id;
+        return dst->token;
     }
 
-    Result<qid> walk_one(FidId fid, std::string_view name) noexcept override {
+    Result<qid> walk_one(FidToken token, std::string_view name) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -159,9 +160,9 @@ public:
         return std::unexpected(uapi::err::NOENT);
     }
 
-    Result<qid> open(FidId fid, OpenMode mode) noexcept override {
+    Result<qid> open(FidToken token, OpenMode mode) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -180,15 +181,15 @@ public:
         return qid_for(slot->node);
     }
 
-    Result<qid> create(FidId, std::string_view, OpenMode, Mode) noexcept override {
+    Result<qid> create(FidToken, std::string_view, OpenMode, Mode) noexcept override {
         return std::unexpected(uapi::err::ROFS);
     }
 
-    Result<std::size_t> read(FidId fid,
+    Result<std::size_t> read(FidToken token,
                              uint64_t offset,
                              std::span<std::byte> out) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr || !slot->is_open || !can_read(slot->mode)) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -215,11 +216,11 @@ public:
         return n;
     }
 
-    Result<std::size_t> write(FidId fid,
+    Result<std::size_t> write(FidToken token,
                               uint64_t,
                               std::span<const std::byte> data) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr || !slot->is_open || !can_write(slot->mode)) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -254,11 +255,11 @@ public:
         return std::unexpected(uapi::err::INVAL);
     }
 
-    Result<std::size_t> read_dir(FidId fid,
+    Result<std::size_t> read_dir(FidToken token,
                                  uint64_t offset,
                                  std::span<dir_entry> out) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr || !slot->is_open || !can_read(slot->mode)) {
             return std::unexpected(uapi::err::BADF);
         }
@@ -278,35 +279,33 @@ public:
         return written;
     }
 
-    Result<stat_info> stat(FidId fid) noexcept override {
+    Result<stat_info> stat(FidToken token) noexcept override {
         std::lock_guard guard{m_mutex};
-        Slot* slot = find_slot_locked(fid);
+        Slot* slot = find_slot_locked(token);
         if(slot == nullptr) {
             return std::unexpected(uapi::err::BADF);
         }
         return stat_for_locked(slot->node);
     }
 
-    Result<void> wstat(FidId, const stat_update&) noexcept override {
+    Result<void> wstat(FidToken, const stat_update&) noexcept override {
         return std::unexpected(uapi::err::ROFS);
     }
 
-    Result<void> remove(FidId) noexcept override {
+    Result<void> remove(FidToken) noexcept override {
         return std::unexpected(uapi::err::ROFS);
     }
 
-    void clunk(FidId fid) noexcept override {
-        if(fid == INVALID_FID) {
-            return;
-        }
+    void clunk(FidToken token) noexcept override {
         std::lock_guard guard{m_mutex};
-        if(Slot* slot = find_slot_locked(fid); slot != nullptr) {
-            slot->in_use = false;
-            slot->is_open = false;
-        }
+        Slot* slot = find_slot_locked(token);
+        SEELE_ASSERT(slot != nullptr, "StaticCtlFs::clunk() unknown fid");
+        slot->in_use = false;
+        slot->is_open = false;
     }
 
 private:
+    static constexpr FidToken INVALID_TOKEN{};
     static constexpr uint64_t NODE_ROOT = 1;
     static constexpr uint64_t NODE_CTL = 2;
     static constexpr uint64_t NODE_STATUS = 3;
@@ -315,7 +314,7 @@ private:
     struct Slot {
         bool in_use = false;
         bool is_open = false;
-        FidId id = INVALID_FID;
+        FidToken token = INVALID_TOKEN;
         uint64_t node = NODE_ROOT;
         OpenMode mode = OpenMode::Read;
     };
@@ -350,9 +349,12 @@ private:
         return info;
     }
 
-    Slot* find_slot_locked(FidId fid) noexcept {
+    Slot* find_slot_locked(FidToken token) noexcept {
+        if(token == INVALID_TOKEN) {
+            return nullptr;
+        }
         for(Slot& slot: m_slots) {
-            if(slot.in_use && slot.id == fid) {
+            if(slot.in_use && slot.token == token) {
                 return &slot;
             }
         }
@@ -364,7 +366,7 @@ private:
             if(!slot.in_use) {
                 slot.in_use = true;
                 slot.is_open = false;
-                slot.id = m_next_fid++;
+                slot.token = FidToken::from(m_next_fid++);
                 slot.node = node;
                 slot.mode = OpenMode::Read;
                 return &slot;
@@ -375,7 +377,7 @@ private:
 
     mutable std::mutex m_mutex{};
     std::array<Slot, MAX_SLOTS> m_slots{};
-    FidId m_next_fid = 1;
+    uint64_t m_next_fid = 1;
     int64_t m_value = 0;
 };
 
@@ -808,7 +810,6 @@ TEST(FsOwnedFidTest, LifecycleMoveAndImmediateReset) {
     {
         OwnedFid empty{};
         EXPECT_FALSE(static_cast<bool>(empty));
-        EXPECT_EQ(empty.id(), INVALID_FID);
         EXPECT_EQ(empty.fs(), nullptr);
         EXPECT_EQ(ctl_fs->ref_count(), base_refs);
         EXPECT_EQ(ctl_fs->active_fids(), 0ULL);
@@ -820,8 +821,8 @@ TEST(FsOwnedFidTest, LifecycleMoveAndImmediateReset) {
     ASSERT_TRUE(a1.has_value());
     ASSERT_TRUE(a2.has_value());
 
-    OwnedFid f1{ctl_fs, a1->fid};
-    OwnedFid f2{ctl_fs, a2->fid};
+    OwnedFid f1{ctl_fs, a1->token};
+    OwnedFid f2{ctl_fs, a2->token};
     EXPECT_EQ(ctl_fs->active_fids(), 2ULL);
     EXPECT_EQ(ctl_fs->ref_count(), base_refs + 2);
 
@@ -829,14 +830,14 @@ TEST(FsOwnedFidTest, LifecycleMoveAndImmediateReset) {
     EXPECT_FALSE(static_cast<bool>(f1));
     EXPECT_EQ(f1.fs(), nullptr);
     EXPECT_TRUE(static_cast<bool>(moved));
-    EXPECT_EQ(moved.id(), a1->fid);
+    EXPECT_EQ(moved.token(), a1->token);
     EXPECT_EQ(ctl_fs->active_fids(), 2ULL);
     EXPECT_EQ(ctl_fs->ref_count(), base_refs + 2);
 
-    // Replacing `f2` must clunk `a2->fid` and drop its ref immediately.
+    // Replacing `f2` must clunk `a2->token` and drop its ref immediately.
     f2 = std::move(moved);
     EXPECT_FALSE(static_cast<bool>(moved));
-    EXPECT_EQ(f2.id(), a1->fid);
+    EXPECT_EQ(f2.token(), a1->token);
     EXPECT_EQ(ctl_fs->active_fids(), 1ULL);
     EXPECT_EQ(ctl_fs->ref_count(), base_refs + 1);
 
@@ -900,17 +901,17 @@ TEST(FsMemFsTest, DeepTreeIterativeTeardown) {
     auto mem = MemFs::make();
     auto att = mem->attach();
     ASSERT_TRUE(att.has_value());
-    OwnedFid fid{mem, att->fid};
+    OwnedFid fid{mem, att->token};
     for(int depth = 0; depth < 64; ++depth) {
-        auto next_qid = mem->create(fid.id(), "d", OpenMode::Read, Mode::Dir | Mode::DefaultDir);
+        auto next_qid = mem->create(fid.token(), "d", OpenMode::Read, Mode::Dir | Mode::DefaultDir);
         ASSERT_TRUE(next_qid.has_value()) << depth;
         // Clone parent? create() transitions fid in place to opened dir; walk a fresh fid.
         fid.reset();
         auto fresh = mem->attach();
         ASSERT_TRUE(fresh.has_value());
-        fid = OwnedFid{mem, fresh->fid};
+        fid = OwnedFid{mem, fresh->token};
         for(int j = 0; j <= depth; ++j) {
-            auto w = mem->walk_one(fid.id(), "d");
+            auto w = mem->walk_one(fid.token(), "d");
             ASSERT_TRUE(w.has_value()) << j;
         }
     }
@@ -1167,33 +1168,33 @@ TEST(FsDevFsTest, HeapFreeFidExhaustionAndGenerationReuse) {
 
     std::vector<OwnedFid> fids;
     fids.reserve(DevFs::MAX_FIDS);
-    fids.emplace_back(devfs, root->fid);
+    fids.emplace_back(devfs, root->token);
 
     for(std::size_t i = 1; i < DevFs::MAX_FIDS; ++i) {
-        auto cloned = devfs->clone(fids.front().id());
+        auto cloned = devfs->clone(fids.front().token());
         ASSERT_TRUE(cloned.has_value()) << i;
         fids.emplace_back(devfs, *cloned);
     }
 
     // Slot table is full: both clone() and attach() must return NOMEM.
-    EXPECT_EQ(devfs->clone(fids.front().id()).error(), uapi::err::NOMEM);
+    EXPECT_EQ(devfs->clone(fids.front().token()).error(), uapi::err::NOMEM);
     EXPECT_EQ(devfs->attach().error(), uapi::err::NOMEM);
 
-    // Release one fid and verify stale FidId is rejected while slot is reused
+    // Release one fid and verify stale FidToken is rejected while slot is reused
     // with a fresh generation.
-    const FidId stale_fid = fids.back().id();
+    const FidToken stale_token = fids.back().token();
     fids.pop_back();
-    EXPECT_EQ(devfs->stat(stale_fid).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->stat(stale_token).error(), uapi::err::BADF);
 
-    auto reallocated = devfs->clone(fids.front().id());
+    auto reallocated = devfs->clone(fids.front().token());
     ASSERT_TRUE(reallocated.has_value());
-    EXPECT_NE(*reallocated, stale_fid);
-    EXPECT_EQ(devfs->stat(stale_fid).error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->open(stale_fid, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_NE(*reallocated, stale_token);
+    EXPECT_EQ(devfs->stat(stale_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(stale_token, OpenMode::Read).error(), uapi::err::BADF);
 
     fids.emplace_back(devfs, *reallocated);
-    EXPECT_TRUE(devfs->stat(fids.back().id()).has_value());
-    EXPECT_EQ(devfs->clone(fids.front().id()).error(), uapi::err::NOMEM);
+    EXPECT_TRUE(devfs->stat(fids.back().token()).has_value());
+    EXPECT_EQ(devfs->clone(fids.front().token()).error(), uapi::err::NOMEM);
 }
 
 TEST(FsOpenFileStreamTest, SeekPreadPwriteReturnSpipeAndConcurrentReadWrite) {
@@ -1237,54 +1238,254 @@ TEST(FsOpenFileStreamTest, SeekPreadPwriteReturnSpipeAndConcurrentReadWrite) {
     EXPECT_EQ(read_result, "pong");
 }
 
+TEST(FsOwnedFidTest, AllowsAllZeroFidToken) {
+    class ZeroFidFs final : public Filesystem {
+    public:
+        static RefPtr<ZeroFidFs> make() noexcept {
+            return RefPtr<ZeroFidFs>::adopt(new ZeroFidFs());
+        }
+
+        std::size_t clunk_count() const noexcept {
+            return m_clunk_count;
+        }
+
+        Result<attach_result> attach() noexcept override {
+            return attach_result{.token = FidToken::from(uint64_t{0}), .root_qid = qid{.path = 1}};
+        }
+
+        Result<FidToken> clone(FidToken) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<qid> walk_one(FidToken, std::string_view) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<qid> open(FidToken, OpenMode) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<qid> create(FidToken, std::string_view, OpenMode, Mode) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<std::size_t> read(FidToken, uint64_t, std::span<std::byte>) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<std::size_t> write(FidToken,
+                                  uint64_t,
+                                  std::span<const std::byte>) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<std::size_t> read_dir(FidToken, uint64_t, std::span<dir_entry>) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<stat_info> stat(FidToken) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<void> wstat(FidToken, const stat_update&) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        Result<void> remove(FidToken) noexcept override {
+            return std::unexpected(uapi::err::NOSYS);
+        }
+
+        void clunk(FidToken token) noexcept override {
+            EXPECT_EQ(token, FidToken::from(uint64_t{0}));
+            ++m_clunk_count;
+        }
+
+    private:
+        std::size_t m_clunk_count = 0;
+    };
+
+    auto zero_fs = ZeroFidFs::make();
+    auto att = zero_fs->attach();
+    ASSERT_TRUE(att.has_value());
+    EXPECT_EQ(att->token, FidToken::from(uint64_t{0}));
+
+    OwnedFid owned{zero_fs, att->token};
+    EXPECT_TRUE(static_cast<bool>(owned));
+    EXPECT_EQ(owned.token(), FidToken::from(uint64_t{0}));
+
+    OwnedFid moved = std::move(owned);
+    EXPECT_FALSE(static_cast<bool>(owned));
+    EXPECT_TRUE(static_cast<bool>(moved));
+    EXPECT_EQ(moved.token(), FidToken::from(uint64_t{0}));
+    EXPECT_EQ(zero_fs->clunk_count(), 0ULL);
+
+    moved.reset();
+    EXPECT_FALSE(static_cast<bool>(moved));
+    EXPECT_EQ(zero_fs->clunk_count(), 1ULL);
+}
+
+TEST(FsOwnedFidTest, AssertsOnNullFilesystemAndInvalidClunk) {
+    auto devfs = DevFs::make(nullptr);
+    auto memfs = MemFs::make();
+    auto other_memfs = MemFs::make();
+    const FidToken corrupt_token = FidToken::from(uint64_t{(1ULL << 32) | (1ULL << 16)});
+
+    auto live_dev_att = devfs->attach();
+    ASSERT_TRUE(live_dev_att.has_value());
+    OwnedFid live_dev{devfs, live_dev_att->token};
+    const FidToken corrupt_live_dev =
+        FidToken::from(live_dev.token().as<uint64_t>() | (1ULL << 32));
+
+    auto foreign_mem_att = other_memfs->attach();
+    ASSERT_TRUE(foreign_mem_att.has_value());
+    OwnedFid foreign_mem{other_memfs, foreign_mem_att->token};
+
+    EXPECT_DEATH((void)OwnedFid(nullptr, FidToken{}), "non-null Filesystem");
+    EXPECT_DEATH((void)OwnedFid{}.token(), "empty handle");
+    EXPECT_DEATH((void)OwnedFid{}.clone(), "empty handle");
+    EXPECT_DEATH(devfs->clunk(FidToken{}), "invalid, unknown, or double-clunked fid");
+    EXPECT_DEATH(devfs->clunk(corrupt_token), "invalid, unknown, or double-clunked fid");
+    EXPECT_DEATH(devfs->clunk(corrupt_live_dev), "invalid, unknown, or double-clunked fid");
+    EXPECT_DEATH(memfs->clunk(FidToken{}), "null fid token");
+    EXPECT_DEATH(memfs->clunk(foreign_mem.token()), "foreign or unlinked fid");
+}
+
+namespace {
+
+template <typename T>
+concept can_fid_token_from = requires(T value) { FidToken::from(value); };
+
+template <typename T>
+concept can_fid_token_as = requires(const FidToken token) { token.as<T>(); };
+
+}  // namespace
+
+TEST(FsTypesTest, FidTokenOpaqueTokenRoundTrip) {
+    struct packed_struct {
+        uint16_t a = 0;
+        uint16_t b = 0;
+        uint32_t c = 0;
+    };
+
+    struct wide_struct {
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+    };
+
+    struct padded_struct {
+        uint8_t tag = 0;
+        uint32_t value = 0;
+    };
+
+    using fn_ptr = void (*)();
+
+    static_assert(sizeof(packed_struct) == FidToken::SIZE);
+    static_assert(std::has_unique_object_representations_v<packed_struct>);
+    static_assert(sizeof(wide_struct) == 16);
+    static_assert(sizeof(padded_struct) == FidToken::SIZE);
+    static_assert(!std::has_unique_object_representations_v<padded_struct>);
+
+    static_assert(can_fid_token_from<uint64_t> && can_fid_token_as<uint64_t>);
+    static_assert(can_fid_token_from<packed_struct> && can_fid_token_as<packed_struct>);
+    static_assert(can_fid_token_from<int*> && can_fid_token_as<int*>);
+    static_assert(can_fid_token_from<void*> && can_fid_token_as<void*>);
+
+    // Sub-8-byte integers, >8-byte structs, padded structs, and function pointers must be rejected.
+    static_assert(!can_fid_token_from<uint32_t> && !can_fid_token_as<uint32_t>);
+    static_assert(!can_fid_token_from<uint16_t> && !can_fid_token_as<uint16_t>);
+    static_assert(!can_fid_token_from<wide_struct> && !can_fid_token_as<wide_struct>);
+    static_assert(!can_fid_token_from<padded_struct> && !can_fid_token_as<padded_struct>);
+    static_assert(!can_fid_token_from<fn_ptr> && !can_fid_token_as<fn_ptr>);
+
+    static_assert(FidToken::from(uint64_t{0x0123456789ABCDEFULL}).as<uint64_t>() ==
+                  0x0123456789ABCDEFULL);
+    static_assert(FidToken::from(uint64_t{0ULL}) == FidToken{});
+
+    constexpr FidToken struct_token =
+        FidToken::from(packed_struct{.a = 7U, .b = 42U, .c = 0xDEADBEEFU});
+    static_assert(struct_token != FidToken{});
+    static_assert(struct_token.as<packed_struct>().a == 7U);
+    static_assert(struct_token.as<packed_struct>().b == 42U);
+    static_assert(struct_token.as<packed_struct>().c == 0xDEADBEEFU);
+
+    int target = 123;
+    const FidToken int_ptr_token = FidToken::from(&target);
+    EXPECT_NE(int_ptr_token, FidToken{});
+    EXPECT_EQ(int_ptr_token.as<int*>(), &target);
+
+    void* raw_ptr = &target;
+    const FidToken void_ptr_token = FidToken::from(raw_ptr);
+    EXPECT_EQ(void_ptr_token, int_ptr_token);
+    EXPECT_EQ(void_ptr_token.as<void*>(), raw_ptr);
+}
+
 TEST(FsDevFsTest, FidGenerationWraparoundAndInvalidOpenedFidErrors) {
     auto devfs = DevFs::make(nullptr);
 
     // Cycle attach + clunk on slot 0 across the full 16-bit generation range
-    // (0xFFFF -> 1, skipping 0 so FidId never collides with INVALID_FID).
-    FidId prev_fid = INVALID_FID;
-    bool saw_max_gen = false;
-    bool saw_wrapped_gen_one = false;
+    // (0xFFFF -> 1, skipping 0 so live tokens never collide with FidToken{}).
+    const FidToken zero_token{};
+    FidToken first_token = zero_token;
+    FidToken prev_token = zero_token;
     for(uint32_t iter = 1; iter <= 65536U; ++iter) {
         auto att = devfs->attach();
         ASSERT_TRUE(att.has_value()) << iter;
-        const FidId fid = att->fid;
-        EXPECT_NE(fid, INVALID_FID);
-        const uint16_t gen = static_cast<uint16_t>((fid >> 16) & 0xFFFFU);
-        EXPECT_NE(gen, 0U);
-        if(gen == 0xFFFFU) {
-            saw_max_gen = true;
+        const FidToken token = att->token;
+        EXPECT_NE(token, zero_token);
+        EXPECT_NE(token, prev_token);
+        if(iter == 1U) {
+            first_token = token;
+        } else if(iter <= 65535U) {
+            EXPECT_NE(token, first_token) << iter;
+        } else {
+            EXPECT_EQ(token, first_token);
         }
-        if(iter == 65536U) {
-            saw_wrapped_gen_one = (gen == 1U);
-        }
-        devfs->clunk(fid);
-        prev_fid = fid;
+        devfs->clunk(token);
+        prev_token = token;
     }
-    EXPECT_TRUE(saw_max_gen);
-    EXPECT_TRUE(saw_wrapped_gen_one);
-    EXPECT_EQ(devfs->stat(prev_fid).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->stat(prev_token).error(), uapi::err::BADF);
 
-    // Error handling on unknown/opened/invalid fids for open, clone, walk_one.
-    EXPECT_EQ(devfs->open(INVALID_FID, OpenMode::Read).error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->clone(INVALID_FID).error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->walk_one(INVALID_FID, "null").error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->open(prev_fid, OpenMode::Read).error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->clone(prev_fid).error(), uapi::err::BADF);
-    EXPECT_EQ(devfs->walk_one(prev_fid, "null").error(), uapi::err::BADF);
+    // Non-clunk error handling on unallocated, corrupted, out-of-bounds, and stale tokens.
+    const FidToken corrupt_token = FidToken::from(uint64_t{(1ULL << 32) | (1ULL << 16)});
+    const FidToken oob_index_token = FidToken::from(uint64_t{(1ULL << 16) | DevFs::MAX_FIDS});
+
+    EXPECT_EQ(devfs->stat(zero_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(zero_token, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(zero_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(zero_token, "null").error(), uapi::err::BADF);
+
+    EXPECT_EQ(devfs->stat(corrupt_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(corrupt_token, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(corrupt_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(corrupt_token, "null").error(), uapi::err::BADF);
+
+    EXPECT_EQ(devfs->stat(oob_index_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(oob_index_token, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(oob_index_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(oob_index_token, "null").error(), uapi::err::BADF);
+
+    EXPECT_EQ(devfs->open(prev_token, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(prev_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(prev_token, "null").error(), uapi::err::BADF);
 
     auto att = devfs->attach();
     ASSERT_TRUE(att.has_value());
-    OwnedFid root{devfs, att->fid};
-    EXPECT_EQ(devfs->walk_one(root.id(), "..").error(), uapi::err::INVAL);
-    EXPECT_EQ(devfs->walk_one(root.id(), "").error(), uapi::err::INVAL);
-    EXPECT_EQ(devfs->open(root.id(), static_cast<OpenMode>(0x3U)).error(), uapi::err::INVAL);
+    OwnedFid root{devfs, att->token};
+    const FidToken corrupt_live_token = FidToken::from(root.token().as<uint64_t>() | (1ULL << 32));
+    EXPECT_EQ(devfs->stat(corrupt_live_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->open(corrupt_live_token, OpenMode::Read).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->clone(corrupt_live_token).error(), uapi::err::BADF);
+    EXPECT_EQ(devfs->walk_one(corrupt_live_token, "null").error(), uapi::err::BADF);
 
-    ASSERT_TRUE(devfs->open(root.id(), OpenMode::Read).has_value());
+    EXPECT_EQ(devfs->walk_one(root.token(), "..").error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->walk_one(root.token(), "").error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->open(root.token(), static_cast<OpenMode>(0x3U)).error(), uapi::err::INVAL);
+
+    ASSERT_TRUE(devfs->open(root.token(), OpenMode::Read).has_value());
     // Already-opened fid rejects repeat open(), clone(), and walk_one().
-    EXPECT_EQ(devfs->open(root.id(), OpenMode::Read).error(), uapi::err::INVAL);
-    EXPECT_EQ(devfs->clone(root.id()).error(), uapi::err::INVAL);
-    EXPECT_EQ(devfs->walk_one(root.id(), "null").error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->open(root.token(), OpenMode::Read).error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->clone(root.token()).error(), uapi::err::INVAL);
+    EXPECT_EQ(devfs->walk_one(root.token(), "null").error(), uapi::err::INVAL);
 }
 
 TEST(FsOpenFileSeekTest, MaxOffsetCheckPreservesCursor) {

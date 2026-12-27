@@ -3,9 +3,11 @@
 // In-memory read-write filesystem (`MemFs`) implementing the 9P-aligned
 // `Filesystem` interface.
 //
-// File payloads are stored as intrusive chains of 512-byte `mem_chunk` blocks
-// and all internal structs stay within `heap::MAX_SIZE` so `MemFs` compiles
-// identically for both host tests and the RV64GC kernel.
+// `MemFs` encodes `mem_fid*` directly inside `FidToken`; callers must pass live
+// tokens issued by this `MemFs` instance. File payloads are stored as intrusive
+// chains of 512-byte `mem_chunk` blocks and all internal structs stay within
+// `heap::MAX_SIZE` so `MemFs` compiles identically for both host tests and the
+// RV64GC kernel.
 
 #include <array>
 #include <cstddef>
@@ -38,24 +40,26 @@ public:
     [[nodiscard]] static RefPtr<MemFs> make() noexcept;
 
     [[nodiscard]] Result<attach_result> attach() noexcept override;
-    [[nodiscard]] Result<FidId> clone(FidId fid) noexcept override;
-    [[nodiscard]] Result<qid> walk_one(FidId fid, std::string_view name) noexcept override;
-    [[nodiscard]] Result<qid> open(FidId fid, OpenMode mode) noexcept override;
-    [[nodiscard]] Result<qid>
-        create(FidId dir_fid, std::string_view name, OpenMode mode, Mode perm) noexcept override;
-    [[nodiscard]] Result<std::size_t> read(FidId fid,
+    [[nodiscard]] Result<FidToken> clone(FidToken token) noexcept override;
+    [[nodiscard]] Result<qid> walk_one(FidToken token, std::string_view name) noexcept override;
+    [[nodiscard]] Result<qid> open(FidToken token, OpenMode mode) noexcept override;
+    [[nodiscard]] Result<qid> create(FidToken dir_token,
+                                     std::string_view name,
+                                     OpenMode mode,
+                                     Mode perm) noexcept override;
+    [[nodiscard]] Result<std::size_t> read(FidToken token,
                                            uint64_t offset,
                                            std::span<std::byte> out) noexcept override;
-    [[nodiscard]] Result<std::size_t> write(FidId fid,
+    [[nodiscard]] Result<std::size_t> write(FidToken token,
                                             uint64_t offset,
                                             std::span<const std::byte> data) noexcept override;
-    [[nodiscard]] Result<std::size_t> read_dir(FidId fid,
+    [[nodiscard]] Result<std::size_t> read_dir(FidToken token,
                                                uint64_t offset,
                                                std::span<dir_entry> out) noexcept override;
-    [[nodiscard]] Result<stat_info> stat(FidId fid) noexcept override;
-    [[nodiscard]] Result<void> wstat(FidId fid, const stat_update& update) noexcept override;
-    [[nodiscard]] Result<void> remove(FidId fid) noexcept override;
-    void clunk(FidId fid) noexcept override;
+    [[nodiscard]] Result<stat_info> stat(FidToken token) noexcept override;
+    [[nodiscard]] Result<void> wstat(FidToken token, const stat_update& update) noexcept override;
+    [[nodiscard]] Result<void> remove(FidToken token) noexcept override;
+    void clunk(FidToken token) noexcept override;
 
 private:
     struct mem_chunk {
@@ -88,14 +92,8 @@ private:
     };
 
     struct mem_fid {
-        struct FidKey {
-            [[nodiscard]] constexpr FidId operator() (const mem_fid& f) const noexcept {
-                return f.id;
-            }
-        };
-
-        IntrusiveRbNode<mem_fid> rb_node{};
-        FidId id = INVALID_FID;
+        IntrusiveLink<mem_fid> link{};
+        MemFs* owner = nullptr;
         MemNode* node = nullptr;
         bool is_open = false;
         OpenMode open_mode = OpenMode::Read;
@@ -110,7 +108,8 @@ private:
 
     explicit MemFs(MemNode* root) noexcept;
 
-    [[nodiscard]] mem_fid* find_fid_locked(FidId fid) noexcept;
+    [[nodiscard]] static FidToken encode_fid(mem_fid* entry) noexcept;
+    [[nodiscard]] mem_fid& resolve_fid_locked(FidToken token) noexcept;
     [[nodiscard]] mem_fid* alloc_fid_locked(MemNode* node) noexcept;
     [[nodiscard]] static MemNode* release_fid_node_locked(MemNode* node) noexcept;
     [[nodiscard]] static MemNode* find_child_locked(MemNode& dir, std::string_view name) noexcept;
@@ -122,8 +121,7 @@ private:
     mutable FsMutex m_lock{};
     MemNode* m_root = nullptr;
     uint64_t m_next_qid_path = 2;
-    FidId m_next_fid = 1;
-    IntrusiveRbTree<mem_fid, mem_fid::FidKey, &mem_fid::rb_node> m_fids{};
+    IntrusiveList<mem_fid, &mem_fid::link> m_fids{};
 };
 
 static_assert(sizeof(MemFs) <= heap::MAX_SIZE, "MemFs must fit within kernel heap::MAX_SIZE");

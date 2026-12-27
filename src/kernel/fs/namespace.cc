@@ -24,14 +24,16 @@ inline void assert_abs_path(std::string_view path) noexcept {
     SEELE_ASSERT(!path.empty() && path[0] == '/', "Namespace: expected absolute path");
 }
 
+}  // namespace
+
 // Advance `(cur_fid, cur_qid)` through each non-empty, non-"." segment of
 // `raw_path`, crossing any mounted replacement found at each intermediate and
 // final component. When non-null, `last_hop` tracks strictly the final hop.
-[[nodiscard]] Result<void> walk_segments(OwnedFid& cur_fid,
-                                         qid& cur_qid,
-                                         std::string_view raw_path,
-                                         auto&& resolve_fn,
-                                         auto* last_hop) noexcept {
+Result<void> Namespace::walk_segments(OwnedFid& cur_fid,
+                                      qid& cur_qid,
+                                      std::string_view raw_path,
+                                      std::string_view match_mount_path,
+                                      mount_hop* last_hop) const noexcept {
     std::size_t i = 0;
     while(i < raw_path.size()) {
         while(i < raw_path.size() && raw_path[i] == '/') {
@@ -51,19 +53,19 @@ inline void assert_abs_path(std::string_view path) noexcept {
         if(!is_dir(cur_qid)) {
             return std::unexpected(uapi::err::NOTDIR);
         }
-        cur_qid = SEELE_TRY(cur_fid.fs()->walk_one(cur_fid.id(), seg));
+        cur_qid = SEELE_TRY(cur_fid.fs()->walk_one(cur_fid.token(), seg));
         if(last_hop != nullptr) {
             *last_hop = {};
         }
-        if(RefPtr<Chan> mounted = resolve_fn(cur_fid.fs(), cur_qid.path, last_hop); mounted) {
-            cur_fid = SEELE_TRY(mounted->clone_fid());
+        if(RefPtr<Chan> mounted =
+               resolve_mount(cur_fid.fs(), cur_qid.path, match_mount_path, last_hop);
+           mounted) {
+            cur_fid = SEELE_TRY(mounted->m_fid.clone());
             cur_qid = mounted->qid_info();
         }
     }
     return {};
 }
-
-}  // namespace
 
 Namespace::Namespace(RefPtr<Chan> root) noexcept : m_root(std::move(root)) {}
 
@@ -79,7 +81,7 @@ Namespace::~Namespace() noexcept {
 Result<RefPtr<Namespace>> Namespace::make(RefPtr<Filesystem> root_fs) noexcept {
     SEELE_ASSERT(root_fs, "Namespace::make() with null root_fs");
     const attach_result att = SEELE_TRY(root_fs->attach());
-    OwnedFid root_fid{std::move(root_fs), att.fid};
+    OwnedFid root_fid{std::move(root_fs), att.token};
     SEELE_ASSERT(is_dir(att.root_qid), "Namespace::make() root_fs root must be a dir");
     const PathBuf root_path{"/"};
     RefPtr<Chan> root_chan = Chan::make(std::move(root_fid), att.root_qid, root_path);
@@ -166,7 +168,7 @@ RefPtr<Chan> Namespace::resolve_mount_locked(Filesystem* fs,
             matched_hop = true;
         }
         resolved = top->target_root;
-        cur_fs = resolved->filesystem();
+        cur_fs = resolved->m_fid.fs();
         cur_qid = resolved->qid_info().path;
     }
     SEELE_ASSERT(false, "Namespace mount table contains a cycle or exceeds MAX_MOUNT_HOPS");
@@ -195,9 +197,6 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
     const PathBuf norm = SEELE_TRY(normalize_path(base_abs, path));
 
     const std::string_view match_path = record_last_hop ? norm.view() : std::string_view{};
-    auto resolve_fn = [this, match_path](Filesystem* fs, uint64_t qid_path, mount_hop* hop) {
-        return resolve_mount(fs, qid_path, match_path, hop);
-    };
 
     mount_hop last_hop{};
     mount_hop* const hop_ptr = record_last_hop ? &last_hop : nullptr;
@@ -210,7 +209,7 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
             LockGuard guard{m_lock};
             SEELE_ASSERT(m_root != nullptr, "Namespace has null m_root");
             start = m_root;
-            if(RefPtr<Chan> mounted = resolve_mount_locked(start->filesystem(),
+            if(RefPtr<Chan> mounted = resolve_mount_locked(start->m_fid.fs(),
                                                            start->qid_info().path,
                                                            match_path,
                                                            hop_ptr);
@@ -218,15 +217,15 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
                 start = std::move(mounted);
             }
         }
-        cur_fid = SEELE_TRY(start->clone_fid());
+        cur_fid = SEELE_TRY(start->m_fid.clone());
         cur_qid = start->qid_info();
 
-        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, norm.view(), resolve_fn, hop_ptr));
+        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, norm.view(), match_path, hop_ptr));
     } else {
-        cur_fid = SEELE_TRY(base->clone_fid());
+        cur_fid = SEELE_TRY(base->m_fid.clone());
         cur_qid = base->qid_info();
 
-        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, path, resolve_fn, hop_ptr));
+        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, path, match_path, hop_ptr));
     }
 
     return walk_state{
@@ -264,7 +263,7 @@ Result<void> Namespace::install_mount(RefPtr<Filesystem> mp_fs,
 
         // Always reject self-loops, mount cycles, and chains exceeding MAX_MOUNT_HOPS.
         const Chan& target = *target_root;
-        Filesystem* cur_fs = target.filesystem();
+        Filesystem* cur_fs = target.m_fid.fs();
         uint64_t cur_qid = target.qid_info().path;
 
         if(cur_fs == dst_fs && cur_qid == dst_qid) {
@@ -276,7 +275,7 @@ Result<void> Namespace::install_mount(RefPtr<Filesystem> mp_fs,
                     break;
                 }
                 const RefPtr<Chan>& next = head->entries.front()->target_root;
-                cur_fs = next->filesystem();
+                cur_fs = next->m_fid.fs();
                 cur_qid = next->qid_info().path;
                 if(cur_fs == dst_fs && cur_qid == dst_qid) {
                     rejected_cycle = true;
@@ -332,7 +331,7 @@ Result<void> Namespace::mount_impl(const Chan* base,
     }
 
     const attach_result att = SEELE_TRY(fs->attach());
-    OwnedFid target_fid{std::move(fs), att.fid};
+    OwnedFid target_fid{std::move(fs), att.token};
     SEELE_ASSERT(is_dir(att.root_qid), "Namespace::mount() fs root must be a dir");
 
     RefPtr<Chan> target_root = Chan::make(std::move(target_fid), att.root_qid, dst.path);
@@ -406,7 +405,7 @@ Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_p
         } else {
             mount_entry* top = head->entries.front();
             const std::string_view mp_path = top->mount_path.view();
-            const Filesystem* const top_target_fs = top->target_root->filesystem();
+            const Filesystem* const top_target_fs = top->target_root->m_fid.fs();
 
             for(const mount_head& other_head: m_heads) {
                 if(other_head.mp_fs.get() != top_target_fs) {
@@ -461,7 +460,7 @@ Result<RefPtr<OpenFile>> Namespace::open_impl(const Chan* base,
         return std::unexpected(uapi::err::INVAL);
     }
     walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
-    const qid opened_qid = SEELE_TRY(st.fid.fs()->open(st.fid.id(), mode));
+    const qid opened_qid = SEELE_TRY(st.fid.fs()->open(st.fid.token(), mode));
     return OpenFile::make(std::move(st.fid), opened_qid, mode);
 }
 
@@ -512,7 +511,7 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
             return std::unexpected(uapi::err::NOTDIR);
         }
         const qid created_qid =
-            SEELE_TRY(parent.fid.fs()->create(parent.fid.id(), name, mode, perm));
+            SEELE_TRY(parent.fid.fs()->create(parent.fid.token(), name, mode, perm));
         return OpenFile::make(std::move(parent.fid), created_qid, mode);
     }
 
@@ -524,7 +523,7 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
         return std::unexpected(uapi::err::NOTDIR);
     }
     const qid created_qid =
-        SEELE_TRY(parent.fid.fs()->create(parent.fid.id(), parts.name, mode, perm));
+        SEELE_TRY(parent.fid.fs()->create(parent.fid.token(), parts.name, mode, perm));
     return OpenFile::make(std::move(parent.fid), created_qid, mode);
 }
 
@@ -555,7 +554,7 @@ Result<void> Namespace::mkdir(std::string_view abs_path, Mode perm) const noexce
 
 Result<stat_info> Namespace::stat_impl(const Chan* base, std::string_view path) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
-    return st.fid.fs()->stat(st.fid.id());
+    return st.fid.fs()->stat(st.fid.token());
 }
 
 Result<stat_info> Namespace::stat(const Chan& base, std::string_view path) const noexcept {
@@ -571,7 +570,7 @@ Result<void> Namespace::wstat_impl(const Chan* base,
                                    std::string_view path,
                                    const stat_update& update) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
-    return st.fid.fs()->wstat(st.fid.id(), update);
+    return st.fid.fs()->wstat(st.fid.token(), update);
 }
 
 Result<void> Namespace::wstat(const Chan& base,
@@ -587,7 +586,7 @@ Result<void> Namespace::wstat(std::string_view abs_path, const stat_update& upda
 
 Result<void> Namespace::remove_impl(const Chan* base, std::string_view path) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
-    return st.fid.fs()->remove(st.fid.id());
+    return st.fid.fs()->remove(st.fid.token());
 }
 
 Result<void> Namespace::remove(const Chan& base, std::string_view path) const noexcept {

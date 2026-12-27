@@ -156,6 +156,11 @@ private:
                                              const PathBuf& mount_path,
                                              RefPtr<Chan> target_root,
                                              MountFlags flags) noexcept;
+    [[nodiscard]] Result<void> walk_segments(OwnedFid& cur_fid,
+                                             qid& cur_qid,
+                                             std::string_view raw_path,
+                                             std::string_view match_mount_path,
+                                             mount_hop* last_hop) const noexcept;
     [[nodiscard]] Result<walk_state> walk_internal(const Chan* base,
                                                    std::string_view path,
                                                    bool force_from_root,

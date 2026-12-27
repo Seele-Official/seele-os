@@ -2,10 +2,12 @@
 
 // Core freestanding value types for the Plan 9-style symmetric VFS layer.
 //
-// All names, paths, metadata records, and handle IDs use fixed-capacity storage
+// All names, paths, metadata records, and handle tokens use fixed-capacity storage
 // with no dynamic allocation, exceptions, or RTTI so the same headers build for
 // both the host test harness and the RV64GC kernel.
 
+#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -21,8 +23,51 @@ namespace fs {
 inline constexpr std::size_t NAME_MAX = 64;
 inline constexpr std::size_t PATH_MAX = 256;
 
-using FidId = uint64_t;
-inline constexpr FidId INVALID_FID = 0;
+namespace detail {
+
+template <typename T, std::size_t Size>
+concept fid_token_value =
+    std::is_trivially_copyable_v<T> && sizeof(T) == Size &&
+    ((std::is_pointer_v<T> && !std::is_function_v<std::remove_pointer_t<T>>) ||
+     (!std::is_pointer_v<T> && std::has_unique_object_representations_v<T>));
+
+}  // namespace detail
+
+// Opaque 8-byte backend-owned handle token (`std::byte` storage avoids
+// pointer-to-integer provenance loss and union strict-aliasing UB).
+// No bit pattern is reserved globally; each `Filesystem` owns the full
+// 64-bit value space.
+class alignas(8) FidToken {
+public:
+    static constexpr std::size_t SIZE = 8;
+
+    constexpr FidToken() noexcept = default;
+
+    [[nodiscard]] constexpr bool operator== (const FidToken&) const noexcept = default;
+
+    template <typename T>
+        requires detail::fid_token_value<T, SIZE>
+    [[nodiscard]] static constexpr FidToken from(T value) noexcept {
+        FidToken out{};
+        out.m_bytes = std::bit_cast<std::array<std::byte, SIZE>>(value);
+        return out;
+    }
+
+    template <typename T>
+        requires detail::fid_token_value<T, SIZE>
+    [[nodiscard]] constexpr T as() const noexcept {
+        return std::bit_cast<T>(m_bytes);
+    }
+
+private:
+    std::array<std::byte, SIZE> m_bytes{};
+};
+
+static_assert(sizeof(FidToken) == FidToken::SIZE);
+static_assert(alignof(FidToken) == 8);
+static_assert(sizeof(void*) == sizeof(FidToken));
+static_assert(std::is_trivially_copyable_v<FidToken>);
+static_assert(std::is_standard_layout_v<FidToken>);
 
 using NameBuf = FixedString<NAME_MAX>;
 using PathBuf = FixedString<PATH_MAX>;
@@ -138,7 +183,7 @@ enum class SeekWhence : uint8_t {
 
 // Return payload of `Filesystem::attach()`.
 struct attach_result {
-    FidId fid = INVALID_FID;
+    FidToken token{};
     qid root_qid{};
 };
 
