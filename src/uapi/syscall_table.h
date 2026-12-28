@@ -11,6 +11,7 @@
 //     by splicing each entry's reflected parameter types and function.
 //   - `src/user/crt/syscall.cc` emits the matching RV64 U-mode `ecall` stubs.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <meta>
@@ -39,20 +40,12 @@ consteval bool is_user_ptr_type(std::meta::info type) {
 }
 
 // Structural reflected metadata for one syscall declaration in `uapi::abi`.
-// All fields are public structural values (no non-structural wrappers such as
-// `std::string_view` or `std::span`) so `std::define_static_array` can promote
-// the table to static storage and entries can be passed as template arguments.
 struct syscall_desc {
     std::meta::info fn{};
     uint64_t number = 0;
-    const char* name_data = nullptr;
-    size_t name_len = 0;
-    std::meta::info return_type{};
-    std::meta::info param_types[MAX_SYSCALL_ARGS]{};
-    size_t arity = 0;
 
     [[nodiscard]] consteval std::string_view name() const noexcept {
-        return std::string_view{this->name_data, this->name_len};
+        return std::meta::identifier_of(this->fn);
     }
 };
 
@@ -76,72 +69,28 @@ consteval bool is_reg_ret_type(std::meta::info type) {
 }
 
 consteval bool is_valid_syscall_abi(std::meta::info fn) {
-    if(!std::meta::is_function(fn) || !std::meta::is_noexcept(fn)) {
+    if(!std::meta::is_noexcept(fn) || !is_reg_ret_type(std::meta::return_type_of(fn))) {
         return false;
     }
-    if(!is_reg_ret_type(std::meta::return_type_of(fn))) {
-        return false;
-    }
-    const std::vector<std::meta::info> params = std::meta::parameters_of(fn);
-    if(params.size() > MAX_SYSCALL_ARGS) {
-        return false;
-    }
-    for(std::meta::info param: params) {
-        if(!is_reg_arg_type(std::meta::type_of(param))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-consteval std::vector<std::meta::info> collect_abi_functions() {
-    std::vector<std::meta::info> fns;
-    for(std::meta::info member:
-        std::meta::members_of(^^uapi::abi, std::meta::access_context::current())) {
-        if(std::meta::is_function(member)) {
-            fns.push_back(member);
-        }
-    }
-    return fns;
-}
-
-consteval bool all_abi_functions_annotated() {
-    for(std::meta::info fn: collect_abi_functions()) {
-        if(std::meta::annotations_of_with_type(fn, ^^syscall_nr).size() != 1) {
-            return false;
-        }
-    }
-    return true;
-}
-
-consteval bool all_abi_functions_valid() {
-    for(std::meta::info fn: collect_abi_functions()) {
-        if(!is_valid_syscall_abi(fn)) {
-            return false;
-        }
-    }
-    return true;
+    const auto params = std::meta::parameters_of(fn);
+    return params.size() <= MAX_SYSCALL_ARGS && std::ranges::all_of(params, [](std::meta::info p) {
+               return is_reg_arg_type(std::meta::type_of(p));
+           });
 }
 
 consteval std::vector<syscall_desc> build_syscall_table() {
     std::vector<syscall_desc> table;
-    for(std::meta::info fn: collect_abi_functions()) {
-        const auto anns = std::meta::annotations_of_with_type(fn, ^^syscall_nr);
-        const uint64_t nr = std::meta::extract<syscall_nr>(anns[0]).value;
-        const std::string_view id = std::meta::identifier_of(fn);
-        const std::vector<std::meta::info> params = std::meta::parameters_of(fn);
-
-        syscall_desc desc{};
-        desc.fn = fn;
-        desc.number = nr;
-        desc.name_data = std::define_static_string(id);
-        desc.name_len = id.size();
-        desc.return_type = std::meta::return_type_of(fn);
-        desc.arity = params.size();
-        for(size_t i = 0; i < params.size(); ++i) {
-            desc.param_types[i] = std::meta::type_of(params[i]);
+    for(std::meta::info fn:
+        std::meta::members_of(^^uapi::abi, std::meta::access_context::current())) {
+        if(!std::meta::is_function(fn)) {
+            continue;
         }
-        table.push_back(desc);
+        const auto anns = std::meta::annotations_of_with_type(fn, ^^syscall_nr);
+        if(anns.size() != 1 || !is_valid_syscall_abi(fn)) {
+            return {};
+        }
+        const uint64_t nr = std::meta::extract<syscall_nr>(anns[0]).value;
+        table.push_back(syscall_desc{.fn = fn, .number = nr});
     }
     return table;
 }
@@ -158,47 +107,32 @@ consteval bool has_unique_syscall_numbers(std::span<const syscall_desc> table) {
 }
 
 consteval bool covers_all_sys_constants(std::span<const syscall_desc> table) {
-    std::vector<uint64_t> defined;
+    std::vector<uint64_t> seen;
     for(std::meta::info member:
         std::meta::members_of(^^uapi::sys, std::meta::access_context::current())) {
-        if(std::meta::is_variable(member)) {
-            defined.push_back(std::meta::extract<uint64_t>(member));
+        if(!std::meta::is_variable(member)) {
+            continue;
         }
-    }
-    for(size_t i = 0; i < defined.size(); ++i) {
-        for(size_t j = i + 1; j < defined.size(); ++j) {
-            if(defined[i] == defined[j]) {
-                return false;
-            }
-        }
-        bool found = false;
-        for(const syscall_desc& entry: table) {
-            if(entry.number == defined[i]) {
-                found = true;
-                break;
-            }
-        }
-        if(!found) {
+        const uint64_t val = std::meta::extract<uint64_t>(member);
+        if(std::ranges::contains(seen, val) ||
+           !std::ranges::any_of(table, [val](const syscall_desc& e) { return e.number == val; })) {
             return false;
         }
+        seen.push_back(val);
     }
     return true;
 }
 
 }  // namespace detail
 
-static_assert(detail::all_abi_functions_annotated(),
-              "uapi::abi: every function must carry exactly one uapi::syscall_nr annotation");
-static_assert(
-    detail::all_abi_functions_valid(),
-    "uapi::abi: every syscall must be noexcept, take <= 6 register-width scalar/pointer args, and return void or a register-width scalar/pointer");
-
 // Compile-time reflected syscall table built from `uapi::abi`.
 inline constexpr std::span<const syscall_desc> SYSCALL_TABLE =
     std::define_static_array(detail::build_syscall_table());
 inline constexpr size_t SYSCALL_COUNT = SYSCALL_TABLE.size();
 
-static_assert(SYSCALL_COUNT > 0, "uapi::abi: no syscall declarations discovered");
+static_assert(
+    SYSCALL_COUNT > 0,
+    "uapi::abi: every function must have one uapi::syscall_nr annotation, be noexcept, take <= 6 register-width scalar/pointer args, and return void or a register-width scalar/pointer");
 static_assert(detail::has_unique_syscall_numbers(SYSCALL_TABLE),
               "uapi::abi: duplicate syscall number annotation");
 static_assert(detail::covers_all_sys_constants(SYSCALL_TABLE),
@@ -209,7 +143,8 @@ static_assert(detail::covers_all_sys_constants(SYSCALL_TABLE),
 [[nodiscard]] constexpr std::optional<std::string_view> syscall_name(uint64_t number) noexcept {
     template for(constexpr syscall_desc entry: SYSCALL_TABLE) {
         if(number == entry.number) {
-            return entry.name();
+            constexpr std::string_view sym = entry.name();
+            return std::string_view{std::define_static_string(sym), sym.size()};
         }
     }
     return std::nullopt;

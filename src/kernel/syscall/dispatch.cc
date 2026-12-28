@@ -35,21 +35,22 @@ constexpr uint64_t trap::trap_frame::* SYSCALL_ARG_REGS[] = {
     &trap::trap_frame::a5,
 };
 
-// Decode `Entry.arity` argument registers into the reflected parameter types
-// and invoke `Entry.fn`.
-template <uapi::syscall_desc Entry>
+// Decode argument registers into the reflected parameter types of `Fn` and
+// invoke `[:Fn:]`.
+template <std::meta::info Fn>
 uint64_t invoke_syscall([[maybe_unused]] const trap::trap_frame* frame) noexcept {
-    static_assert(Entry.arity <= std::extent_v<decltype(SYSCALL_ARG_REGS)>,
+    constexpr auto params = std::define_static_array(std::meta::parameters_of(Fn));
+    static_assert(params.size() <= std::extent_v<decltype(SYSCALL_ARG_REGS)>,
                   "syscall: more arguments than argument registers");
 
     // Zero-argument handlers bind an empty pack and never read `frame`.
-    [[maybe_unused]] constexpr auto [... I] = std::make_index_sequence<Entry.arity>{};
-    if constexpr(std::meta::is_void_type(Entry.return_type)) {
-        [:Entry.fn:](de<typename[:Entry.param_types[I]:]>(frame->*SYSCALL_ARG_REGS[I])...);
+    [[maybe_unused]] constexpr auto [... I] = std::make_index_sequence<params.size()>{};
+    if constexpr(std::meta::is_void_type(std::meta::return_type_of(Fn))) {
+        [:Fn:](de<typename[:std::meta::type_of(params[I]):]>(frame->*SYSCALL_ARG_REGS[I])...);
         return 0;
     } else {
-        return static_cast<uint64_t>([:Entry.fn:](
-            de<typename[:Entry.param_types[I]:]>(frame->*SYSCALL_ARG_REGS[I])...));
+        return static_cast<uint64_t>([:Fn:](
+            de<typename[:std::meta::type_of(params[I]):]>(frame->*SYSCALL_ARG_REGS[I])...));
     }
 }
 
@@ -62,7 +63,7 @@ void dispatch(trap::trap_frame* frame) noexcept {
 
     template for(constexpr uapi::syscall_desc entry: uapi::SYSCALL_TABLE) {
         if(frame->a7 == entry.number) {
-            frame->a0 = invoke_syscall<entry>(frame);
+            frame->a0 = invoke_syscall<entry.fn>(frame);
             return;
         }
     }

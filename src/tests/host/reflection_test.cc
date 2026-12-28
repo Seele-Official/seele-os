@@ -208,7 +208,7 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
     template for(constexpr uapi::syscall_desc entry: uapi::SYSCALL_TABLE) {
         constexpr auto number = entry.number;
         constexpr auto name = entry.name();
-        constexpr auto arity = entry.arity;
+        constexpr size_t arity = std::meta::parameters_of(entry.fn).size();
         ++count;
         EXPECT_EQ(uapi::syscall_name(number), name);
         if constexpr(number == uapi::sys::READ) {
