@@ -16,9 +16,9 @@ using PageTableEntry = uint64_t;
 using PageTable = PageTableEntry[PGSIZE / sizeof(PageTableEntry)];
 
 // PTE flag bits. A leaf entry (one with any of R/W/X set) needs at least one of
-// R/W/X, W implies R, and hardware or software sets A/D. Sv39 can update A/D in
-// hardware when Svadu is enabled by firmware (OpenSBI), so a mapper may pass
-// them explicitly instead.
+// R/W/X, W implies R, and hardware or software sets A/D. The kernel enables
+// hardware A/D updates (menvcfg.ADUE via SBI FWFT) on every hart before Sv39
+// paging is turned on.
 //
 //   V[0]  valid: the entry is present
 //   R[1]  readable

@@ -6,7 +6,7 @@
 #include "linker.h"
 #include "arch/hart.h"
 #include "arch/riscv.h"
-#include "arch/sbi.h"
+#include "arch/sbi/sbi.h"
 #include "arch/timer.h"
 #include "arch/trap.h"
 #include "boot/stack.h"
@@ -89,14 +89,19 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
 }
 
 KTEST_CASE(platform, sbi_interface) {
-    const sbi::SpecVersion ver = sbi::spec_version();
+    const sbi::SpecVersion ver = sbi::base::spec_version();
     KTEST_EXPECT(ver.major > 0 || ver.minor >= 2);
-    KTEST_EXPECT(sbi::probe_extension(sbi::EID_BASE));
-    KTEST_EXPECT(sbi::probe_extension(sbi::EID_HSM));
-    KTEST_EXPECT(sbi::probe_extension(sbi::EID_TIME));
-    KTEST_EXPECT(sbi::probe_extension(sbi::EID_SRST));
-    KTEST_EXPECT(sbi::probe_extension(sbi::EID_DBCN));
-    KTEST_EXPECT(!sbi::probe_extension(0xdeadbeefull));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::BASE));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::HSM));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::TIME));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::SRST));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::DBCN));
+    KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::FWFT));
+    KTEST_EXPECT(!sbi::base::probe_extension(0xdeadbeefull));
+
+    const sbi::Result<uint64_t> adue = sbi::fwft::get(sbi::FwftFeature::PteAdHwUpdating);
+    KTEST_ASSERT(adue.has_value());
+    KTEST_EXPECT_EQ(*adue, uint64_t{1});
 }
 
 KTEST_CASE(platform, char_device_blocking_write) {

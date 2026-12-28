@@ -7,7 +7,7 @@
 #include <span>
 #include <string_view>
 
-#include "arch/sbi.h"
+#include "arch/sbi/sbi.h"
 #include "dev/power.h"
 #include "diag/console.h"
 #include "diag/panic.h"
@@ -28,7 +28,7 @@ public:
     void poweroff(uint16_t code) noexcept override {
         const sbi::ResetReason reason =
             code == 0 ? sbi::ResetReason::NoReason : sbi::ResetReason::SystemFailure;
-        (void)sbi::system_reset(sbi::ResetType::Shutdown, reason);
+        (void)sbi::srst::system_reset(sbi::ResetType::Shutdown, reason);
     }
 };
 
@@ -149,7 +149,7 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
     // Attach OpenSBI early console and power control before touching the DTB so
     // an invalid-DTB panic can still report diagnostics and shut down cleanly.
     (void)attach_early_console();
-    if(sbi::probe_extension(sbi::EID_SRST)) {
+    if(sbi::base::probe_extension(sbi::eid::SRST)) {
         dev::attach(g_sbi_power);
     }
 

@@ -1,7 +1,7 @@
 #include "arch/timer.h"
 
 #include "arch/riscv.h"
-#include "arch/sbi.h"
+#include "arch/sbi/sbi.h"
 #include "diag/panic.h"
 
 namespace timer {
@@ -17,7 +17,7 @@ bool g_using_sstc = false;
 void init(bool has_sstc) noexcept {
     g_using_sstc = has_sstc;
     if(!has_sstc) {
-        SEELE_ASSERT(sbi::probe_extension(sbi::EID_TIME),
+        SEELE_ASSERT(sbi::base::probe_extension(sbi::eid::TIME),
                      "timer: neither Sstc nor SBI TIME extension is available");
     }
 }
@@ -31,7 +31,7 @@ void arm_next(uint64_t ticks) noexcept {
     if(g_using_sstc) {
         riscv::csrw(riscv::registers::stimecmp, deadline);
     } else {
-        (void)sbi::set_timer(deadline);
+        (void)sbi::time::set_timer(deadline);
     }
 }
 

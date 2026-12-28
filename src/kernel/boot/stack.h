@@ -47,7 +47,7 @@
 #include "arch/hart.h"
 
 // SBI HSM secondary hart entry point in start.S. kmain.cc passes its physical
-// address to sbi::hart_start().
+// address to sbi::hsm::hart_start().
 extern "C" void _secondary_entry();
 
 namespace boot {

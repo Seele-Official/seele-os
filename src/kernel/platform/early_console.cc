@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <string_view>
 
-#include "arch/sbi.h"
+#include "arch/sbi/sbi.h"
 #include "diag/console.h"
 #include "diag/console_sink.h"
 
@@ -27,7 +27,7 @@ public:
 
     void write_emergency(std::string_view data) noexcept override {
         for(char c: data) {
-            (void)sbi::debug_console_write_byte(static_cast<uint8_t>(c));
+            (void)sbi::dbcn::write_byte(static_cast<uint8_t>(c));
         }
     }
 
@@ -39,7 +39,7 @@ constinit SbiDebugConsoleSink g_sbi_console;
 }  // namespace
 
 bool attach_early_console() noexcept {
-    if(!sbi::probe_extension(sbi::EID_DBCN)) {
+    if(!sbi::base::probe_extension(sbi::eid::DBCN)) {
         return false;
     }
     console::attach_boot(g_sbi_console);

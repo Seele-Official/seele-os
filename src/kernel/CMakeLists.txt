@@ -13,7 +13,7 @@ add_executable(kernel
     boot/start.cc
     kmain.cc
     arch/hart.cc
-    arch/sbi.cc
+    arch/sbi/stubs.cc
     arch/timer.cc
     arch/trap.cc
     arch/tvec.S

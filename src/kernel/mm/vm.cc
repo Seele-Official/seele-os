@@ -39,12 +39,6 @@ Spinlock g_kernel_pt_lock{};
 constexpr uint64_t PTE_KERNEL_RW = riscv::PTE_R | riscv::PTE_W;
 constexpr uint64_t SFENCE_LEAF_THRESHOLD = 16;
 
-// Pre-set A (and D for writable leaves) so Sv39 translations succeed even
-// when M-mode firmware leaves menvcfg.ADUE disabled.
-[[nodiscard]] constexpr uint64_t with_ad_bits(uint64_t perm) noexcept {
-    return perm | riscv::PTE_A | ((perm & riscv::PTE_W) != 0 ? riscv::PTE_D : 0);
-}
-
 // The shared kernel-stack window occupies Sv39 root entry 508 (one 1 GiB
 // level-2 entry backed by a single shared level-1 table). Every slot consists
 // of `STACK_SIZE` mapped bytes above an unmapped `STACK_GUARD_SIZE` guard page,
@@ -367,7 +361,7 @@ void map_direct_section(std::byte* begin,
                                           va,
                                           v2p(va),
                                           size,
-                                          with_ad_bits(perm),
+                                          perm,
                                           detail::PageLevel::L2,
                                           &stats)) {
         SEELE_PANIC("vm: out of memory mapping the kernel image");
@@ -479,7 +473,7 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
                                               p2v(range.base),
                                               range.base,
                                               range.size,
-                                              with_ad_bits(PTE_KERNEL_RW),
+                                              PTE_KERNEL_RW,
                                               detail::PageLevel::L2,
                                               &stats)) {
             SEELE_PANIC("vm: out of memory building the kernel page tables");
@@ -625,7 +619,7 @@ UniqueStack alloc_stack() noexcept {
                                                   base + offset,
                                                   blocks[i].get(),
                                                   blk_size,
-                                                  with_ad_bits(PTE_KERNEL_RW),
+                                                  PTE_KERNEL_RW,
                                                   max_level)) {
                 SEELE_PANIC("vm::k::alloc_stack: out of memory mapping kernel stack page tables");
             }
@@ -688,7 +682,7 @@ void map(Vaddr va, phymem::UniquePage block) noexcept {
                                           va,
                                           pa,
                                           size,
-                                          with_ad_bits(PTE_KERNEL_RW),
+                                          PTE_KERNEL_RW,
                                           max_level)) {
         SEELE_PANIC("vm::k::map: out of memory mapping kernel page tables");
     }
@@ -751,7 +745,7 @@ bool map(Paddr root_pa, Vaddr va, phymem::UniquePage page, uint64_t perm) noexce
                                           va,
                                           page.get(),
                                           riscv::PGSIZE,
-                                          with_ad_bits(perm | riscv::PTE_U),
+                                          perm | riscv::PTE_U,
                                           detail::PageLevel::L0)) {
         return false;
     }

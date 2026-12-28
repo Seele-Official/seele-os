@@ -12,7 +12,8 @@
 
 ## 设计原则
 
-- **S-mode + OpenSBI 引导**：QEMU 默认以 `-bios default` 加载 OpenSBI 完成 M-mode 初始化。内核直接从 S-mode 入口启动，并通过标准 SBI v2.0 接口调用 HSM / TIME / SRST / DBCN 服务。
+- **S-mode + OpenSBI 引导**：QEMU 默认以 `-bios default` 加载 OpenSBI 完成 M-mode 初始化。内核直接从 S-mode 入口启动，并通过反射生成的 [SBI](../src/kernel/arch/sbi/sbi.h) 接口调用 HSM / TIME / SRST / DBCN / FWFT 服务。
+- **强制启用硬件 A/D 更新**：每个 hart 在启用 Sv39 前必须通过 SBI v3.0 FWFT 开启 `menvcfg.ADUE`（`PteAdHwUpdating`）。不支持或失败时直接 panic，内核不再预填 PTE 的 A/D 位。
 - **freestanding 运行时**：不链接宿主运行时，仅使用工具链 freestanding 头文件与仓库自带运行时符号。编译约束与归属见 [build.md](build.md)。
 - **启动期建拓扑，运行期动态扩展**：内存区域、设备、平台表与系统进程在启动期建立。运行期支持内核堆按需增长以及用户进程和线程的创建与即时回收。
 - **固定容量与显式失败**：平台表容量由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义。`usable`、设备与 hart 等发现表超限时告警并截断，保留内存先原地归并压缩、仍超限或回绕则 panic，关键资源耗尽时 panic。
@@ -58,17 +59,17 @@ util + libc + cxx + user/crt          共享 freestanding 工具与运行时
 
 ### boot hart（任意硬件 `boot_hartid`，`cpuid = 0`）
 
-| 阶段           | 关键动作                                                                                                                        | 完成后满足的前置条件                                     |
-| -------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| S-mode 入口    | [start.S](../src/kernel/boot/start.S) 选定 boot 栈并置 `tp = 0`，[start.cc](../src/kernel/boot/start.cc) 初始化 S-mode CSR      | 具备可用栈，物理内存可直访，全局 C++ 对象未构造          |
-| 早期发现       | 清 `.bss`、执行 `cxx::init()`，先挂 SBI DBCN 早期控制台与 SBI SRST 兜底关机，再经 `platform::init()` 绑定 DTB 枚举拓扑与设备    | 早期控制台与兜底关机可用，DTB、内存表与设备表只读就绪    |
-| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                             | 物理页可分配，共享根项冻结，高位堆与栈窗口可用           |
-| 内核对象与驱动 | `proc::init()` 建 `PID 0` 与 `idle`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设                                  | 外部中断、正式串口与关机设备就绪                         |
-| 初始线程与发布 | 入队 `kernel_init`，经 SBI HSM `hart_start` 拉起其余 hart 后切入 `idle()`，`kernel_init` 负责 `fs::init()` 及后续测试或 `shell` | secondary 由固件拉起，VFS 与初始工作负载在线程上下文就绪 |
+| 阶段           | 关键动作                                                                                                                                               | 完成后满足的前置条件                                                   |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
+| S-mode 入口    | [start.S](../src/kernel/boot/start.S) 选定 boot 栈并置 `tp = 0`，[start.cc](../src/kernel/boot/start.cc) 初始化 S-mode CSR                             | 具备可用栈，物理内存可直访，全局 C++ 对象未构造                        |
+| 早期发现       | 清 `.bss`、执行 `cxx::init()`，先挂 SBI DBCN 早期控制台与 SBI SRST 兜底关机，经 `platform::init()` 枚举拓扑与设备，再通过 SBI FWFT 开启 `menvcfg.ADUE` | 早期控制台与兜底关机可用，DTB、内存表、设备表就绪，硬件 A/D 更新已开启 |
+| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                                                    | 物理页可分配，共享根项冻结，高位堆与栈窗口可用                         |
+| 内核对象与驱动 | `proc::init()` 建 `PID 0` 与 `idle`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设                                                         | 外部中断、正式串口与关机设备就绪                                       |
+| 初始线程与发布 | 入队 `kernel_init`，经 SBI HSM `hart_start` 拉起其余 hart 后切入 `idle()`，`kernel_init` 负责 `fs::init()` 及后续测试或 `shell`                        | secondary 由固件拉起，VFS 与初始工作负载在线程上下文就绪               |
 
 ### secondary hart（`cpuid = 1, 2, ...`）
 
-secondary 由 boot hart 在共享状态就绪后经 SBI HSM `hart_start` 拉起，直接经 `_secondary_entry` 从 `opaque` 参数获取 `cpuid` 与 boot 栈，无需自旋等待 `g_started`。随后启用共享内核根表，在 `proc::kernel_proc()` 内创建各自的 `idle` 并切入，不重复平台发现、驱动 probe 或创建 shell。测试构建会额外入队 `ktest` 工作线程。
+secondary 由 boot hart 在共享状态就绪后经 SBI HSM `hart_start` 拉起，直接经 `_secondary_entry` 从 `opaque` 参数获取 `cpuid` 与 boot 栈，无需自旋等待 `g_started`。随后通过 SBI FWFT 开启本 hart 的 `menvcfg.ADUE`，启用共享内核根表，在 `proc::kernel_proc()` 内创建各自的 `idle` 并切入，不重复平台发现、驱动 probe 或创建 shell。测试构建会额外入队 `ktest` 工作线程。
 
 各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，随后安装 `stvec`、配置定时器、开启中断并循环 `wfi()`。
 

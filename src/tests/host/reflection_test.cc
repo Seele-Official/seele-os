@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include "arch/sbi/table.h"
+#include "arch/sbi/types.h"
 #include "diag/console.h"
 #include "mm/addr.h"
 #include "proc/elf_format.h"
@@ -128,6 +130,25 @@ static_assert(uapi::sys::CLOSE == 57);
 static_assert(uapi::sys::OPEN == 1009);
 static_assert(uapi::sys::FTRUNCATE == 1017);
 
+// Compile-time verification of reflected SBI metadata.
+static_assert(sbi::SBI_CALL_COUNT == 22);
+static_assert(sbi::SBI_TABLE.size() == 22);
+static_assert(sbi::call_name(sbi::eid::BASE, 0) == std::string_view{"sbi_get_spec_version"});
+static_assert(sbi::call_name(sbi::eid::BASE, 6) == std::string_view{"sbi_get_mimpid"});
+static_assert(sbi::call_name(sbi::eid::TIME, 0) == std::string_view{"sbi_set_timer"});
+static_assert(sbi::call_name(sbi::eid::IPI, 0) == std::string_view{"sbi_send_ipi"});
+static_assert(sbi::call_name(sbi::eid::RFNC, 0) == std::string_view{"sbi_remote_fence_i"});
+static_assert(sbi::call_name(sbi::eid::RFNC, 2) == std::string_view{"sbi_remote_sfence_vma_asid"});
+static_assert(sbi::call_name(sbi::eid::HSM, 0) == std::string_view{"sbi_hart_start"});
+static_assert(sbi::call_name(sbi::eid::HSM, 3) == std::string_view{"sbi_hart_suspend"});
+static_assert(sbi::call_name(sbi::eid::SRST, 0) == std::string_view{"sbi_system_reset"});
+static_assert(sbi::call_name(sbi::eid::DBCN, 2) ==
+              std::string_view{"sbi_debug_console_write_byte"});
+static_assert(sbi::call_name(sbi::eid::FWFT, 0) == std::string_view{"sbi_fwft_set"});
+static_assert(sbi::call_name(sbi::eid::FWFT, 1) == std::string_view{"sbi_fwft_get"});
+static_assert(sbi::call_name(sbi::eid::FWFT, 99) == std::nullopt);
+static_assert(sbi::call_name(0xdeadbeefull, 0) == std::nullopt);
+
 TEST(ReflectionTest, GenericEnumConversions) {
     EXPECT_EQ(enum_name(PlainColor::Red), "Red");
     EXPECT_EQ(enum_name(PlainColor::Green), "Green");
@@ -223,6 +244,52 @@ TEST(ReflectionTest, SyscallNamespaceMetadata) {
     EXPECT_EQ(getcwd_arity, size_t{2});
     EXPECT_EQ(uapi::syscall_name(0), std::nullopt);
     EXPECT_EQ(uapi::syscall_name(1001), std::nullopt);
+}
+
+TEST(ReflectionTest, SbiNamespaceMetadata) {
+    size_t count = 0;
+    size_t spec_version_arity = 99;
+    size_t hart_start_arity = 0;
+    size_t sfence_asid_arity = 0;
+    size_t fwft_set_arity = 0;
+    size_t fwft_get_arity = 0;
+
+    template for(constexpr sbi::call_desc entry: sbi::SBI_TABLE) {
+        constexpr auto eid = entry.eid;
+        constexpr auto fid = entry.fid;
+        constexpr auto name = entry.name();
+        constexpr size_t arity = std::meta::parameters_of(entry.fn).size();
+        ++count;
+        EXPECT_EQ(sbi::call_name(eid, fid), name);
+        if constexpr(eid == sbi::eid::BASE && fid == 0) {
+            spec_version_arity = arity;
+        } else if constexpr(eid == sbi::eid::HSM && fid == 0) {
+            hart_start_arity = arity;
+        } else if constexpr(eid == sbi::eid::RFNC && fid == 2) {
+            sfence_asid_arity = arity;
+        } else if constexpr(eid == sbi::eid::FWFT && fid == 0) {
+            fwft_set_arity = arity;
+        } else if constexpr(eid == sbi::eid::FWFT && fid == 1) {
+            fwft_get_arity = arity;
+        }
+    }
+
+    EXPECT_EQ(count, size_t{22});
+    EXPECT_EQ(spec_version_arity, size_t{0});
+    EXPECT_EQ(hart_start_arity, size_t{3});
+    EXPECT_EQ(sfence_asid_arity, size_t{5});
+    EXPECT_EQ(fwft_set_arity, size_t{3});
+    EXPECT_EQ(fwft_get_arity, size_t{1});
+    EXPECT_EQ(sbi::call_name(sbi::eid::BASE, 7), std::nullopt);
+
+    static_assert(formattable<sbi::Error>);
+    EXPECT_EQ(enum_name(sbi::Error::Success), "SBI_SUCCESS");
+    EXPECT_EQ(enum_name(sbi::Error::NotSupported), "SBI_ERR_NOT_SUPPORTED");
+    EXPECT_EQ(enum_name(sbi::Error::DeniedLocked), "SBI_ERR_DENIED_LOCKED");
+
+    static_assert(BitmaskEnum<sbi::FwftFlags>);
+    EXPECT_TRUE(has_flag(sbi::FwftFlags::Lock, sbi::FwftFlags::Lock));
+    EXPECT_FALSE(has_flag(sbi::FwftFlags::None, sbi::FwftFlags::Lock));
 }
 
 TEST(ReflectionTest, EnumFormatters) {

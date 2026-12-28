@@ -6,7 +6,7 @@
 #include "linker.h"
 #include "arch/hart.h"
 #include "arch/riscv.h"
-#include "arch/sbi.h"
+#include "arch/sbi/sbi.h"
 #include "arch/timer.h"
 #include "arch/trap.h"
 #include "boot/stack.h"
@@ -48,6 +48,20 @@ static size_t reserved_boot_stacks(const platform::Info& plat) noexcept {
     return std::min(count, boot::STACK_COUNT);
 }
 
+// Enable hardware PTE A/D bit updates (Svadu / menvcfg.ADUE) on the current
+// hart via SBI v3.0 FWFT. PTE_AD_HW_UPDATING is per-hart, so both the boot
+// hart and every secondary hart must call this before enabling Sv39.
+static void enable_adue() noexcept {
+    SEELE_ASSERT(sbi::base::probe_extension(sbi::eid::FWFT),
+                 "boot: SBI FWFT extension required to enable Svadu (menvcfg.ADUE)");
+    const sbi::Result<void> res =
+        sbi::fwft::set(sbi::FwftFeature::PteAdHwUpdating, 1, sbi::FwftFlags::None);
+    SEELE_ASSERT(res.has_value(),
+                 "boot: failed to enable Svadu (menvcfg.ADUE) on cpuid {} (err={})",
+                 cpuid(),
+                 res.error());
+}
+
 // Launch secondary harts via SBI HSM after all shared kernel state (FDT,
 // phymem, shared kernel page table, system process, drivers, and `kernel_init`)
 // has been initialized.
@@ -58,7 +72,7 @@ static void start_secondary_harts(const platform::Info& plat,
         return;
     }
 
-    SEELE_ASSERT(sbi::probe_extension(sbi::EID_HSM),
+    SEELE_ASSERT(sbi::base::probe_extension(sbi::eid::HSM),
                  "boot: SBI HSM extension required to start secondary harts");
 
     const Paddr secondary_pa = vm::k::v2p(vaddr(reinterpret_cast<uintptr_t>(&_secondary_entry)));
@@ -70,11 +84,11 @@ static void start_secondary_harts(const platform::Info& plat,
         if(next_cpuid >= boot_stack_slots) {
             break;
         }
-        const sbi::Ret res = sbi::hart_start(h.hartid, secondary_pa, next_cpuid);
-        SEELE_ASSERT(res.error == sbi::SUCCESS,
-                     "boot: sbi::hart_start failed for hart {} (err={})",
+        const sbi::Result<void> res = sbi::hsm::hart_start(h.hartid, secondary_pa, next_cpuid);
+        SEELE_ASSERT(res.has_value(),
+                     "boot: sbi::hsm::hart_start failed for hart {} (err={})",
                      h.hartid,
-                     res.error);
+                     res.error());
         ++next_cpuid;
     }
 }
@@ -154,9 +168,10 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     const platform::Info& plat = platform::init(dtb, hartid);
     SEELE_ASSERT(cpuid() == 0, "boot: kmain entered with non-zero cpuid {}", cpuid());
 
+    enable_adue();
     timer::init(plat.has_sstc());
 
-    const sbi::SpecVersion sbi_ver = sbi::spec_version();
+    const sbi::SpecVersion sbi_ver = sbi::base::spec_version();
     LOG_INFO("boot: hart {} cpuid {} dtb {} sbi {}.{} sstc={}",
              hartid,
              cpuid(),
@@ -207,10 +222,11 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 extern "C" [[noreturn]] void kmain_secondary(uint64_t hartid) {
     // Called after `_secondary_entry` set `tp = cpuid` (1..boot_stack_slots-1)
     // and `secondary_entry` initialized baseline S-mode CSRs. All shared kernel
-    // state was already published before `sbi::hart_start()`.
+    // state was already published before `sbi::hsm::hart_start()`.
     hart::init(hartid);
     trap::init_hart();
 
+    enable_adue();
     vm::enable(vm::k::pagetable());
 
     proc::Thread* const idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
