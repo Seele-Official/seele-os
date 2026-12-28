@@ -4,6 +4,7 @@
 
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/timer.h"
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "proc/process.h"
@@ -27,9 +28,8 @@ namespace {
 
 // One entry of the linear table: a source and the driver that owns it. The
 // table and the controller pointer are written during boot probe on the boot
-// hart, before the secondaries are released, so reads on other harts are
-// published by kmain's `started` release/acquire pair and need no lock or
-// atomics.
+// hart, before secondaries are started via SBI HSM `hart_start()`, so runtime
+// reads on other harts need no lock or atomics.
 struct registration {
     uint32_t irq = 0;
     ExternalHandler* handler = nullptr;
@@ -100,7 +100,7 @@ extern "C" trap_scratch* usertrap(trap_frame* frame) {
 
     switch(cause) {
         case csr::scause::TIME_INT: {
-            csrw(stimecmp, csrr(time) + 1000000);
+            timer::arm_next();
             sched::schedule();
             break;
         }
@@ -160,7 +160,7 @@ extern "C" void kerneltrap(trap_frame* frame) {
             // Re-arm the timer before scheduling: whichever thread resumes
             // must find a future deadline, not an expired one waiting to fire
             // the moment it returns.
-            csrw(stimecmp, csrr(time) + 1000000);
+            timer::arm_next();
 
             sched::schedule();
             break;

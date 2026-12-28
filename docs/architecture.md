@@ -12,7 +12,7 @@
 
 ## 设计原则
 
-- **自主完成 M-mode 引导**：QEMU 以 `-bios none` 启动。内核自行配置 PMP、trap 委托、计数器访问与 Sstc，经 `mret` 进入 S-mode。
+- **S-mode + OpenSBI 引导**：QEMU 默认以 `-bios default` 加载 OpenSBI 完成 M-mode 初始化。内核直接从 S-mode 入口启动，并通过标准 SBI v2.0 接口调用 HSM / TIME / SRST / DBCN 服务。
 - **freestanding 运行时**：不链接宿主运行时，仅使用工具链 freestanding 头文件与仓库自带运行时符号。编译约束与归属见 [build.md](build.md)。
 - **启动期建拓扑，运行期动态扩展**：内存区域、设备、平台表与系统进程在启动期建立。运行期支持内核堆按需增长以及用户进程和线程的创建与即时回收。
 - **固定容量与显式失败**：平台表容量由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义。`usable`、设备与 hart 等发现表超限时告警并截断，保留内存先原地归并压缩、仍超限或回绕则 panic，关键资源耗尽时 panic。
@@ -20,8 +20,8 @@
 ## 模块分层与依赖边界
 
 ```text
-boot/start.S → boot/start.cc          M-mode：选栈、cpuid、机器状态
-                │ mret
+boot/start.S → boot/start.cc          S-mode 入口：选栈、cpuid、S-mode CSR 初始化
+                │
                 ▼
 kmain.cc                              S-mode 启动编排
   ├─ fdt                              只读设备树解析
@@ -29,7 +29,7 @@ kmain.cc                              S-mode 启动编排
   ├─ mm                               物理页 → Sv39 页表 → 堆与线程栈
   ├─ dev                              设备类抽象与活动设备绑定（char/power/block）
   ├─ drivers                          控制器与外设 probe、串口、关机与 VirtIO 块设备
-  ├─ arch                             RISC-V CSR、hart 标识与 trap 入口
+  ├─ arch                             RISC-V CSR、hart 标识、SBI 封装、定时器（Sstc / SBI TIME）与 trap 入口
   ├─ proc + sched + concurrency       进程/线程、ELF64、FdTable、调度与同步原语
   ├─ fs                               Plan 9 风格对称 VFS（MemFs、DevFs 与根命名空间）
   └─ syscall                          U-mode 系统调用分发、uaccess 边界与 proc/io/fs/misc 处理
@@ -56,19 +56,19 @@ util + libc + cxx + user/crt          共享 freestanding 工具与运行时
 
 启动编排入口为 [kmain.cc](../src/kernel/kmain.cc)。分页与堆的前置顺序固定，启动上下文到线程上下文的交接为单向过程。
 
-### boot hart（硬件 hart 0，`cpuid = 0`）
+### boot hart（任意硬件 `boot_hartid`，`cpuid = 0`）
 
-| 阶段           | 关键动作                                                                                                           | 完成后满足的前置条件                                     |
-| -------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------- |
-| M-mode 入口    | [start.S](../src/kernel/boot/start.S) 分配 boot 栈并置 `tp = 0`，[start.cc](../src/kernel/boot/start.cc) 进 S-mode | 具备可用栈，物理内存可直访，全局 C++ 对象未构造          |
-| 早期发现       | 清 `.bss`、执行 `cxx::init()`，`platform::init()` 绑定 DTB、挂接 early console 并枚举拓扑与设备                    | DTB、内存表与设备表只读就绪，early console 可输出        |
-| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                | 物理页可分配，共享根项冻结，高位堆与栈窗口可用           |
-| 内核对象与驱动 | `proc::init()` 建 `PID 0` 与 `idle`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设                     | 外部中断、正式串口与关机设备就绪                         |
-| 初始线程与发布 | 入队 `kernel_init`，release 发布 `g_started` 并切入 `idle()`；`kernel_init` 调 `fs::init()` 后跑测试或拉起 `shell` | secondary 可继续启动，VFS 与初始工作负载在线程上下文就绪 |
+| 阶段           | 关键动作                                                                                                                        | 完成后满足的前置条件                                     |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| S-mode 入口    | [start.S](../src/kernel/boot/start.S) 选定 boot 栈并置 `tp = 0`，[start.cc](../src/kernel/boot/start.cc) 初始化 S-mode CSR      | 具备可用栈，物理内存可直访，全局 C++ 对象未构造          |
+| 早期发现       | 清 `.bss`、执行 `cxx::init()`，先挂 SBI DBCN 早期控制台与 SBI SRST 兜底关机，再经 `platform::init()` 绑定 DTB 枚举拓扑与设备    | 早期控制台与兜底关机可用，DTB、内存表与设备表只读就绪    |
+| 内存与分页     | `phymem::init()`、`vm::k::init()`、`vm::enable(vm::k::pagetable())`                                                             | 物理页可分配，共享根项冻结，高位堆与栈窗口可用           |
+| 内核对象与驱动 | `proc::init()` 建 `PID 0` 与 `idle`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设                                  | 外部中断、正式串口与关机设备就绪                         |
+| 初始线程与发布 | 入队 `kernel_init`，经 SBI HSM `hart_start` 拉起其余 hart 后切入 `idle()`，`kernel_init` 负责 `fs::init()` 及后续测试或 `shell` | secondary 由固件拉起，VFS 与初始工作负载在线程上下文就绪 |
 
-### secondary hart（原子分配稠密 `cpuid = 1, 2, ...`）
+### secondary hart（`cpuid = 1, 2, ...`）
 
-secondary 完成 M-mode 交接后 acquire 等待 `g_started`，启用共享内核根表，在 `proc::kernel_proc()` 内创建各自的 `idle` 并切入。它不重复平台发现、驱动 probe 或创建 shell，测试构建会额外入队 `ktest` 工作线程。
+secondary 由 boot hart 在共享状态就绪后经 SBI HSM `hart_start` 拉起，直接经 `_secondary_entry` 从 `opaque` 参数获取 `cpuid` 与 boot 栈，无需自旋等待 `g_started`。随后启用共享内核根表，在 `proc::kernel_proc()` 内创建各自的 `idle` 并切入，不重复平台发现、驱动 probe 或创建 shell。测试构建会额外入队 `ktest` 工作线程。
 
 各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，随后安装 `stvec`、配置定时器、开启中断并循环 `wfi()`。
 
@@ -88,7 +88,7 @@ secondary 完成 M-mode 交接后 acquire 等待 `g_started`，启用共享内�
 - 分页启用（`vm::enable()`）前，包括 `.init_array` 构造期，不得触发 `new` 或解引用高位堆与线程栈对象。
 - boot 上下文切入 `idle()` 是单向交接，启动栈页被归还后永不恢复。
 - DTB、静态 `fdt::Tree` 与已探测驱动对象存活至内核结束，上层借用的指针与 `string_view` 依赖该生命周期。
-- 外部中断控制器与 handler 注册早于 `g_started` 发布与中断开启，运行期分发表只读。
+- 外部中断控制器与 handler 注册早于 SBI HSM 拉起 secondary hart 与中断开启，运行期分发表只读。
 - 调度切换前提是本地关中断（`SIE = 0`）且不持任何自旋锁。
 - 修改 `kernel_context`、`trap_frame`、`trap_scratch` 或 boot 栈布局时，必须同步核对汇编偏移与 `static_assert`。
 
@@ -96,7 +96,7 @@ secondary 完成 M-mode 交接后 acquire 等待 `g_started`，启用共享内�
 
 以下仅列出当前演进阶段明确不支持或尚未实现的能力：
 
-- **硬件与驱动**：仅面向 QEMU `virt` 且 boot hart 固定为硬件 hart 0。PLIC 固定使用 hart 0 的 S-mode context 1，不支持 `interrupts-extended`、多控制器或共享 IRQ 仲裁。
+- **硬件与驱动**：仅面向 QEMU `virt`。PLIC 通过 `interrupts-extended` 解析 boot hart 的 S-mode context，但仍为单控制器、仅绑定 boot hart 单个 context，不支持多控制器或共享 IRQ 仲裁。
 - **块设备与驱动框架**：VirtIO 仅实现现代 MMIO v2 的原始 `virtio-blk` 读写，尚无块缓存、分区表或持久化磁盘文件系统。不支持设备卸载或热插拔。
 - **内存管理**：无跨 hart TLB shootdown、按需分页或栈溢出恢复。内核堆不归还数据页，物理页分配器无引用计数。
 - **进程与调度**：内置用户程序仍经 `#embed` 驻留内核而未挂载到 `/bin`。尚无 POSIX 信号、睡眠超时、管道或 Socket、`fork`/`exec`、优先级、跨 hart 迁移、唤醒 IPI 或浮点寄存器上下文保存。

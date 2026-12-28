@@ -7,6 +7,8 @@
 #include <span>
 #include <string_view>
 
+#include "arch/sbi.h"
+#include "dev/power.h"
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "fdt/fdt.h"
@@ -14,9 +16,23 @@
 #include "mm/vm.h"
 #include "platform/device.h"
 #include "platform/early_console.h"
+#include "platform/isa.h"
 
 namespace platform {
 namespace {
+
+class SbiPower final : public dev::PowerDevice {
+public:
+    constexpr SbiPower() noexcept = default;
+
+    void poweroff(uint16_t code) noexcept override {
+        const sbi::ResetReason reason =
+            code == 0 ? sbi::ResetReason::NoReason : sbi::ResetReason::SystemFailure;
+        (void)sbi::system_reset(sbi::ResetType::Shutdown, reason);
+    }
+};
+
+constinit SbiPower g_sbi_power;
 
 // Kernel-lifetime storage owned here so `platform::Device` offsets and borrowed
 // string_views remain valid forever without leaking `fdt::Tree` into `kmain.cc`.
@@ -130,10 +146,15 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
     g_info = Info{};
     g_info.m_boot_hartid = boot_hartid;
 
-    // Bind the DTB through its direct-map alias and attach the early console
-    // before validation or discovery can log diagnostics.
+    // Attach OpenSBI early console and power control before touching the DTB so
+    // an invalid-DTB panic can still report diagnostics and shut down cleanly.
+    (void)attach_early_console();
+    if(sbi::probe_extension(sbi::EID_SRST)) {
+        dev::attach(g_sbi_power);
+    }
+
+    // Bind the DTB through its direct-map alias before validation or discovery.
     g_tree = fdt::Tree{to_pointer<const std::byte>(vm::k::p2v(dtb))};
-    (void)attach_early_console(g_tree);
 
     SEELE_ASSERT(g_tree.valid(), "fdt: invalid device tree, no devices discovered");
 
@@ -148,6 +169,8 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
                    usable_overflow);
 
     bool hart_overflow = false;
+    bool boot_hart_present = false;
+    bool slot_sstc[MAX_HARTS]{};
     if(const fdt::Node cpus = g_tree.find("/cpus")) {
         if(const auto timebase = cpus.property("timebase-frequency").u32()) {
             g_info.m_timebase_frequency = *timebase;
@@ -163,16 +186,50 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
             if(!hartid) {
                 continue;
             }
-            if(g_info.m_hart_count == MAX_HARTS) {
-                hart_overflow = true;
-                break;
+
+            // Skip duplicate enabled CPU entries with the same hartid.
+            bool duplicate = false;
+            for(size_t i = 0; i < g_info.m_hart_count; ++i) {
+                if(g_info.m_harts[i].hartid == *hartid) {
+                    duplicate = true;
+                    break;
+                }
             }
-            g_info.m_harts[g_info.m_hart_count++] = hart_desc{
-                .hartid = *hartid,
-                .isa = child.property("riscv,isa").string().value_or(std::string_view{}),
-            };
+            if(duplicate) {
+                continue;
+            }
+
+            const std::string_view isa =
+                child.property("riscv,isa").string().value_or(std::string_view{});
+            const bool has_sstc = cpu_node_has_extension(child, "sstc");
+            const bool is_boot = (*hartid == boot_hartid);
+            if(g_info.m_hart_count < MAX_HARTS) {
+                slot_sstc[g_info.m_hart_count] = has_sstc;
+                g_info.m_harts[g_info.m_hart_count++] = hart_desc{
+                    .hartid = *hartid,
+                    .isa = isa,
+                };
+                if(is_boot) {
+                    boot_hart_present = true;
+                }
+            } else {
+                hart_overflow = true;
+                if(is_boot && !boot_hart_present && g_info.m_hart_count > 0) {
+                    slot_sstc[g_info.m_hart_count - 1] = has_sstc;
+                    g_info.m_harts[g_info.m_hart_count - 1] = hart_desc{
+                        .hartid = *hartid,
+                        .isa = isa,
+                    };
+                    boot_hart_present = true;
+                }
+            }
         }
     }
+    bool all_kept_sstc = boot_hart_present && (g_info.m_hart_count > 0);
+    for(size_t i = 0; i < g_info.m_hart_count && all_kept_sstc; ++i) {
+        all_kept_sstc = all_kept_sstc && slot_sstc[i];
+    }
+    g_info.m_has_sstc = all_kept_sstc;
 
     if(const fdt::Node chosen = g_tree.find("/chosen")) {
         g_info.m_cmdline = chosen.property("bootargs").string().value_or(std::string_view{});

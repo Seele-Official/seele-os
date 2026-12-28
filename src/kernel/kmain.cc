@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string.h>
@@ -7,6 +6,8 @@
 #include "linker.h"
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/sbi.h"
+#include "arch/timer.h"
 #include "arch/trap.h"
 #include "boot/stack.h"
 #include "cxx/runtime.h"
@@ -35,27 +36,47 @@
 using namespace riscv;
 using namespace riscv::registers;
 
-// Secondaries read this while hart 0 is still booting, before .bss is cleared
-// and cxx::init() has run. constinit only guarantees constant initialization;
-// it does not choose a section, and a zero-valued constinit object still lands
-// in .bss/.sbss with this toolchain. The section attribute is what puts the
-// flag in the loaded segment, so its initial value is well defined even if the
-// loader does not zero .bss. On QEMU the loader does zero it, so this is belt
-// and suspenders, not a fix for an observed failure.
-static constinit std::atomic<bool> g_started __attribute__((section(".data"))) = false;
-
-// Arrival-order counter defined in boot/start.cc and bumped by secondary harts
-// in boot/start.S via `amoadd.d` before entering start().
-extern "C" uint64_t boot_hart_seq;
-
-// Releasing boot-stack slots past `plat.harts().size()` trusts firmware's FDT
-// `/cpus` list to include every hart that will boot. Any extra hart that has
-// already passed `_entry` is caught before `phymem::init()`; an unlisted hart
-// leaving reset *after* `phymem::init()` cannot be detected before its slot is
-// handed to the allocator (the secondary assertion below remains a backstop).
+// Count how many harts will boot: the boot hart plus every discovered hart
+// whose hartid differs from `boot_hartid()`, capped at `boot::STACK_COUNT`.
 static size_t reserved_boot_stacks(const platform::Info& plat) noexcept {
-    const size_t harts = plat.harts().size();
-    return harts != 0 ? harts : boot::STACK_COUNT;
+    size_t count = 1;
+    for(const platform::hart_desc& h: plat.harts()) {
+        if(h.hartid != plat.boot_hartid()) {
+            ++count;
+        }
+    }
+    return std::min(count, boot::STACK_COUNT);
+}
+
+// Launch secondary harts via SBI HSM after all shared kernel state (FDT,
+// phymem, shared kernel page table, system process, drivers, and `kernel_init`)
+// has been initialized.
+static void start_secondary_harts(const platform::Info& plat,
+                                  uint64_t boot_hartid,
+                                  size_t boot_stack_slots) noexcept {
+    if(boot_stack_slots <= 1) {
+        return;
+    }
+
+    SEELE_ASSERT(sbi::probe_extension(sbi::EID_HSM),
+                 "boot: SBI HSM extension required to start secondary harts");
+
+    const Paddr secondary_pa = vm::k::v2p(vaddr(reinterpret_cast<uintptr_t>(&_secondary_entry)));
+    uint64_t next_cpuid = 1;
+    for(const platform::hart_desc& h: plat.harts()) {
+        if(h.hartid == boot_hartid) {
+            continue;
+        }
+        if(next_cpuid >= boot_stack_slots) {
+            break;
+        }
+        const sbi::Ret res = sbi::hart_start(h.hartid, secondary_pa, next_cpuid);
+        SEELE_ASSERT(res.error == sbi::SUCCESS,
+                     "boot: sbi::hart_start failed for hart {} (err={})",
+                     h.hartid,
+                     res.error);
+        ++next_cpuid;
+    }
 }
 
 // Called from idle() only after switching to that thread's kernel stack; the
@@ -82,7 +103,7 @@ static void free_boot_stack() noexcept {
     // sscratch == 0 marks supervisor mode for tvec.S. Clear it defensively
     // before installing stvec and enabling interrupts.
     csrw(sscratch, 0);
-    csrw(stimecmp, csrr(time) + 1000000);
+    timer::arm_next();
     csrw(stvec, reinterpret_cast<uint64_t>(trap::tvec));
 
     // Trap entry and the first timer deadline must be ready before interrupts
@@ -120,88 +141,82 @@ static void kernel_init() noexcept {
 }
 
 extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
+    // `_entry` assigns cpuid 0 to the coldboot hart and keeps hardware hartid
+    // in `a0`. Do not overwrite `tp` with `hartid`: firmware may hand out
+    // sparse or large hartids.
+    memset(linker::BSS.start, 0, linker::BSS.size());
+    cxx::init();
+    hart::init(hartid);
+    trap::init_hart();
 
-    proc::Thread* idle_thread = nullptr;
+    // Bind the firmware DTB, bring up the early console if available,
+    // enumerate devices, and discover memory/hart topology.
+    const platform::Info& plat = platform::init(dtb, hartid);
+    SEELE_ASSERT(cpuid() == 0, "boot: kmain entered with non-zero cpuid {}", cpuid());
 
-    // cpuid was assigned by _entry, before any C++ ran: 0 is the boot hart,
-    // the secondaries took the next values from the arrival-order counter.
-    // Do not overwrite tp with hartid here -- hartid stays a plain argument
-    // because firmware is free to hand out sparse or large ids.
-    if(cpuid() == 0) {
-        memset(linker::BSS.start, 0, linker::BSS.size());
-        cxx::init();
-        hart::init(hartid);
-        trap::init_hart();
+    timer::init(plat.has_sstc());
 
-        // Bind the firmware DTB, bring up the early console if available,
-        // enumerate devices, and discover memory/hart topology.
-        const platform::Info& plat = platform::init(dtb, hartid);
+    const sbi::SpecVersion sbi_ver = sbi::spec_version();
+    LOG_INFO("boot: hart {} cpuid {} dtb {} sbi {}.{} sstc={}",
+             hartid,
+             cpuid(),
+             dtb,
+             sbi_ver.major,
+             sbi_ver.minor,
+             timer::using_sstc());
+    LOG_DEBUG("boot: sstatus={:#018x}", riscv::csrr(sstatus));
+    LOG_DEBUG("boot: timebase={:#x}", plat.timebase_frequency());
 
-        LOG_INFO("boot: hart {} cpuid {} dtb {}", hartid, cpuid(), dtb);
-        LOG_DEBUG("boot: sstatus={:#018x}", riscv::csrr(sstatus));
-        LOG_DEBUG("boot: timebase={:#x}", plat.timebase_frequency());
+    // Build the physical page allocator's free list from platform::MemoryMap.
+    // The DTB is recorded in reserved(), so every borrowed string_view stays
+    // backed for the kernel's lifetime.
+    const size_t boot_stack_slots = reserved_boot_stacks(plat);
+    phymem::init(plat.memory(), boot_stack_slots);
+    LOG_INFO("phymem: initialized");
 
-        // Build the physical page allocator's free list from platform::MemoryMap.
-        // The DTB is recorded in reserved(), so every borrowed string_view stays
-        // backed for the kernel's lifetime. Verify no already-arrived secondary
-        // hart claimed a boot stack beyond the prefix we keep reserved.
-        static_assert(std::atomic_ref<uint64_t>::is_always_lock_free,
-                      "boot_hart_seq read must be lock-free");
-        const size_t boot_stack_slots = reserved_boot_stacks(plat);
-        const uint64_t arrived_harts =
-            std::atomic_ref<uint64_t>{boot_hart_seq}.load(std::memory_order_acquire);
-        const uint64_t claimed_slots =
-            std::min<uint64_t>(arrived_harts, static_cast<uint64_t>(boot::STACK_COUNT));
-        SEELE_ASSERT(claimed_slots <= boot_stack_slots,
-                     "boot: {} harts already claimed boot stacks, exceeding FDT count ({})",
-                     claimed_slots,
-                     boot_stack_slots);
-        phymem::init(plat.memory(), boot_stack_slots);
-        LOG_INFO("phymem: initialized");
+    // Build the single shared kernel root page table (direct map, heap arenas,
+    // and shared kernel-stack window) and activate it on the boot hart before
+    // touching the high-half heap or stack slots.
+    vm::k::init(plat.memory(), platform::devices());
+    vm::enable(vm::k::pagetable());
 
-        // Build the single shared kernel root page table (direct map, heap
-        // arenas, and shared kernel-stack window) and activate it on the boot
-        // hart before touching the high-half heap or stack slots.
-        vm::k::init(plat.memory(), platform::devices());
-        vm::enable(vm::k::pagetable());
+    // Initialize the process table and the single kernel-lifetime system
+    // process (PID 0) around the shared kernel root page table; every kernel
+    // thread across all harts runs in this process.
+    proc::init(vm::k::pagetable());
+    proc::Thread* const idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 
-        // Initialize the process table and the single kernel-lifetime system
-        // process (PID 0) around the shared kernel root page table; every
-        // kernel thread across all harts runs in this process.
-        proc::init(vm::k::pagetable());
-        idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
+    LOG_DEBUG("boot: satp={:#018x}", riscv::csrr(satp));
 
-        LOG_DEBUG("boot: satp={:#018x}", riscv::csrr(satp));
+    // Probe controllers before devices so device IRQ registration can use the
+    // installed external-interrupt controller.
+    drivers::probe_all(platform::devices());
 
-        // Probe controllers before devices so device IRQ registration can use
-        // the installed external-interrupt controller.
-        drivers::probe_all(platform::devices());
+    // Defer VFS setup and initial workload launch to a runnable kernel thread
+    // so sleepable primitives (`Mutex` / `FsMutex`) always see a real,
+    // interrupt-enabled thread context.
+    (void)proc::kernel_proc()->spawn_kernel_thread(&kernel_init);
 
-        // Defer VFS setup and initial workload launch to a runnable kernel
-        // thread so sleepable primitives (`Mutex` / `FsMutex`) always see a
-        // real, interrupt-enabled thread context.
-        (void)proc::kernel_proc()->spawn_kernel_thread(&kernel_init);
-        g_started.store(true, std::memory_order_release);
-    } else {
-        // Wait until the boot hart has initialized the shared kernel page
-        // table, the system process, and drivers, then activate the same kernel
-        // root page table and create this hart's idle thread in `kernel_proc()`.
-        while(!g_started.load(std::memory_order_acquire)) {}
-        const size_t slots = reserved_boot_stacks(platform::info());
-        SEELE_ASSERT(cpuid() < slots,
-                     "boot: cpuid {} exceeds reserved boot stacks ({})",
-                     cpuid(),
-                     slots);
-        hart::init(hartid);
-        trap::init_hart();
+    // Start secondary harts via SBI HSM only after all shared kernel state has
+    // been initialized and published.
+    start_secondary_harts(plat, hartid, boot_stack_slots);
 
-        vm::enable(vm::k::pagetable());
+    sched::start_hart(idle_thread);
+}
 
-        idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
+extern "C" [[noreturn]] void kmain_secondary(uint64_t hartid) {
+    // Called after `_secondary_entry` set `tp = cpuid` (1..boot_stack_slots-1)
+    // and `secondary_entry` initialized baseline S-mode CSRs. All shared kernel
+    // state was already published before `sbi::hart_start()`.
+    hart::init(hartid);
+    trap::init_hart();
+
+    vm::enable(vm::k::pagetable());
+
+    proc::Thread* const idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 #if SEELE_TESTS
-        (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::worker_entry);
+    (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::worker_entry);
 #endif
-    }
 
     sched::start_hart(idle_thread);
 }

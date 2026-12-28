@@ -11,6 +11,7 @@
 
 #include "diag/console.h"
 #include "fdt/fdt.h"
+#include "platform/isa.h"
 
 namespace platform {
 namespace {
@@ -263,6 +264,13 @@ std::optional<uint32_t> Device::u32_property(std::string_view name) const noexce
 
 std::optional<std::string_view> Device::string_property(std::string_view name) const noexcept {
     return node_of(m_fdt_offset).property(name).string();
+}
+
+std::optional<uint32_t> Device::plic_s_context(uint64_t hartid) const noexcept {
+    if(g_tree == nullptr) {
+        return std::nullopt;
+    }
+    return resolve_plic_context(*g_tree, node_of(m_fdt_offset), hartid, 9);
 }
 
 }  // namespace platform

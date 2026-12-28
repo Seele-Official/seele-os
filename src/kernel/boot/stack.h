@@ -2,17 +2,17 @@
 
 // Per-hart boot stack layout, shared by the assembly entry stub and C++.
 //
-// _entry (start.S) is the only code that runs before a stack exists. It picks
-// the stack from the hartid before touching sp:
+// OpenSBI enters the coldboot hart at _entry (start.S) in S-mode with
+// a0 = boot_hartid and a1 = DTB physical address; _entry assigns tp = 0 and the
+// large boot stack (SEELE_BOOT_STACK_SIZE), because the boot hart runs the
+// whole boot path: cxx::init, FDT parsing, early console and driver probing.
+// Secondary harts are brought up via SBI HSM at _secondary_entry (start.S) in
+// S-mode with a0 = hartid and a1 = cpuid (opaque), receiving their small stack
+// (SEELE_SECONDARY_STACK_SIZE) and tp = cpuid.
 //
-//   - hart 0 is the boot hart and gets the large stack (SEELE_BOOT_STACK_SIZE),
-//     because it runs the whole boot path: cxx::init, FDT parsing, the early
-//     console and driver probing;
-//   - every other hart gets a small stack (SEELE_SECONDARY_STACK_SIZE) and a
-//     dense cpuid, handed out by an atomic arrival-order counter.
-//
-// The stacks are members of one C++ object (boot_stacks in start.cc), not
-// separate objects, so the compiler and the assembler cannot disagree about
+// _entry and _secondary_entry are the only code that runs before a stack
+// exists. The stacks are members of one C++ object (boot_stacks in start.cc),
+// not separate objects, so the compiler and the assembler cannot disagree about
 // their offsets. Every stack is page aligned and a page multiple, which is what
 // lets vm::k::init() map the pool in the identity map as one run and lets each
 // hart later free its own slice page by page (kmain.cc: free_boot_stack())
@@ -46,14 +46,18 @@
 
 #include "arch/hart.h"
 
+// SBI HSM secondary hart entry point in start.S. kmain.cc passes its physical
+// address to sbi::hart_start().
+extern "C" void _secondary_entry();
+
 namespace boot {
 
 constexpr std::size_t STACK_COUNT = MAX_HARTS;
 constexpr std::size_t BOOT_STACK_SIZE = SEELE_BOOT_STACK_SIZE;
 constexpr std::size_t SECONDARY_STACK_SIZE = SEELE_SECONDARY_STACK_SIZE;
 
-// Total byte size covered by the first `hart_count` boot stack slots (hart 0's
-// large stack followed by `hart_count - 1` secondary stacks).
+// Total byte size covered by the first `hart_count` boot stack slots (the boot
+// hart's large stack followed by `hart_count - 1` secondary stacks).
 // Precondition: `hart_count <= STACK_COUNT`.
 constexpr std::size_t pool_size(std::size_t hart_count) noexcept {
     if(hart_count == 0) {

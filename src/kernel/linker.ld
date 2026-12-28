@@ -1,4 +1,5 @@
-/* QEMU `virt` RAM starts at 0x8000_0000. Keep the kernel in the first 128 MiB. */
+/* QEMU `virt` RAM starts at 0x8000_0000; OpenSBI occupies
+ * [0x8000_0000, 0x8020_0000), so load the kernel at 0x8020_0000. */
 OUTPUT_ARCH(riscv)
 ENTRY(_entry)
 
@@ -32,7 +33,7 @@ PHDRS {
 }
 
 SECTIONS {
-  . = 0x80000000;
+  . = 0x80200000;
   . = ALIGN(4096);
 
   /* First byte of the kernel image; _entry (start.S) lives here. */

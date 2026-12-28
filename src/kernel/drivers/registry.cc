@@ -58,9 +58,9 @@ size_t g_arena_used = 0;
 // Always zeroes the returned block because a rolled-back probe may have written
 // into these bytes before failing.
 //
-// probe() is called by the boot hart before the secondaries are released, so
-// the bump counter needs no lock today; a multi-hart probe path would have to
-// add one.
+// probe() is called by the boot hart before secondaries are started via SBI
+// HSM, so the bump counter needs no lock today; a multi-hart probe path would
+// have to add one.
 [[nodiscard]] void* arena_alloc(size_t size, size_t align) noexcept {
     SEELE_ASSERT(align != 0 && (align & (align - 1)) == 0,
                  "driver: arena alignment must be a power of two");

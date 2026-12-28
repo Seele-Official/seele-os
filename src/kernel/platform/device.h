@@ -79,6 +79,10 @@ public:
     [[nodiscard]] std::optional<std::string_view>
         string_property(std::string_view name) const noexcept;
 
+    // Resolve this PLIC device's S-mode external interrupt context index for
+    // `hartid` from its `interrupts-extended` property (SEIP, IRQ code 9).
+    [[nodiscard]] std::optional<uint32_t> plic_s_context(uint64_t hartid) const noexcept;
+
     [[nodiscard]] Status status() const noexcept {
         return m_status;
     }

@@ -40,7 +40,7 @@ pixi run clean <buildDir>          # 递归删除指定构建目录（谨慎确�
 
 - **参数与缓存**：`configure` / `build` 接受 `[buildDir] [preset]`（可用 preset 见 [CMakePresets.json](../CMakePresets.json)）；`configure` 在目标目录已存在 `CMakeCache.txt` 时跳过重配，因此对已配置目录传入不同 preset 会被静默忽略（应换用新的 `buildDir` 或先 `pixi run clean <buildDir>`），修改缓存变量须显式调用 `pixi run cmake`。
 - **磁盘副作用**：`qemu`、`test-kernel` 与 `disk` 均会覆盖 `<buildDir>/disk.img`（1 MiB virtio-blk 测试盘，当前仅用于设备发现，内核尚不读写），请勿存放持久数据。
-- **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios none`、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖 QEMU 路径）。shell 中执行 `poweroff` 可正常关机退出；因未启用 monitor multiplexer 且 `Ctrl-C` 仅取消当前输入行，若内核卡死请在另一终端确认本次启动的 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
+- **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios default`（QEMU 内置 OpenSBI，可通过 `SEELE_BIOS` 覆盖）、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖 QEMU 路径）。shell 中执行 `poweroff` 可正常关机退出；因未启用 monitor multiplexer 且 `Ctrl-C` 仅取消当前输入行，若内核卡死请在另一终端确认本次启动的 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
 
 ### Debug 构建与参数覆写
 
@@ -108,7 +108,7 @@ pixi run riscv64-unknown-elf-nm -u build-debug/kernel.elf build-debug/user/*.elf
 使用与本次运行严格一致的 `kernel.elf`（或 `user/shell.elf`）：
 
 ```bash
-pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x8000019a
+pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x8020019a
 ```
 
 - `-f` 输出函数名，`-C` 还原 C++ 符号，`-i` 展开内联帧。

@@ -29,12 +29,12 @@ inline constexpr std::size_t CACHE_LINE_SIZE = 64;
 
 // The current hart's dense index, 0..MAX_HARTS-1.
 //
-// _entry (start.S) assigns it before any C++ code runs: hart 0 is the boot hart
-// and keeps 0, every other hart takes the next value from an atomic
-// arrival-order counter. The hardware hartid is not this index -- firmware is
-// allowed to hand out sparse or large hartids -- so a hart that needs the
-// hardware id records it via hart::init() in kmain(). cpuid() is what indexes
-// PerHart<T> and what spinlocks store as their owner.
+// `_entry` assigns 0 to the coldboot hart and `_secondary_entry` receives the
+// dense cpuid (1..N-1) assigned by kmain() via SBI HSM `hart_start()` opaque.
+// The hardware hartid is not this index -- firmware is allowed to hand out
+// sparse or large hartids -- so a hart that needs the hardware id records it
+// via hart::init() during boot. cpuid() is what indexes PerHart<T> and what
+// spinlocks store as their owner.
 [[nodiscard]] uint64_t cpuid() noexcept;
 
 namespace hart {

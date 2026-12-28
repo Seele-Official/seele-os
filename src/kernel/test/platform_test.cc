@@ -6,6 +6,8 @@
 #include "linker.h"
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/sbi.h"
+#include "arch/timer.h"
 #include "arch/trap.h"
 #include "boot/stack.h"
 #include "dev/char_device.h"
@@ -29,6 +31,7 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     KTEST_EXPECT(!info.memory().usable().empty());
     KTEST_EXPECT(!info.memory().reserved().empty());
     const auto no_map = info.memory().no_map();
+    KTEST_EXPECT(!no_map.empty());
     for(size_t i = 0; i < no_map.size(); ++i) {
         if(i > 0) {
             const Paddr prev_end = range_end(no_map[i - 1].base, no_map[i - 1].size);
@@ -48,6 +51,7 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     KTEST_EXPECT(info.harts().size() <= boot::STACK_COUNT);
     KTEST_EXPECT(boot::pool_size(info.harts().size()) <= linker::BOOT_STACK.size());
     KTEST_EXPECT(info.timebase_frequency() > 0);
+    KTEST_EXPECT_EQ(timer::using_sstc(), info.has_sstc());
     KTEST_EXPECT(console::attached());
     KTEST_EXPECT(dev::active_char() != nullptr);
     KTEST_EXPECT(dev::can_poweroff());
@@ -82,6 +86,17 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     KTEST_EXPECT(found_console_sink);
     KTEST_EXPECT(found_char_device);
     KTEST_EXPECT(found_power_device);
+}
+
+KTEST_CASE(platform, sbi_interface) {
+    const sbi::SpecVersion ver = sbi::spec_version();
+    KTEST_EXPECT(ver.major > 0 || ver.minor >= 2);
+    KTEST_EXPECT(sbi::probe_extension(sbi::EID_BASE));
+    KTEST_EXPECT(sbi::probe_extension(sbi::EID_HSM));
+    KTEST_EXPECT(sbi::probe_extension(sbi::EID_TIME));
+    KTEST_EXPECT(sbi::probe_extension(sbi::EID_SRST));
+    KTEST_EXPECT(sbi::probe_extension(sbi::EID_DBCN));
+    KTEST_EXPECT(!sbi::probe_extension(0xdeadbeefull));
 }
 
 KTEST_CASE(platform, char_device_blocking_write) {

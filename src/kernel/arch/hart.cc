@@ -9,11 +9,11 @@ namespace {
 
 // Per-hart firmware hardware hartid, indexed by dense cpuid().
 //
-// _entry hands out cpuid 0 to the boot hart and 1, 2, ... to the secondaries in
-// arrival order, so cpuid() is always in [0, MAX_HARTS) and never the sparse
-// hardware hartid. The entry stub parks a hart that finds no stack slot, which
-// keeps PerHart<T> indexing in bounds even when the machine has more harts than
-// the pool.
+// `_entry` assigns cpuid 0 to the coldboot hart and `_secondary_entry` takes
+// dense cpuid 1, 2, ... from SBI HSM `hart_start()` opaque, so cpuid() is
+// always in [0, MAX_HARTS) and never the sparse hardware hartid. The secondary
+// entry stub parks any out-of-range cpuid, keeping PerHart<T> indexing in
+// bounds.
 constinit PerHart<uint64_t> g_hartids{};
 
 }  // namespace

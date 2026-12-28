@@ -47,7 +47,7 @@ endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_ASM_FLAGS_RELEASE "-O2")
 
-# RV64GC = IMAFD + C, plus Zicsr/Zifencei for M-mode CSR access and the
+# RV64GC = IMAFD + C, plus Zicsr/Zifencei for CSR access and the
 # standard F/D floating-point registers. The ABI is lp64d (hardware double).
 set(SEELE_RISCV_ARCH   "rv64gc"  CACHE STRING "RISC-V ISA string")
 set(SEELE_RISCV_ABI    "lp64d"   CACHE STRING "RISC-V ABI")

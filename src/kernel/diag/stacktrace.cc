@@ -92,15 +92,15 @@ void debug::print_stacktrace() noexcept {
         const link frame = read_link(fp);
         if(frame.ra == 0) {
             // No return address: the outermost caller was entered without one
-            // (start.S reaches start() with a tail jump).
+            // (start.S clears ra/s0 and tail-jumps into boot_entry/secondary_entry).
             return;
         }
 
         console::println_emergency("  #{} {:#018x}", depth, frame.ra);
 
         // The stack grows down, so a caller's frame pointer is strictly above
-        // the current one. Anything else is the end of the chain: _entry never
-        // set s0, so the outermost saved s0 is 0.
+        // the current one. Anything else is the end of the chain: start.S
+        // clears s0, so the outermost saved s0 is 0.
         if(frame.fp <= fp) {
             return;
         }

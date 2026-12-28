@@ -1,11 +1,7 @@
 #pragma once
 
-// Stateless 16550 UART register definitions and polled I/O helper shared by
-// the early boot console (platform/early_console.cc) and the formal UART
+// Private 16550 UART register definitions and polled I/O helper for the UART
 // driver (drivers/uart/ns16550.cc).
-//
-// Lives in `platform/` so both layers share one hardware-register definition
-// while keeping `platform/` strictly below `drivers/`.
 
 #include <cstdint>
 #include <optional>
@@ -13,7 +9,7 @@
 #include "mm/addr.h"
 #include "platform/mmio.h"
 
-namespace platform::ns16550 {
+namespace drivers::uart::ns16550 {
 
 // Target line rate (-DSEELE_UART_BAUD).
 #ifndef SEELE_UART_BAUD
@@ -135,4 +131,4 @@ private:
     uint32_t m_width = 1;
 };
 
-}  // namespace platform::ns16550
+}  // namespace drivers::uart::ns16550

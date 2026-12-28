@@ -8,7 +8,8 @@
 //   claim/complete 0x200000 + 0x1000 * context    word 1
 //
 // Sources are numbered 1..riscv,ndev; source 0 means "no interrupt" in a claim.
-// Currently programs only the boot hart's S-mode context (QEMU virt context 1).
+// Resolves and programs the boot hart's S-mode context dynamically from the
+// PLIC node's `interrupts-extended` property.
 
 #include "drivers/irq/plic.h"
 
@@ -21,6 +22,7 @@
 #include "drivers/registry.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
+#include "platform/platform.h"
 #include "util/interface.h"
 
 namespace drivers::irq {
@@ -37,14 +39,13 @@ constexpr uint64_t ENABLE_CONTEXT_STRIDE = 0x80;
 constexpr uint64_t CONTEXT_BASE = 0x200000;
 constexpr uint64_t CONTEXT_STRIDE = 0x1000;
 
-// The enable window is 0x80 bytes (32 words of 32 bits), capping sources at 1024.
-constexpr uint32_t MAX_SOURCES = 1024;
+// The enable window is 0x80 bytes (32 words of 32 bits, source IDs 0..1023
+// with bit 0 reserved for "no interrupt"), capping valid sources at 1023.
+constexpr uint32_t MAX_SOURCES = 1023;
 
-// QEMU virt lists hart 0 as (M-mode context 0, S-mode context 1).
-constexpr uint32_t BOOT_HART_S_CONTEXT = 1;
-
-// Enough of the window to reach the boot hart's threshold and claim registers.
-constexpr uint64_t MIN_REGION_SIZE = CONTEXT_BASE + (BOOT_HART_S_CONTEXT + 1) * CONTEXT_STRIDE;
+// Upper bounds preventing uint64_t overflow when computing context window offsets.
+constexpr uint64_t MAX_CONTEXTS = (UINT64_MAX - CONTEXT_BASE) / CONTEXT_STRIDE;
+constexpr uint64_t MAX_ENABLE_CONTEXTS = (UINT64_MAX - ENABLE_BASE) / ENABLE_CONTEXT_STRIDE;
 
 class Plic final : public Implements<trap::ExternalController> {
 public:
@@ -56,8 +57,8 @@ public:
 
     void init() noexcept {
         // Start from a context with nothing enabled so firmware leftovers cannot
-        // fire unhandled interrupts.
-        const uint32_t words = (m_sources + 31) / 32;
+        // fire unhandled interrupts. Sources 1..m_sources occupy words 0..m_sources/32.
+        const uint32_t words = (m_sources / 32) + 1;
         for(uint32_t word = 0; word < words; ++word) {
             m_region.write<uint32_t>(ENABLE_BASE + m_context * ENABLE_CONTEXT_STRIDE + word * 4, 0);
         }
@@ -145,7 +146,7 @@ drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
     }
 
     const auto region = mmio::map(device);
-    if(!region || region->size() < MIN_REGION_SIZE) {
+    if(!region) {
         return drivers::probe_result::failed();
     }
 
@@ -154,7 +155,22 @@ drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
         return drivers::probe_result::failed();
     }
 
-    auto* self = ::new (priv) Plic{*region, *sources, BOOT_HART_S_CONTEXT};
+    const std::optional<uint32_t> context = device.plic_s_context(platform::info().boot_hartid());
+    if(!context.has_value()) {
+        return drivers::probe_result::failed();
+    }
+
+    const uint64_t ctx = *context;
+    if(ctx >= MAX_CONTEXTS || ctx >= MAX_ENABLE_CONTEXTS) {
+        return drivers::probe_result::failed();
+    }
+    const uint64_t required_size = CONTEXT_BASE + (ctx + 1) * CONTEXT_STRIDE;
+    const uint64_t required_enable = ENABLE_BASE + (ctx + 1) * ENABLE_CONTEXT_STRIDE;
+    if(region->size() < required_size || region->size() < required_enable) {
+        return drivers::probe_result::failed();
+    }
+
+    auto* self = ::new (priv) Plic{*region, *sources, *context};
     self->init();
 
     LOG_DEBUG("plic: {} sources on S-mode context {}", self->source_count(), self->context());

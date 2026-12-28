@@ -3,10 +3,10 @@
 // Platform boot discovery: physical memory map, CPU topology, timebase, early
 // console bring-up, and device enumeration.
 //
-// `platform::init()` is the single boot-time entry point that consumes the
-// firmware DTB: it owns the kernel-lifetime `fdt::Tree`, attaches the early
-// output console (platform/early_console.h), enumerates devices
-// (platform/device.h), and populates the read-only `platform::Info`.
+// `platform::init()` is the single boot-time entry point that wires up early
+// OpenSBI console/power backends, consumes the firmware DTB into the
+// kernel-lifetime `fdt::Tree`, enumerates devices (platform/device.h), and
+// populates the read-only `platform::Info`.
 //
 // Borrowed `std::string_view` values inside `Info` point into the DTB blob.
 // They remain valid for the kernel's lifetime because `init()` records the DTB
@@ -95,6 +95,10 @@ public:
         return m_timebase_frequency;
     }
 
+    [[nodiscard]] constexpr bool has_sstc() const noexcept {
+        return m_has_sstc;
+    }
+
     [[nodiscard]] constexpr std::string_view cmdline() const noexcept {
         return m_cmdline;
     }
@@ -108,14 +112,14 @@ private:
 
     uint64_t m_boot_hartid = 0;
     uint64_t m_timebase_frequency = 0;
+    bool m_has_sstc = false;
     std::string_view m_cmdline;
 };
 
 // Initialize the platform layer on the boot hart, before phymem/vm/drivers:
-//   1. Bind the DTB blob into static kernel-lifetime storage.
-//   2. Best-effort attach the early output console (no log/assert/alloc).
-//   3. Assert the DTB is valid.
-//   4. Enumerate platform devices and populate `platform::Info`.
+//   1. Best-effort attach SBI DBCN early console and SBI SRST power device.
+//   2. Bind the DTB blob into static kernel-lifetime storage and validate it.
+//   3. Enumerate platform devices and populate `platform::Info`.
 [[nodiscard]] const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
 
 // Read-only view of the discovered platform topology (valid after `init()`).

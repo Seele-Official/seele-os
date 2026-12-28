@@ -17,7 +17,8 @@ using PageTable = PageTableEntry[PGSIZE / sizeof(PageTableEntry)];
 
 // PTE flag bits. A leaf entry (one with any of R/W/X set) needs at least one of
 // R/W/X, W implies R, and hardware or software sets A/D. Sv39 can update A/D in
-// hardware (menvcfg.ADUE), so a mapper may pass them explicitly instead.
+// hardware when Svadu is enabled by firmware (OpenSBI), so a mapper may pass
+// them explicitly instead.
 //
 //   V[0]  valid: the entry is present
 //   R[1]  readable
@@ -82,17 +83,6 @@ namespace registers {
 #define CSR(name) constexpr csr_register<StaticString{#name}> name
 #define GPR(name) constexpr gpr_register<StaticString{#name}> name
 
-// M-mode CSRs, programmed by start() before it mrets into S-mode.
-CSR(mstatus);
-CSR(medeleg);
-CSR(mideleg);
-CSR(mepc);
-CSR(mcounteren);
-CSR(menvcfg);
-
-CSR(pmpcfg0);
-CSR(pmpaddr0);
-
 // S-mode CSRs.
 CSR(sstatus);
 CSR(satp);
@@ -130,17 +120,6 @@ GPR(tp);
 // below and ordinary integer arithmetic.
 namespace csr {
 
-namespace mstatus {
-// FS[14:13]: 00 = Off, 01 = Initial, 10 = Clean, 11 = Dirty. Any F/D
-// instruction traps while FS is Off, even if the hart implements F/D.
-constexpr uint64_t FS_MASK = 0b11ull << 13;
-constexpr uint64_t FS_INITIAL = 0b01ull << 13;
-
-// MPP[12:11]: the privilege mode mret returns to. 00 = U, 01 = S, 11 = M.
-constexpr uint64_t MPP_MASK = 0b11ull << 11;
-constexpr uint64_t MPP_S = 0b01ull << 11;
-}  // namespace mstatus
-
 namespace sstatus {
 // SIE[1]: global interrupt enable for S-mode. While it is clear no S-mode
 // interrupt is taken; the sources stay pending rather than being dropped.
@@ -156,6 +135,11 @@ constexpr uint64_t SPIE = 0b1ull << 5;
 // A handler that means to resume in S-mode must therefore preserve and restore
 // the bit itself.
 constexpr uint64_t SPP = 0b1ull << 8;
+
+// FS[14:13]: 00 = Off, 01 = Initial, 10 = Clean, 11 = Dirty. Any F/D
+// instruction traps while FS is Off, even if the hart implements F/D.
+constexpr uint64_t FS_MASK = 0b11ull << 13;
+constexpr uint64_t FS_INITIAL = 0b01ull << 13;
 }  // namespace sstatus
 
 namespace stvec {
@@ -169,58 +153,6 @@ constexpr uint64_t MODE_MASK = 0b11ull;
 constexpr uint64_t MODE_DIRECT = 0b00ull;
 constexpr uint64_t MODE_VECTORED = 0b01ull;
 }  // namespace stvec
-
-namespace pmpcfg {
-// The low byte of pmpcfg0 describes PMP entry 0.
-//
-// R[0]: readable.
-constexpr uint64_t R = 0b1ull << 0;
-
-// W[1]: writable.
-constexpr uint64_t W = 0b1ull << 1;
-
-// X[2]: executable.
-constexpr uint64_t X = 0b1ull << 2;
-
-// A[4:3]: address-matching mode: 0 = Off, 1 = TOR (top of range), 2 = NA4,
-// 3 = NAPOT.
-constexpr uint64_t A_TOR = 0b01ull << 3;
-
-// RWX_TOR: entry 0 with R|W|X and A = TOR (0x0f).
-constexpr uint64_t RWX_TOR = R | W | X | A_TOR;
-}  // namespace pmpcfg
-
-namespace mcounteren {
-// mcounteren gates counter reads from S-mode (and, through scounteren, from
-// U-mode). When one of these bits is clear, reading the matching counter in
-// S-mode raises an illegal-instruction exception instead of returning a value.
-//
-// CY[0]: the cycle counter.
-constexpr uint64_t CY = 0b1ull << 0;
-
-// TM[1]: the time counter.
-constexpr uint64_t TM = 0b1ull << 1;
-
-// IR[2]: the instret counter.
-constexpr uint64_t IR = 0b1ull << 2;
-
-// HPMn[n], n in [3, 31]: hpmcountern.
-constexpr uint64_t HPM_MASK = 0xfffffff8ull;
-
-// ALL: every counter bit above. Bits for counters the hart does not implement
-// are WARL and simply read back as zero.
-constexpr uint64_t ALL = CY | TM | IR | HPM_MASK;
-}  // namespace mcounteren
-
-namespace menvcfg {
-// ADUE[61]: controls whether hardware updating of PTE A/D bits is enabled for
-// S-mode and G-stage address translations (Svadu).
-constexpr uint64_t ADUE = 0b1ull << 61;
-
-// STCE[63]: enables the Sstc extension, which lets S-mode program stimecmp
-// and take timer interrupts directly instead of trapping to M-mode.
-constexpr uint64_t STCE = 0b1ull << 63;
-}  // namespace menvcfg
 
 namespace sie {
 // Per-source interrupt enables for interrupts delegated to S-mode; sstatus.SIE
@@ -331,7 +263,7 @@ constexpr void csrc(csr_register<R>, uint64_t mask) noexcept {
 
 // The read-modify-write forms also return the value the CSR held before the
 // instruction ran. Prefer them over a csrr+csrw round trip for fields the
-// hardware also updates (mstatus.FS turns Dirty on the first FP instruction,
+// hardware also updates (sstatus.FS turns Dirty on the first FP instruction,
 // for example), because the read-modify-write happens inside a single CSR
 // instruction.
 template <auto R>
@@ -436,12 +368,10 @@ inline void sfence_vma(uint64_t va) noexcept {
 
 #endif  // __riscv
 
-// mret and sret are deliberately not wrapped as functions. They do not return
-// in the C sense: the instruction after them runs in the target privilege mode
-// with whatever GPRs the handoff left behind. An out-of-line wrapper would
-// clobber the argument registers it should hand over, and an inline one would
-// hide the fact that the caller must not let the compiler emit a normal
-// epilogue. The mret sequence belongs next to the code that sets mepc and
-// mstatus.MPP, with an explicit ABI handoff; see enter_s_mode() in start.cc.
+// sret is deliberately not wrapped as a function. It does not return in the C
+// sense: the instruction after it runs in the target privilege mode with
+// whatever GPRs the trap frame restored. An out-of-line wrapper would clobber
+// the registers it should restore, and an inline one would hide the fact that
+// the caller must not emit a normal epilogue. sret stays in tvec.S.
 
 }  // namespace riscv

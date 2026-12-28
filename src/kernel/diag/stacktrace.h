@@ -28,14 +28,14 @@ constexpr std::size_t STACKTRACE_MAX_DEPTH = 32;
 
 // Print the call stack of the caller, innermost first:
 //
-//   #0 0x00000000800012a4
-//   #1 0x0000000080000f10
+//   #0 0x00000000802012a4
+//   #1 0x0000000080200f10
 //
 // Frame #0 is the return address inside print_stacktrace()'s caller, so
 // print_stacktrace() itself never shows up. The addresses are link-time
 // addresses; symbolize them on the host with
 //
-//   riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x800012a4
+//   riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x802012a4
 //
 // Never allocates and never takes locks: prints directly through
 // console::println_emergency(), so it is safe from panic(), traps, and code

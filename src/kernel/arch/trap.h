@@ -101,10 +101,10 @@ void init_hart() noexcept;
 // (ExternalHandler) via a small linear table (SEELE_MAX_IRQ_HANDLERS).
 //
 // Both objects live in driver private storage for kernel lifetime and are
-// registered once on the boot hart before kmain()'s `g_started` release
-// publishes them to secondaries (no runtime registration or locking). Handlers
-// run on the trap path with interrupts disabled and must clear their pending
-// device condition before returning.
+// registered once on the boot hart before SBI HSM `hart_start()` launches
+// secondaries (no runtime registration or locking). Handlers run on the trap
+// path with interrupts disabled and must clear their pending device condition
+// before returning.
 class ExternalHandler {
 public:
     virtual void handle(uint32_t irq) noexcept = 0;

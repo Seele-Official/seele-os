@@ -13,9 +13,14 @@ export function qemuBinary(): string {
     return process.env.SEELE_QEMU ?? 'qemu-system-riscv64';
 }
 
+/** Override with SEELE_BIOS=/path/to/firmware if needed; 'default' uses QEMU's bundled OpenSBI. */
+export function biosOption(): string {
+    return process.env.SEELE_BIOS ?? 'default';
+}
+
 export function qemuArgs({ harts, paths, append }: QemuCommand): string[] {
     const args = [
-        ['-machine', 'virt', '-bios', 'none', '-m', '128M', '-smp', `${harts}`],
+        ['-machine', 'virt', '-bios', biosOption(), '-m', '128M', '-smp', `${harts}`],
         ['-kernel', paths.kernelElf],
         ['-nographic', '-display', 'none', '-serial', 'stdio', '-monitor', 'none'],
         ['-global', 'virtio-mmio.force-legacy=false'],

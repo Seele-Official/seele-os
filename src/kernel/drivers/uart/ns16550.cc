@@ -12,7 +12,7 @@
 //     `dev::CharDevice` callers directly under `m_lock` (`m_lock -> scheduler
 //     lock`).
 //
-// Uses the shared stateless 16550 port helper (platform/ns16550_hw.h) for
+// Uses the driver-private 16550 port helper (drivers/uart/ns16550_hw.h) for
 // register I/O and setup.
 
 #include "drivers/uart/ns16550.h"
@@ -36,9 +36,9 @@
 #include "diag/console_sink.h"
 #include "diag/panic.h"
 #include "drivers/registry.h"
+#include "drivers/uart/ns16550_hw.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
-#include "platform/ns16550_hw.h"
 #include "sched/schedule.h"
 #include "sched/sleep_mode.h"
 #include "uapi/syscall.h"
@@ -48,7 +48,7 @@
 namespace drivers::uart {
 namespace {
 
-using namespace platform::ns16550;
+using namespace drivers::uart::ns16550;
 
 constexpr const char* MATCH[] = {"ns16550a", "ns16550", nullptr};
 
@@ -134,8 +134,9 @@ public:
         sched::might_sleep();
         const proc::Thread* const self = sched::current();
 
-        // UART IRQ is routed to hart 0 and wake() does not send cross-hart IPIs
-        // yet, so keep the reader on hart 0 for immediate interrupt wakeup.
+        // UART IRQ is routed to the boot hart (cpuid 0) and wake() does not
+        // send cross-hart IPIs yet, so keep the reader on cpuid 0 for immediate
+        // interrupt wakeup.
         SEELE_ASSERT(cpuid() == 0, "uart: read() must run on the hart that services the UART");
 
         if(buffer.empty()) {
