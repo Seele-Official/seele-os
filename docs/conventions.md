@@ -1,8 +1,8 @@
 # 代码与文档约定
 
-本文约定命名、C++ 规范边界、注释、文档与提交前检查。改动已有代码时保持与相邻模块一致，不为统一风格扩大范围。
+本文约定 C++ 与 TypeScript 规范、注释、文档与提交前检查。改动已有代码时保持与相邻模块一致，不为统一风格扩大范围。
 
-## 命名与类型形态
+## C++ 命名与类型形态
 
 - **类型按形态分大小写**：
     - `snake_case`：纯数据聚合（无用户声明构造函数、无成员函数、无虚函数，仅 public 数据成员）。
@@ -23,6 +23,17 @@
 - **静态存储优先与显式所有权**：内核生命周期对象优先使用静态存储或静态 arena（placement new），避免为永久对象分配堆页；裸指针不隐含所有权，动态资源优先由 [UniquePtr](../src/util/unique_ptr.h)、[UniqueResource](../src/util/unique_resource.h) 或 [RefPtr](../src/util/ref_ptr.h) 持有并明确释放者与生命周期。
 - **锁与并发**：锁优先使用 RAII（`Spinlock` + `LockGuard`），局部关中断区间使用 `IntrGuard`，避免手写配对的 `sstatus.SIE` 开关；锁序与睡眠/调度前提（如禁止持自旋锁睡眠或调度）见 [系统架构](architecture.md) 与 [schedule.h](../src/kernel/sched/schedule.h)。`std::atomic` 显式指定内存序并说明同步意图。
 - **强类型地址与段约束**：物理/虚拟地址统一使用 `Paddr`/`Vaddr`，经由 [addr.h](../src/kernel/mm/addr.h) 与 [vm.h](../src/kernel/mm/vm.h) 边界函数转换，不以裸整数替代。
+
+## TypeScript 规范
+
+适用于 [tools/](../tools/) 下的宿主工具脚本。默认遵循 [Google TypeScript Style Guide](https://google.github.io/styleguide/tsguide.html)（标识符采用 `camelCase`/`PascalCase`/`UPPER_SNAKE_CASE`，文件名沿用 `snake_case`），并结合 _Effective TypeScript_ 的类型设计原则补充以下约束：
+
+- **异常优先，禁用 Go 式错误返回**：失败路径一律抛出 `Error`（保留 `cause` 上下文），由顶层 CLI 统一捕获并设置退出码。不用返回 `undefined`/`null` 或 `{ ok, error }` 包装来表达失败。
+- **把 optional 与 `undefined` 限制在边界**：`?` 与 `T | undefined` 仅限外部输入边界（CLI 选项、JSON 配置、外部 API）以及语义上“查无此项”的查询结果。内部函数签名、领域模型与中间数据结构不向下透传可选值，也不主动引入 `null` 混用。
+- **Parse, don't validate**：外部输入在入口处经 `zod` 一次性解析，并补齐默认值或派生字段为确定类型。解析通过后由类型系统兜底，内部逻辑不再重复校验或防御性判空。
+- **用可辨识联合替代可选字段包**：仅在特定模式下存在的字段必须建模为带字面量标签的 Discriminated Union，并在分支中保持穷尽检查。禁止将互斥字段平铺为同一对象的多个可选属性。
+- **避免无意义判空与不安全断言**：避免平行数组按索引互查触发 `noUncheckedIndexedAccess` 的防御性判空，应通过迭代器遍历或将关联数据封装在同一对象中。禁止使用 `any` 及无依据的 `as` / `!` 断言，未知边界输入统一用 `unknown` 收窄。
+- **Node 原生 TS 与模块约束**：遵循 [tsconfig.json](../tsconfig.json) 的 `erasableSyntaxOnly` 与 `verbatimModuleSyntax`，不使用 `enum`、`namespace` 与参数属性。类型导入显式写 `import type`，相对导入保留 `.ts` 后缀，资源清理优先使用 `using` / `await using`。
 
 ## 注释
 
@@ -50,5 +61,6 @@
 
 - **格式化**：统一运行 `pixi run format`（覆盖 C/C++、TS、Markdown、JSON、YAML 及基础文本）；未跟踪文件用 `pixi run pre-commit run --files <files>`。
 - **代码变更**：至少运行 `pixi run build` 与 `pixi run test`（或针对性的 `test-host`/`test-kernel`），涉及 shell 或启动路径时在 QEMU 中交互验证；涉及 ABI/libc/运行时时补跑 Debug 构建并核对 `nm -u`，涉及布局时新增/更新 `static_assert` 并跑 Debug 构建，涉及多 hart 共享状态或锁时跑 4 hart `test-kernel` 或 `pixi run qemu 4`（步骤见 [构建、测试与调试](build.md)）。
+- **TypeScript 工具变更**：运行 `pixi run tsc` 做类型检查并执行 `pixi run test-tools`。
 - **纯文档变更**：对照 [pixi.toml](../pixi.toml) 核对引用的任务与参数，核对默认值、路径与相对链接是否存在及格式化结果，不必机械重编译内核。
 - **说明变更与边界**：提交/交接时明确写出改动、已执行的验证及未覆盖路径，不把“编译通过”当作功能验证。
