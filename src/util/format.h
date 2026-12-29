@@ -43,6 +43,8 @@
 #include <type_traits>
 #include <variant>
 
+#include "util/ascii.h"
+
 // Type-erased non-owning output destination for vformat_to() / format_to().
 //
 // Implementations accept contiguous byte chunks in write() and must not depend
@@ -228,20 +230,14 @@ struct format_spec {
     }
 
     // Optional positive width in [1, 255].
-    if(i < body.size() && body[i] >= '1' && body[i] <= '9') {
-        unsigned width = 0;
-        size_t width_digits = 0;
-        while(i < body.size() && body[i] >= '0' && body[i] <= '9') {
-            width = width * 10 + static_cast<unsigned>(body[i] - '0');
-            if(++width_digits > 3) {
-                return std::nullopt;
-            }
-            ++i;
-        }
-        if(width > 255) {
+    if(i < body.size() && ascii::is_digit(body[i]) && body[i] != '0') {
+        const auto parsed =
+            ascii::parse_int_prefix<uint8_t>(std::string_view{body.data() + i, body.size() - i});
+        if(!parsed) {
             return std::nullopt;
         }
-        spec.width = static_cast<uint8_t>(width);
+        spec.width = parsed->value;
+        i += parsed->consumed;
     }
 
     // Optional presentation type.

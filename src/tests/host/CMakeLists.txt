@@ -18,6 +18,7 @@ add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/mm/buddy.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/proc/elf_format.cc"
     addr_test.cc
+    ascii_test.cc
     block_device_test.cc
     buddy_test.cc
     elf_test.cc

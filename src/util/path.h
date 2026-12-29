@@ -23,6 +23,7 @@
 #include <string>
 #endif
 
+#include "util/ascii.h"
 #include "util/assert.h"
 #include "util/fixed_string.h"
 #include "util/format.h"
@@ -37,25 +38,10 @@ enum class PathError : uint8_t {
 
 namespace path_detail {
 
-[[nodiscard]] constexpr char ascii_lower(char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
-
 [[nodiscard]] constexpr bool sv_equal(std::string_view a,
                                       std::string_view b,
                                       bool ignore_case) noexcept {
-    if(a.size() != b.size()) {
-        return false;
-    }
-    if(!ignore_case) {
-        return a == b;
-    }
-    for(std::size_t i = 0; i < a.size(); ++i) {
-        if(ascii_lower(a[i]) != ascii_lower(b[i])) {
-            return false;
-        }
-    }
-    return true;
+    return ignore_case ? ascii::iequals(a, b) : a == b;
 }
 
 [[nodiscard]] constexpr bool has_nul(std::string_view sv) noexcept {

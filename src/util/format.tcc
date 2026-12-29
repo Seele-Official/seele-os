@@ -8,6 +8,7 @@
 #include <type_traits>
 #include <variant>
 
+#include "util/ascii.h"
 #include "util/format.h"
 
 namespace format_detail {
@@ -132,16 +133,14 @@ inline constexpr void write_integer(uint64_t magnitude,
                                     const format_spec& spec,
                                     bool is_pointer,
                                     FormatSink& out) noexcept {
-    constexpr char LOWER_DIGITS[] = "0123456789abcdef";
-    constexpr char UPPER_DIGITS[] = "0123456789ABCDEF";
-    const char* digits = spec_uppercase(spec) ? UPPER_DIGITS : LOWER_DIGITS;
+    const bool uppercase = spec_uppercase(spec);
     const unsigned base = spec_base(spec);
     const uint64_t original_magnitude = magnitude;
 
     char text[MAX_DIGITS]{};
     size_t pos = MAX_DIGITS;
     do {
-        text[--pos] = digits[magnitude % base];
+        text[--pos] = ascii::to_digit(static_cast<uint8_t>(magnitude % base), uppercase);
         magnitude /= base;
     } while(magnitude != 0);
     const std::string_view digit_view{text + pos, MAX_DIGITS - pos};

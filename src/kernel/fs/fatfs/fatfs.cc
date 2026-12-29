@@ -12,6 +12,7 @@
 #include "diskio.h"
 // clang-format on
 
+#include "util/ascii.h"
 #include "util/unique_ptr.h"
 
 namespace fs {
@@ -158,7 +159,7 @@ Result<FatFs::FileState*> FatFs::open_fil(const char* path, uint8_t flags) noexc
 
 FixedString<PATH_MAX + 2> FatFs::fpath(uint8_t pdrv, std::string_view suffix) noexcept {
     FixedString<PATH_MAX + 2> out{};
-    (void)out.push_back(static_cast<char>('0' + pdrv));
+    (void)out.push_back(ascii::to_digit(pdrv));
     (void)out.push_back(':');
     SEELE_ASSERT(out.append(suffix), "FatFs: path exceeds FatPathBuf");
     return out;

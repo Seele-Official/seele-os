@@ -3,8 +3,9 @@
 // Header-only RISC-V ISA extension and PLIC interrupt-context helpers over
 // `fdt::Tree` / `fdt::Node`.
 //
-// Deliberately depends only on standard headers and `fdt/fdt.h` so host tests
-// can exercise these parsers directly without pulling in kernel headers.
+// Deliberately depends only on standard headers, `util/ascii.h`, and
+// `fdt/fdt.h` so host tests can exercise these parsers directly without
+// pulling in kernel headers.
 
 #include <cstddef>
 #include <cstdint>
@@ -12,42 +13,23 @@
 #include <string_view>
 
 #include "fdt/fdt.h"
+#include "util/ascii.h"
 
 namespace platform {
 namespace detail {
-
-[[nodiscard]] constexpr bool is_ascii_digit(char c) noexcept {
-    return c >= '0' && c <= '9';
-}
-
-[[nodiscard]] constexpr char ascii_to_lower(char c) noexcept {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
-}
-
-[[nodiscard]] constexpr bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
-    if(a.size() != b.size()) {
-        return false;
-    }
-    for(size_t i = 0; i < a.size(); ++i) {
-        if(ascii_to_lower(a[i]) != ascii_to_lower(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
 
 // Strip a trailing RISC-V ISA version suffix of the form `<major>p<minor>`
 // (e.g. `sstc1p0` -> `sstc`), while preserving digits that belong to an
 // extension name (e.g. `sv39` -> `sv39`).
 [[nodiscard]] constexpr std::string_view strip_isa_version(std::string_view token) noexcept {
     size_t i = token.size();
-    while(i > 0 && is_ascii_digit(token[i - 1])) {
+    while(i > 0 && ascii::is_digit(token[i - 1])) {
         --i;
     }
-    if(i < token.size() && i > 0 && ascii_to_lower(token[i - 1]) == 'p') {
+    if(i < token.size() && i > 0 && ascii::to_lower(token[i - 1]) == 'p') {
         const size_t p_pos = i - 1;
         size_t j = p_pos;
-        while(j > 0 && is_ascii_digit(token[j - 1])) {
+        while(j > 0 && ascii::is_digit(token[j - 1])) {
             --j;
         }
         if(j < p_pos && j > 0) {
@@ -86,7 +68,7 @@ namespace detail {
             ++pos;
         }
         const std::string_view token{isa.data() + start, pos - start};
-        if(detail::ascii_iequals(detail::strip_isa_version(token), ext)) {
+        if(ascii::iequals(detail::strip_isa_version(token), ext)) {
             return true;
         }
     }
@@ -102,7 +84,7 @@ namespace detail {
 
     if(const fdt::Property exts = cpu.property("riscv,isa-extensions")) {
         for(const std::string_view item: exts.strings()) {
-            if(detail::ascii_iequals(item, ext)) {
+            if(ascii::iequals(item, ext)) {
                 return true;
             }
         }

@@ -11,6 +11,7 @@
 #include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
+#include "util/ascii.h"
 
 namespace {
 
@@ -77,10 +78,6 @@ template <std::size_t N>
     }
 }
 
-[[nodiscard]] constexpr bool is_space(char c) noexcept {
-    return c == ' ' || c == '\t';
-}
-
 // Tokenize `input` by ASCII space/tab, extract optional `> <file>` output
 // redirection and trailing `&` background execution, and populate `out`.
 // Slices are built by hand rather than with `string_view::substr()` to avoid
@@ -93,14 +90,14 @@ template <std::size_t N>
 
     std::size_t pos = 0;
     while(pos < input.size()) {
-        while(pos < input.size() && is_space(input[pos])) {
+        while(pos < input.size() && ascii::is_blank(input[pos])) {
             ++pos;
         }
         if(pos >= input.size()) {
             break;
         }
         const std::size_t start = pos;
-        while(pos < input.size() && !is_space(input[pos])) {
+        while(pos < input.size() && !ascii::is_blank(input[pos])) {
             ++pos;
         }
         if(token_count >= MAX_TOKENS) {
@@ -163,24 +160,6 @@ template <std::size_t N>
     return true;
 }
 
-[[nodiscard]] std::optional<uint64_t> parse_uint64(std::string_view text) noexcept {
-    if(text.empty()) {
-        return std::nullopt;
-    }
-    uint64_t value = 0;
-    for(char c: text) {
-        if(c < '0' || c > '9') {
-            return std::nullopt;
-        }
-        const uint64_t digit = static_cast<uint64_t>(c - '0');
-        if(value > (UINT64_MAX - digit) / 10) {
-            return std::nullopt;
-        }
-        value = value * 10 + digit;
-    }
-    return value;
-}
-
 // Read and echo one input line; Ctrl-C cancels the current line without exiting.
 [[nodiscard]] bool read_line(input_line& line) noexcept {
     line.length = 0;
@@ -212,7 +191,7 @@ template <std::size_t N>
                 return false;
             }
             default: {
-                if(c >= ' ' && c <= '~' && line.length + 1 < LINE_CAPACITY) {
+                if(ascii::is_print(c) && line.length + 1 < LINE_CAPACITY) {
                     line.text[line.length++] = c;
                     write_char(c);
                 }
@@ -447,7 +426,7 @@ void run_kill(const parsed_command& cmd) noexcept {
         user::eprintln("usage: kill <pid>");
         return;
     }
-    const std::optional<uint64_t> pid = parse_uint64(cmd.args[1]);
+    const std::optional<uint64_t> pid = ascii::parse_int<uint64_t>(cmd.args[1]);
     if(!pid.has_value()) {
         user::eprintln("usage: kill <pid>");
         return;

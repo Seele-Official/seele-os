@@ -17,6 +17,7 @@
 #include "diag/panic.h"
 #include "platform/platform.h"
 #include "sched/schedule.h"
+#include "util/ascii.h"
 
 namespace ktest {
 namespace {
@@ -71,11 +72,11 @@ void wake_worker(size_t hart) noexcept {
     constexpr std::string_view PREFIX{"test="};
     size_t pos = 0;
     while(pos < cmdline.size()) {
-        while(pos < cmdline.size() && cmdline[pos] == ' ') {
+        while(pos < cmdline.size() && ascii::is_space(cmdline[pos])) {
             ++pos;
         }
         size_t end = pos;
-        while(end < cmdline.size() && cmdline[end] != ' ') {
+        while(end < cmdline.size() && !ascii::is_space(cmdline[end])) {
             ++end;
         }
         const std::string_view token{cmdline.data() + pos, end - pos};
