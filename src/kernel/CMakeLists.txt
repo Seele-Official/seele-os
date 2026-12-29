@@ -1,4 +1,5 @@
 include(KernelConfig)
+include(FatFs)
 
 # The `riscv64-unknown-elf-gcc` pixi package provides the compiler, binutils
 # and the freestanding libstdc++ headers. The kernel still provides its own
@@ -31,6 +32,8 @@ add_executable(kernel
     fdt/fdt.cc
     fs/chan.cc
     fs/devfs.cc
+    ${SEELE_FATFS_SOURCES}
+    fs/fatfs/fatfs.cc
     fs/memfs.cc
     fs/namespace.cc
     fs/open_file.cc
@@ -94,6 +97,7 @@ set_target_properties(kernel PROPERTIES
 target_include_directories(kernel PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src"
+    ${SEELE_FATFS_INCLUDE_DIRS}
 )
 
 # libstdc++ turns its own precondition checks on when _GLIBCXX_ASSERTIONS is

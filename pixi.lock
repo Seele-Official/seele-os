@@ -92,6 +92,7 @@ environments:
       - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/qemu-10.2.4-ha35fb5c_0.conda
       - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-gcc-16.2.0-ha35fb5c_0.conda
       - conda: https://prefix.dev/seele-official/seele-os-toolchain/linux-64/riscv64-unknown-elf-libstdcxx-16.2.0-hb0f4dca_0.conda
+      - conda_source: fatfs-src[4b09fd87] @ cmake/fatfs/recipe.yaml
   host:
     channels:
     - url: https://conda.anaconda.org/conda-forge/
@@ -140,6 +141,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/libstdcxx-devel_linux-64-16.2.0-h86e191b_110.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/sysroot_linux-64-2.28-h4ee821c_9.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
+      - conda_source: fatfs-src[4b09fd87] @ cmake/fatfs/recipe.yaml
 packages:
 - conda: https://conda.anaconda.org/conda-forge/linux-64/_openmp_mutex-4.5-20_gnu.conda
   build_number: 20
@@ -1485,3 +1487,7 @@ packages:
   run_exports: {}
   size: 533830
   timestamp: 1797857478354
+- conda_source: fatfs-src[4b09fd87] @ cmake/fatfs/recipe.yaml
+  variants:
+    target_platform: noarch
+  license: BSD-1-Clause

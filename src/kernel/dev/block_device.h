@@ -32,10 +32,6 @@ struct block_info {
     uint64_t block_count = 0;  // total logical blocks addressable as [0, block_count)
     bool read_only = false;
     bool supports_flush = false;
-
-    [[nodiscard]] constexpr uint64_t total_bytes() const noexcept {
-        return block_count * block_size;
-    }
 };
 
 // Non-owning block-device interface using NVI to enforce uniform argument checks.
@@ -63,6 +59,10 @@ public:
 
     [[nodiscard]] uint64_t block_count() const noexcept {
         return info().block_count;
+    }
+
+    [[nodiscard]] uint64_t total_bytes() const noexcept {
+        return block_count() * block_size();
     }
 
     [[nodiscard]] bool is_read_only() const noexcept {
@@ -94,6 +94,57 @@ protected:
     [[nodiscard]] virtual Result<void>
         do_write_blocks(uint64_t lba, std::span<const std::byte> data) noexcept = 0;
     [[nodiscard]] virtual Result<void> do_flush() noexcept = 0;
+};
+
+// Non-owning `BlockDevice` view over a contiguous LBA subrange
+// `[first_lba, first_lba + block_count)` of a parent `BlockDevice`.
+//
+// The caller must keep `parent` alive for the lifetime of this slice.
+class PartitionBlockDevice final : public BlockDevice {
+public:
+    // Construct a validated slice. Precondition: `block_count > 0` and
+    // `[first_lba, first_lba + block_count)` lies within `parent.block_count()`.
+    PartitionBlockDevice(BlockDevice& parent,
+                         uint64_t first_lba,
+                         uint64_t block_count,
+                         bool force_read_only = false) noexcept;
+
+    PartitionBlockDevice(const PartitionBlockDevice&) noexcept = default;
+    PartitionBlockDevice& operator= (const PartitionBlockDevice&) noexcept = default;
+    PartitionBlockDevice(PartitionBlockDevice&&) noexcept = default;
+    PartitionBlockDevice& operator= (PartitionBlockDevice&&) noexcept = default;
+    ~PartitionBlockDevice() noexcept = default;
+
+    // Checked factory returning `uapi::err::INVAL` if `block_count == 0` or the
+    // subrange exceeds `parent.block_count()`.
+    [[nodiscard]] static Result<PartitionBlockDevice> make(BlockDevice& parent,
+                                                           uint64_t first_lba,
+                                                           uint64_t block_count,
+                                                           bool force_read_only = false) noexcept;
+
+    [[nodiscard]] const block_info& info() const noexcept override {
+        return m_info;
+    }
+
+    [[nodiscard]] uint64_t first_lba() const noexcept {
+        return m_first_lba;
+    }
+
+    [[nodiscard]] BlockDevice& parent() const noexcept {
+        return *m_parent;
+    }
+
+protected:
+    [[nodiscard]] Result<void> do_read_blocks(uint64_t lba,
+                                              std::span<std::byte> out) noexcept override;
+    [[nodiscard]] Result<void> do_write_blocks(uint64_t lba,
+                                               std::span<const std::byte> data) noexcept override;
+    [[nodiscard]] Result<void> do_flush() noexcept override;
+
+private:
+    BlockDevice* m_parent = nullptr;
+    uint64_t m_first_lba = 0;
+    block_info m_info{};
 };
 
 struct block_entry {

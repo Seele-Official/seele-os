@@ -8,6 +8,7 @@ channels = ["conda-forge", "https://prefix.dev/seele-official/seele-os-toolchain
 channel-priority = "strict"
 platforms = ["linux-64"]
 requires-pixi = ">=0.84"
+preview = ["pixi-build"]
 
 [dependencies]
 clang-format = "==21.1.8"
@@ -24,6 +25,7 @@ riscv64-unknown-elf-libstdcxx = "==16.2.0"
 [feature.build-tools.dependencies]
 cmake = ">=3.28,<5"
 ninja = ">=1.11,<2"
+fatfs-src = { path = "cmake/fatfs/recipe.yaml" }
 
 [feature.host.dependencies]
 gxx_linux-64 = "==16.2.0"

@@ -1,0 +1,22 @@
+schema_version: 1
+
+package:
+    name: fatfs-src
+    version: '0.16.0'
+
+source:
+    url: https://github.com/zephyrproject-rtos/fatfs/archive/4f60a12c58c3de4246857ad87c40239ecd93349b.tar.gz
+    sha256: f78729df49629f6c71191784efd58a72a6a565f4e63c394cedf2d97f728b4bbd
+
+build:
+    noarch: generic
+    number: 0
+    script:
+        - mkdir -p "$PREFIX/share/fatfs/src" "$PREFIX/share/fatfs/include"
+        - cp ff.c option/ffunicode.c "$PREFIX/share/fatfs/src/"
+        - cp include/ff.h include/diskio.h "$PREFIX/share/fatfs/include/"
+
+about:
+    homepage: https://github.com/zephyrproject-rtos/fatfs
+    license: BSD-1-Clause
+    summary: Elm Chan's FatFs R0.16 source files packaged for seele-os

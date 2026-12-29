@@ -89,6 +89,18 @@ extern "C" void* memchr(const void* ptr, int value, size_t count) {
     return nullptr;
 }
 
+extern "C" char* strchr(const char* s, int value) {
+    const char target = static_cast<char>(value);
+    for(;; ++s) {
+        if(*s == target) {
+            return const_cast<char*>(s);
+        }
+        if(*s == '\0') {
+            return nullptr;
+        }
+    }
+}
+
 // Compiler-generated zero-initialisation of aggregates lowers to memset, so
 // the kernel needs this even though no source file calls it directly.
 extern "C" void* memset(void* dest, int value, size_t count) {

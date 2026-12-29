@@ -106,7 +106,15 @@ TEST(BlockDeviceTest, ReadOnlyNoFlushAndCustomBlockSize) {
 
     EXPECT_EQ(ro_disk.block_size(), 4096u);
     EXPECT_EQ(ro_disk.block_count(), 4u);
-    EXPECT_EQ(ro_disk.info().total_bytes(), 16384u);
+    EXPECT_EQ(ro_disk.total_bytes(), 16384u);
+
+    // Invalid/unaligned/out-of-bounds writes fail with INVAL before ROFS.
+    const auto mis_wr = ro_disk.write_blocks(0, std::span<const std::byte>{buf.data(), 512});
+    ASSERT_FALSE(mis_wr.has_value());
+    EXPECT_EQ(mis_wr.error(), uapi::err::INVAL);
+    const auto oob_wr = ro_disk.write_blocks(4, buf);
+    ASSERT_FALSE(oob_wr.has_value());
+    EXPECT_EQ(oob_wr.error(), uapi::err::INVAL);
 
     // Writing to a read-only device returns ROFS (including empty write).
     const auto wr = ro_disk.write_blocks(0, buf);
@@ -153,6 +161,69 @@ TEST(BlockDeviceTest, RegistryAssignsNamesAndEnforcesCapacity) {
 
     dev::reset_block_devices_for_test();
     EXPECT_TRUE(dev::block_devices().empty());
+}
+
+TEST(BlockDeviceTest, PartitionBlockDeviceSlicingBoundsReadOnlyAndFlush) {
+    RamBlockDevice disk{512, 256, false, true};
+
+    // Checked factory rejects empty, out-of-bounds, and overflowing ranges.
+    EXPECT_EQ(dev::PartitionBlockDevice::make(disk, 0, 0).error(), uapi::err::INVAL);
+    EXPECT_EQ(dev::PartitionBlockDevice::make(disk, 256, 1).error(), uapi::err::INVAL);
+    EXPECT_EQ(dev::PartitionBlockDevice::make(disk, 200, 57).error(), uapi::err::INVAL);
+    EXPECT_EQ(dev::PartitionBlockDevice::make(disk, UINT64_MAX, 1).error(), uapi::err::INVAL);
+
+    auto slice_a = dev::PartitionBlockDevice::make(disk, 16, 32);
+    auto slice_b = dev::PartitionBlockDevice::make(disk, 64, 48);
+    ASSERT_TRUE(slice_a.has_value());
+    ASSERT_TRUE(slice_b.has_value());
+    EXPECT_EQ(slice_a->first_lba(), 16u);
+    EXPECT_EQ(slice_a->block_count(), 32u);
+    EXPECT_EQ(slice_a->total_bytes(), 32u * 512u);
+    EXPECT_EQ(&slice_a->parent(), &disk);
+    EXPECT_FALSE(slice_a->is_read_only());
+    EXPECT_TRUE(slice_a->supports_flush());
+
+    std::array<std::byte, 512> pat_a{};
+    std::array<std::byte, 512> pat_b{};
+    pat_a.fill(std::byte{0xA5});
+    pat_b.fill(std::byte{0x5A});
+
+    ASSERT_TRUE(slice_a->write_blocks(0, pat_a).has_value());
+    ASSERT_TRUE(slice_b->write_blocks(1, pat_b).has_value());
+
+    // Verify local LBAs translated into the expected parent disk LBAs.
+    std::array<std::byte, 512> verify{};
+    ASSERT_TRUE(disk.read_blocks(16, verify).has_value());
+    EXPECT_EQ(verify, pat_a);
+    ASSERT_TRUE(disk.read_blocks(65, verify).has_value());
+    EXPECT_EQ(verify, pat_b);
+
+    // Out-of-bounds access relative to slice length fails with INVAL.
+    EXPECT_EQ(slice_a->read_blocks(32, verify).error(), uapi::err::INVAL);
+    EXPECT_EQ(slice_a->write_blocks(32, pat_a).error(), uapi::err::INVAL);
+
+    // Forced read-only override rejects writes with ROFS while allowing reads.
+    auto ro_slice = dev::PartitionBlockDevice::make(disk, 16, 32, true);
+    ASSERT_TRUE(ro_slice.has_value());
+    EXPECT_TRUE(ro_slice->is_read_only());
+    EXPECT_EQ(ro_slice->write_blocks(0, pat_b).error(), uapi::err::ROFS);
+    ASSERT_TRUE(ro_slice->read_blocks(0, verify).has_value());
+    EXPECT_EQ(verify, pat_a);
+
+    // Parent read-only status propagates even when force_read_only is false.
+    RamBlockDevice ro_parent{512, 64, true, false};
+    auto inherited_ro = dev::PartitionBlockDevice::make(ro_parent, 8, 16, false);
+    ASSERT_TRUE(inherited_ro.has_value());
+    EXPECT_TRUE(inherited_ro->is_read_only());
+    EXPECT_FALSE(inherited_ro->supports_flush());
+    EXPECT_EQ(inherited_ro->write_blocks(0, pat_a).error(), uapi::err::ROFS);
+    ASSERT_TRUE(inherited_ro->flush().has_value());
+    EXPECT_EQ(ro_parent.flush_calls, 0u);
+
+    // Flush forwards to the parent when supported.
+    const uint32_t flushes_before = disk.flush_calls;
+    ASSERT_TRUE(slice_a->flush().has_value());
+    EXPECT_EQ(disk.flush_calls, flushes_before + 1u);
 }
 
 }  // namespace

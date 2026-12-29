@@ -2,6 +2,7 @@ find_package(GTest CONFIG REQUIRED)
 find_path(LIBFDT_INCLUDE_DIR NAMES libfdt.h REQUIRED)
 find_library(LIBFDT_LIBRARY NAMES fdt REQUIRED)
 include(GoogleTest)
+include(FatFs)
 
 add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/dev/block_device.cc"
@@ -9,6 +10,8 @@ add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/chan.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/devfs.cc"
+    ${SEELE_FATFS_SOURCES}
+    "${PROJECT_SOURCE_DIR}/src/kernel/fs/fatfs/fatfs.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/memfs.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/namespace.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/open_file.cc"
@@ -18,6 +21,7 @@ add_executable(seele_host_tests
     block_device_test.cc
     buddy_test.cc
     elf_test.cc
+    fatfs_test.cc
     fdt_test.cc
     fixed_string_test.cc
     format_test.cc
@@ -43,6 +47,7 @@ set_target_properties(seele_host_tests PROPERTIES
 target_include_directories(seele_host_tests PRIVATE
     "${PROJECT_SOURCE_DIR}/src/kernel"
     "${PROJECT_SOURCE_DIR}/src"
+    ${SEELE_FATFS_INCLUDE_DIRS}
 )
 target_include_directories(seele_host_tests SYSTEM PRIVATE
     "${LIBFDT_INCLUDE_DIR}"
@@ -54,7 +59,7 @@ target_compile_definitions(seele_host_tests PRIVATE
     SEELE_LOG_LEVEL=0
 )
 target_compile_options(seele_host_tests PRIVATE
-    -freflection
+    $<$<COMPILE_LANGUAGE:CXX>:-freflection>
     -O1
     -g
     -fno-omit-frame-pointer

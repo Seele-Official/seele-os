@@ -1,11 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
 
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
 option(SEELE_HOST_TESTS "Build host-side unit tests with ASan and UBSan" OFF)
 
 if(SEELE_HOST_TESTS)
     project(seele_os_host_tests
         VERSION 0.1.0
-        LANGUAGES CXX
+        LANGUAGES C CXX
     )
 
     if(CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
@@ -13,6 +15,9 @@ if(SEELE_HOST_TESTS)
             "SEELE_HOST_TESTS builds native host tests; configure without the RISC-V toolchain file")
     endif()
 
+    set(CMAKE_C_STANDARD 11)
+    set(CMAKE_C_STANDARD_REQUIRED ON)
+    set(CMAKE_C_EXTENSIONS OFF)
     set(CMAKE_CXX_STANDARD 26)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
     set(CMAKE_CXX_EXTENSIONS OFF)
@@ -25,7 +30,7 @@ endif()
 
 project(seele_os
     VERSION 0.1.0
-    LANGUAGES CXX ASM
+    LANGUAGES C CXX ASM
 )
 
 if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
@@ -34,8 +39,9 @@ if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "riscv64")
         "  -DCMAKE_TOOLCHAIN_FILE=cmake/riscv64-unknown-elf.cmake")
 endif()
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -44,6 +50,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
+set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_ASM_FLAGS_RELEASE "-O2")
 
@@ -58,12 +65,12 @@ target_compile_options(seele_freestanding_options INTERFACE
     -march=${SEELE_RISCV_ARCH}
     -mabi=${SEELE_RISCV_ABI}
     -mcmodel=${SEELE_RISCV_CMODEL}
-    -freflection
+    $<$<COMPILE_LANGUAGE:CXX>:-freflection>
     -ffreestanding
-    -fno-exceptions
-    -fno-rtti
-    -fno-threadsafe-statics
-    -fno-use-cxa-atexit
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>
+    $<$<COMPILE_LANGUAGE:CXX>:-fno-use-cxa-atexit>
     -fno-stack-protector
     -fno-pic
     -fno-pie

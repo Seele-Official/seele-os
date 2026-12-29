@@ -33,7 +33,7 @@ KTEST_CASE(block, probe_and_disk_marker) {
     KTEST_ASSERT(blk != nullptr);
     KTEST_EXPECT_EQ(blk, dev::block_device(0));
     KTEST_EXPECT(blk->block_size() >= 512u);
-    KTEST_EXPECT_EQ(blk->info().total_bytes(), uint64_t{1024 * 1024});
+    KTEST_EXPECT_EQ(blk->total_bytes(), uint64_t{1024 * 1024});
     KTEST_EXPECT(!blk->is_read_only());
 
     bool found_virtio_bound = false;

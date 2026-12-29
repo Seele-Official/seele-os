@@ -99,7 +99,7 @@ void wire_device(Queryable& object) noexcept {
                          *name,
                          meta.block_count,
                          meta.block_size,
-                         meta.total_bytes() / 1024,
+                         blk->total_bytes() / 1024,
                          meta.read_only ? ", ro" : "",
                          meta.supports_flush ? ", flush" : "");
             } else {
