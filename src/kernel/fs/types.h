@@ -17,6 +17,8 @@
 #include "uapi/syscall.h"
 #include "util/enum.h"
 #include "util/fixed_string.h"
+#include "util/path.h"
+#include "util/result.h"
 
 namespace fs {
 
@@ -71,6 +73,25 @@ static_assert(std::is_standard_layout_v<FidToken>);
 
 using NameBuf = FixedString<NAME_MAX>;
 using PathBuf = FixedString<PATH_MAX>;
+
+// Map a generic `PathError` from `util/path.h` to the VFS errno boundary.
+[[nodiscard]] constexpr int64_t to_vfs_error(PathError err) noexcept {
+    switch(err) {
+        case PathError::Empty:
+        case PathError::EmbeddedNul:
+        case PathError::InvalidName: return uapi::err::INVAL;
+        case PathError::SegmentTooLong:
+        case PathError::PathTooLong: return uapi::err::NAMETOOLONG;
+    }
+    return uapi::err::INVAL;
+}
+
+// Resolve `input` lexically against absolute `base_abs` with VFS `NAME_MAX` /
+// `PATH_MAX` limits and errno mapping.
+[[nodiscard]] inline Result<BasicPath<PATH_MAX>> resolve_path(PathView base_abs,
+                                                              PathView input) noexcept {
+    return BasicPath<PATH_MAX>::resolve(base_abs, input, NAME_MAX).transform_error(to_vfs_error);
+}
 
 // Validate a single path component name (non-empty, bounded by NAME_MAX, not
 // "." or "..", and containing neither '/' nor '\0').

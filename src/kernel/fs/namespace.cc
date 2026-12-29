@@ -2,26 +2,16 @@
 
 #include <utility>
 
-#include "fs/path.h"
 #include "uapi/syscall.h"
 #include "util/assert.h"
+#include "util/path.h"
 
 namespace fs {
 
 namespace {
 
-[[nodiscard]] bool is_strict_subpath(std::string_view parent, std::string_view candidate) noexcept {
-    if(parent == "/") {
-        return candidate.size() > 1 && candidate[0] == '/';
-    }
-    if(candidate.size() <= parent.size() + 1) {
-        return false;
-    }
-    return candidate.starts_with(parent) && candidate[parent.size()] == '/';
-}
-
 inline void assert_abs_path(std::string_view path) noexcept {
-    SEELE_ASSERT(!path.empty() && path[0] == '/', "Namespace: expected absolute path");
+    SEELE_ASSERT(PathView{path}.is_absolute(), "Namespace: expected absolute path");
 }
 
 }  // namespace
@@ -34,19 +24,7 @@ Result<void> Namespace::walk_segments(OwnedFid& cur_fid,
                                       std::string_view raw_path,
                                       std::string_view match_mount_path,
                                       mount_hop* last_hop) const noexcept {
-    std::size_t i = 0;
-    while(i < raw_path.size()) {
-        while(i < raw_path.size() && raw_path[i] == '/') {
-            ++i;
-        }
-        const std::size_t start = i;
-        while(i < raw_path.size() && raw_path[i] != '/') {
-            ++i;
-        }
-        if(i == start) {
-            break;
-        }
-        const std::string_view seg{raw_path.data() + start, i - start};
+    for(std::string_view seg: PathView{raw_path}.segments()) {
         if(seg == ".") {
             continue;
         }
@@ -186,15 +164,16 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
                                                        std::string_view path,
                                                        bool force_from_root,
                                                        bool record_last_hop) const noexcept {
-    if(path.empty()) {
+    const PathView input_view{path};
+    if(input_view.empty()) {
         return std::unexpected(uapi::err::INVAL);
     }
 
     const bool from_root =
-        force_from_root || base == nullptr || path[0] == '/' || has_dotdot_component(path);
+        force_from_root || base == nullptr || input_view.is_absolute() || input_view.has_dotdot();
 
-    const std::string_view base_abs = (base != nullptr) ? base->path() : std::string_view{"/"};
-    const PathBuf norm = SEELE_TRY(normalize_path(base_abs, path));
+    const PathView base_abs = (base != nullptr) ? PathView{base->path()} : PathView{"/"};
+    const BasicPath<PATH_MAX> norm = SEELE_TRY(resolve_path(base_abs, input_view));
 
     const std::string_view match_path = record_last_hop ? norm.view() : std::string_view{};
 
@@ -231,7 +210,7 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
     return walk_state{
         .fid = std::move(cur_fid),
         .id = cur_qid,
-        .path = norm,
+        .path = norm.storage(),
         .last_hop = std::move(last_hop),
     };
 }
@@ -415,7 +394,7 @@ Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_p
                     if(&other_entry == top) {
                         continue;
                     }
-                    if(is_strict_subpath(mp_path, other_entry.mount_path.view())) {
+                    if(PathView{other_entry.mount_path}.is_strict_subpath_of(mp_path)) {
                         err = uapi::err::BUSY;
                         break;
                     }
@@ -482,31 +461,25 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
     if(!is_valid_open_mode(mode)) {
         return std::unexpected(uapi::err::INVAL);
     }
-    if(path.empty()) {
+    const PathView input_view{path};
+    if(input_view.empty()) {
         return std::unexpected(uapi::err::INVAL);
     }
 
     // For relative dotdot-free paths with a base `Chan`, split directly so
     // forward creation continues to work inside detached subtrees.
-    if(base != nullptr && path[0] != '/' && !has_dotdot_component(path)) {
-        SEELE_TRY_VOID(normalize_path(base->path(), path));
-        std::string_view trimmed = path;
-        while(trimmed.size() > 1 && trimmed.back() == '/') {
-            trimmed.remove_suffix(1);
-        }
-        const std::size_t slash = trimmed.rfind('/');
-        if(slash == std::string_view::npos) {
-            if(!is_valid_name(trimmed)) {
-                return std::unexpected(uapi::err::INVAL);
-            }
-            return base->create(trimmed, mode, perm);
-        }
-        const std::string_view parent_rel{trimmed.data(), slash};
-        const std::string_view name{trimmed.data() + slash + 1, trimmed.size() - slash - 1};
+    if(base != nullptr && input_view.is_relative() && !input_view.has_dotdot()) {
+        SEELE_TRY_VOID(resolve_path(base->path(), input_view));
+        const PathView trimmed = input_view.without_trailing_slashes();
+        const PathView parent_rel = trimmed.parent_path();
+        const std::string_view name = trimmed.filename();
         if(!is_valid_name(name)) {
             return std::unexpected(uapi::err::INVAL);
         }
-        walk_state parent = SEELE_TRY(walk_internal(base, parent_rel, false, false));
+        if(parent_rel.empty()) {
+            return base->create(name, mode, perm);
+        }
+        walk_state parent = SEELE_TRY(walk_internal(base, parent_rel.view(), false, false));
         if(!is_dir(parent.id)) {
             return std::unexpected(uapi::err::NOTDIR);
         }
@@ -515,15 +488,19 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
         return OpenFile::make(std::move(parent.fid), created_qid, mode);
     }
 
-    const std::string_view base_abs = (base != nullptr) ? base->path() : std::string_view{"/"};
-    const PathBuf norm = SEELE_TRY(normalize_path(base_abs, path));
-    const split_path parts = SEELE_TRY(split_parent_and_name(norm.view()));
-    walk_state parent = SEELE_TRY(walk_internal(nullptr, parts.parent, false, false));
+    const PathView base_abs = (base != nullptr) ? PathView{base->path()} : PathView{"/"};
+    const BasicPath<PATH_MAX> norm = SEELE_TRY(resolve_path(base_abs, input_view));
+    const std::string_view name = norm.filename();
+    if(name.empty()) {
+        return std::unexpected(uapi::err::INVAL);
+    }
+    SEELE_ASSERT(is_valid_name(name), "Namespace::create: invalid canonical component");
+    walk_state parent = SEELE_TRY(walk_internal(nullptr, norm.parent_path().view(), false, false));
     if(!is_dir(parent.id)) {
         return std::unexpected(uapi::err::NOTDIR);
     }
     const qid created_qid =
-        SEELE_TRY(parent.fid.fs()->create(parent.fid.token(), parts.name, mode, perm));
+        SEELE_TRY(parent.fid.fs()->create(parent.fid.token(), name, mode, perm));
     return OpenFile::make(std::move(parent.fid), created_qid, mode);
 }
 

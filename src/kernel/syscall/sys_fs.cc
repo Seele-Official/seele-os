@@ -12,7 +12,6 @@
 #include "fs/chan.h"
 #include "fs/namespace.h"
 #include "fs/open_file.h"
-#include "fs/path.h"
 #include "fs/types.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
@@ -20,6 +19,7 @@
 #include "syscall/uaccess.h"
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
+#include "util/path.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 
@@ -275,19 +275,22 @@ extern "C" int64_t sys_rename(uapi::UserPtr<const char> old_path,
         return uapi::err::NOENT;
     }
 
-    const fs::PathBuf old_norm =
-        SEELE_TRY_ERRNO(fs::normalize_path(ctx.cwd->path(), old_buf.view()));
-    const fs::PathBuf new_norm =
-        SEELE_TRY_ERRNO(fs::normalize_path(ctx.cwd->path(), new_buf.view()));
+    const BasicPath<fs::PATH_MAX> old_norm =
+        SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), old_buf.view()));
+    const BasicPath<fs::PATH_MAX> new_norm =
+        SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), new_buf.view()));
 
-    const fs::split_path old_parts = SEELE_TRY_ERRNO(fs::split_parent_and_name(old_norm.view()));
-    const fs::split_path new_parts = SEELE_TRY_ERRNO(fs::split_parent_and_name(new_norm.view()));
+    const std::string_view old_name = old_norm.filename();
+    const std::string_view new_name = new_norm.filename();
+    if(old_name.empty() || new_name.empty()) {
+        return uapi::err::INVAL;
+    }
 
-    if(old_parts.parent != new_parts.parent) {
+    if(old_norm.parent_path() != new_norm.parent_path()) {
         return uapi::err::XDEV;
     }
 
-    const fs::stat_update update{.name = fs::NameBuf{new_parts.name}};
+    const fs::stat_update update{.name = fs::NameBuf{new_name}};
     return to_errno(ctx.ns->wstat(old_norm.view(), update));
 }
 

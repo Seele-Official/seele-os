@@ -24,6 +24,7 @@ add_executable(seele_host_tests
     fs_test.cc
     interface_test.cc
     list_test.cc
+    path_test.cc
     platform_fdt_test.cc
     pointer_tag_pair_test.cc
     range_set_test.cc

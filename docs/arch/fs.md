@@ -11,7 +11,7 @@
 
 ## 关键设计取舍
 
-- **词法 `..` 归约**：设计上不含符号链接与硬链接。`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../../src/kernel/fs/path.h)）。
+- **词法 `..` 归约**：设计上不含符号链接与硬链接。`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../../src/util/path.h)）。
 - **分离式（detach）卸载**：`unmount()` 仅在目标挂载下方存在嵌套子挂载时返回 `BUSY`。其余情况直接摘除挂载项，已持有的 `Chan` 与 `OpenFile` 经引用计数继续有效。
 - **流设备旁路（`QidType::Stream`）**：`DevFs` 将 `/dev/console`、`/dev/null` 与 `/dev/zero` 标记为流节点。`OpenFile` 对流节点绕过 `OpenFile::m_lock` 直接透传底层设备，并对 `seek()`、`pread()`、`pwrite()` 返回 `SPIPE`，避免阻塞控制台读写互相卡死或无法响应 `kill`。
 - **双端一致构建**：[lock.h](../../src/kernel/fs/lock.h) 借 `FsMutex` 在内核映射 `::Mutex`、在宿主机单测映射 `std::mutex`。各 VFS 堆对象与 `MemFs`、`DevFs` 内部结构均受 `heap::MAX_SIZE` 约束，确保内核与 `test-host` 共用同一实现。

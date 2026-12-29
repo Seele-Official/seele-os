@@ -20,10 +20,10 @@
 #include "fs/memfs.h"
 #include "fs/namespace.h"
 #include "fs/open_file.h"
-#include "fs/path.h"
 #include "fs/types.h"
 #include "uapi/syscall.h"
 #include "util/assert.h"
+#include "util/path.h"
 #include "util/result.h"
 #include <gtest/gtest.h>
 
@@ -388,52 +388,51 @@ private:
 // ---------------------------------------------------------------------------
 
 TEST(FsPathTest, NormalizeBasicAndDotDot) {
-    EXPECT_EQ(normalize_path("/", "/")->view(), "/");
-    EXPECT_EQ(normalize_path("/", "///a//b/./c/")->view(), "/a/b/c");
-    EXPECT_EQ(normalize_path("/a/b", "c/d")->view(), "/a/b/c/d");
-    EXPECT_EQ(normalize_path("/a/b", "../x")->view(), "/a/x");
-    EXPECT_EQ(normalize_path("/a/b", "../../../../z")->view(), "/z");
-    EXPECT_EQ(normalize_path("/a/b", "/abs/./path/..")->view(), "/abs");
-    EXPECT_EQ(normalize_path("/a", ".")->view(), "/a");
-    EXPECT_EQ(normalize_path("/", "..")->view(), "/");
+    EXPECT_EQ(resolve_path("/", "/")->view(), "/");
+    EXPECT_EQ(resolve_path("/", "///a//b/./c/")->view(), "/a/b/c");
+    EXPECT_EQ(resolve_path("/a/b", "c/d")->view(), "/a/b/c/d");
+    EXPECT_EQ(resolve_path("/a/b", "../x")->view(), "/a/x");
+    EXPECT_EQ(resolve_path("/a/b", "../../../../z")->view(), "/z");
+    EXPECT_EQ(resolve_path("/a/b", "/abs/./path/..")->view(), "/abs");
+    EXPECT_EQ(resolve_path("/a", ".")->view(), "/a");
+    EXPECT_EQ(resolve_path("/", "..")->view(), "/");
 }
 
 TEST(FsPathTest, NormalizeErrorsAndLimits) {
-    EXPECT_EQ(normalize_path("/", "").error(), uapi::err::INVAL);
+    EXPECT_EQ(resolve_path("/", "").error(), uapi::err::INVAL);
 
     std::string nul_path = "/a";
     nul_path.push_back('\0');
     nul_path.push_back('b');
-    EXPECT_EQ(normalize_path("/", nul_path).error(), uapi::err::INVAL);
+    EXPECT_EQ(resolve_path("/", nul_path).error(), uapi::err::INVAL);
 
     const std::string long_name(NAME_MAX + 1, 'x');
-    EXPECT_EQ(normalize_path("/", "/" + long_name).error(), uapi::err::NAMETOOLONG);
+    EXPECT_EQ(resolve_path("/", "/" + long_name).error(), uapi::err::NAMETOOLONG);
 
     std::string long_path = "/";
     while(long_path.size() <= PATH_MAX + 1) {
         long_path.append("abcdefg/");
     }
-    EXPECT_EQ(normalize_path("/", long_path).error(), uapi::err::NAMETOOLONG);
+    EXPECT_EQ(resolve_path("/", long_path).error(), uapi::err::NAMETOOLONG);
 }
 
 TEST(FsPathTest, SplitAndDotDotDetection) {
-    auto s1 = split_parent_and_name("/foo");
-    ASSERT_TRUE(s1.has_value());
-    EXPECT_EQ(s1->parent, "/");
-    EXPECT_EQ(s1->name, "foo");
+    const PathView p1{"/foo"};
+    EXPECT_EQ(p1.parent_path(), "/");
+    EXPECT_EQ(p1.filename(), "foo");
 
-    auto s2 = split_parent_and_name("/a/b/c");
-    ASSERT_TRUE(s2.has_value());
-    EXPECT_EQ(s2->parent, "/a/b");
-    EXPECT_EQ(s2->name, "c");
+    const PathView p2{"/a/b/c"};
+    EXPECT_EQ(p2.parent_path(), "/a/b");
+    EXPECT_EQ(p2.filename(), "c");
 
-    EXPECT_EQ(split_parent_and_name("/").error(), uapi::err::INVAL);
+    EXPECT_EQ(PathView{"/"}.parent_path(), "/");
+    EXPECT_TRUE(PathView{"/"}.filename().empty());
 
-    EXPECT_FALSE(has_dotdot_component("a/..b/c"));
-    EXPECT_FALSE(has_dotdot_component("foo.."));
-    EXPECT_TRUE(has_dotdot_component(".."));
-    EXPECT_TRUE(has_dotdot_component("a/../b"));
-    EXPECT_TRUE(has_dotdot_component("a/b/.."));
+    EXPECT_FALSE(PathView{"a/..b/c"}.has_dotdot());
+    EXPECT_FALSE(PathView{"foo.."}.has_dotdot());
+    EXPECT_TRUE(PathView{".."}.has_dotdot());
+    EXPECT_TRUE(PathView{"a/../b"}.has_dotdot());
+    EXPECT_TRUE(PathView{"a/b/.."}.has_dotdot());
 }
 
 // ---------------------------------------------------------------------------
