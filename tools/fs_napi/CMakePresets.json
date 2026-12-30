@@ -1,0 +1,25 @@
+{
+    "version": 6,
+    "cmakeMinimumRequired": {
+        "major": 3,
+        "minor": 25,
+        "patch": 0
+    },
+    "configurePresets": [
+        {
+            "name": "fs-napi",
+            "displayName": "Host N-API Filesystem Addon",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/../../build/fs-napi",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "fs-napi",
+            "configurePreset": "fs-napi"
+        }
+    ]
+}

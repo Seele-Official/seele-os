@@ -1,6 +1,6 @@
 # 进程、调度与用户态边界
 
-本文记录多 hart 调度、两阶段睡眠握手、进程生命周期与退出清理、统一 `FdTable` 及 `spawn` 与系统调用边界。接口契约见 [schedule.h](../../src/kernel/sched/schedule.h)、[wait_queue.h](../../src/kernel/concurrency/wait_queue.h)、[process.h](../../src/kernel/proc/process.h)、[fd_table.h](../../src/kernel/proc/fd_table.h)、[user_programs.h](../../src/kernel/proc/user_programs.h)、[dispatch.h](../../src/kernel/syscall/dispatch.h) 与 [syscall_table.h](../../src/uapi/syscall_table.h)。
+本文记录多 hart 调度、两阶段睡眠握手、进程生命周期与退出清理、统一 `FdTable` 及 `spawn` 与系统调用边界。接口契约见 [schedule.h](../../kernel/sched/schedule.h)、[wait_queue.h](../../kernel/concurrency/wait_queue.h)、[process.h](../../kernel/proc/process.h)、[fd_table.h](../../kernel/proc/fd_table.h)、[user_programs.h](../../kernel/proc/user_programs.h)、[dispatch.h](../../kernel/syscall/dispatch.h) 与 [syscall_table.h](../../libs/uapi/syscall_table.h)。
 
 ## 多 hart 调度与阻塞握手
 
@@ -20,11 +20,11 @@
 
 ## 用户态边界、FdTable 与 spawn
 
-- **反射生成系统调用分发**：`trap::usertrap()` 经 [dispatch.h](../../src/kernel/syscall/dispatch.h) 分发系统调用。分发表与用户态桩由 C++26 反射遍历 `uapi::abi` 注解声明自动生成，系统调用列表见 [syscall_table.h](../../src/uapi/syscall_table.h)。
+- **反射生成系统调用分发**：`trap::usertrap()` 经 [dispatch.h](../../kernel/syscall/dispatch.h) 分发系统调用。分发表与用户态桩由 C++26 反射遍历 `uapi::abi` 注解声明自动生成，系统调用列表见 [syscall_table.h](../../libs/uapi/syscall_table.h)。
 - **统一 0 基 `FdTable`**：每进程 `FdTable` 统一容纳 `fs::OpenFile` 与 `ProcessHandle`，`dup` 与 `dup2` 对两类对象通用。`FdTable` 锁为严格叶锁，绝不在锁内嵌套其他锁或释放对象引用。
 - **`spawn` 资源准备与原子发布**：`sys_spawn()` 经 `uapi::spawn_opts` 接收 `argv`（使用单页暂存，不占用内核栈）与 `fd_map`。在完成参数校验、父进程 fd 快照、ELF 加载、初始栈构建及 `FdTable` 填充后，经 `Process::create()` 创建未注册子进程，在父进程 fd 插入与 `pid_out` 写回均成功后调用 `Process::start()` 原子入表并启动主线程。
 - **`fd_map` 叠加语义**：子进程先继承父进程 fd `0/1/2`，再按 `fd_map` 覆写或关闭指定描述符。
-- **初始用户栈布局**：[user_programs.h](../../src/kernel/proc/user_programs.h) 按 RISC-V SysV 约定写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../src/user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。
+- **初始用户栈布局**：[user_programs.h](../../kernel/proc/user_programs.h) 按 RISC-V SysV 约定写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。
 - **内置用户程序与初始 stdio**：内置用户 ELF64 经 `#embed` 嵌入内核。初始用户进程由内核打开 `/dev/console` 挂接为 fd `0/1/2`。
 
 ## 锁序

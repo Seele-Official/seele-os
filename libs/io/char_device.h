@@ -1,0 +1,44 @@
+#pragma once
+
+// Hardware-independent bidirectional character-device interface.
+//
+// `io::CharDevice` serves schedulable thread-context byte streams (`read` /
+// `write` may sleep on wait queues until hardware interrupts make progress),
+// strictly orthogonal to non-scheduling kernel log/panic sinks.
+
+#include <cstddef>
+#include <span>
+
+#include "util/result.h"
+
+namespace io {
+
+class CharDevice {
+public:
+    // Schedulable thread-context read. Blocks interruptibly until at least one
+    // input byte is available, then copies 1..buffer.size() currently available
+    // bytes and returns the byte count (0 if `buffer` is empty or panic is
+    // latched), or negative `uapi::err::*` (`uapi::err::INTR` if interrupted
+    // before reading any bytes).
+    //
+    // Kernel precondition: current thread is non-idle, interrupts enabled
+    // (SIE = 1), and no spinlock held.
+    [[nodiscard]] virtual Result<std::size_t> read(std::span<char> buffer) noexcept = 0;
+
+    // Schedulable thread-context write. Enqueues all bytes in `data` for
+    // transmission, sleeping interruptibly on backpressure until buffer space
+    // becomes available. Returns the number of bytes accepted (`data.size()`, or
+    // fewer if panic is latched or interrupted mid-write), or negative
+    // `uapi::err::*` (`uapi::err::INTR` if interrupted before accepting any
+    // bytes).
+    //
+    // Kernel precondition: current thread is non-idle, interrupts enabled
+    // (SIE = 1), and no spinlock held.
+    [[nodiscard]] virtual Result<std::size_t> write(std::span<const char> data) noexcept = 0;
+
+protected:
+    // Devices live in static storage or the driver arena and are never freed.
+    ~CharDevice() = default;
+};
+
+}  // namespace io

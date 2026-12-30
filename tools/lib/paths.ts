@@ -14,7 +14,7 @@ export interface BuildPaths {
  * Resolve the artifacts a QEMU run needs from a build directory.
  *
  * `buildDir` is resolved against the repository root, so both relative
- * (`build-debug`) and absolute paths work regardless of the current directory.
+ * (`build/qemu-virt-debug`) and absolute paths work regardless of the current directory.
  */
 export function buildPaths(buildDir: string): BuildPaths {
     const directory = resolve(ROOT_DIR, buildDir);

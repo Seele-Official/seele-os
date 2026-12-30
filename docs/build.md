@@ -5,13 +5,14 @@
 ## 环境与工具链
 
 - **平台要求**：Linux x86-64（宿主机 glibc ≥ 2.28），Pixi 版本要求见 [pixi.toml](../pixi.toml)。
+- **三套正交环境**：[pixi.toml](../pixi.toml) 定义 `default`（RV64GC 交叉编译）、`host`（宿主机 C++ 单测）与 `tools`（Node/TS 工具、N-API、QEMU 与格式化）。
 - **统一入口**：所有依赖均由 Pixi 管理。**始终通过 `pixi run` 调用构建、测试、格式化与交叉工具**，不直接调用宿主机二进制。
 
 ```bash
-pixi install
+pixi install --all   # 一次性安装 default / host / tools
 ```
 
-远程工具链 channel 发布新版本时，仅刷新交叉工具链包并核对 `pixi.lock`：
+仅需 OS 交叉编译时可运行 `pixi install`。远程工具链 channel 发布新版本时，仅刷新交叉工具链包并核对 `pixi.lock`：
 
 ```bash
 pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx
@@ -23,92 +24,92 @@ pixi install
 ### 常用任务
 
 ```bash
-pixi run build                     # 配置并构建 build/kernel.elf（默认 Release preset）
-pixi run qemu                      # 自动 setup/build/disk 并启动 QEMU（1 hart，build/）
-pixi run qemu 4                    # 4 hart 启动
-pixi run qemu 1 build-alt          # 使用指定构建目录
-pixi run test                      # 汇总执行 test-host 与 test-kernel
-pixi run test-host                 # 宿主机 GoogleTest + ASan/UBSan/LSan（build-host/）
-pixi run test-host 'FdtTest.*'     # 透传 --gtest_filter
-pixi run test-kernel               # 4 hart QEMU 内核自检 KTest（build-test/）
-pixi run test-kernel 1 mm          # 1 hart 仅运行 mm 套件
-pixi run disk                      # 单独重建 build/disk.img
-pixi run clean <buildDir>          # 递归删除指定构建目录（谨慎确认路径）
+pixi run build                                     # 配置并构建 build/qemu-virt/kernel.elf（Release）
+pixi run build-user                                # 仅构建用户态 stripped ELF（user_embeds）
+pixi run qemu                                      # 构建并启动 QEMU（1 hart，build/qemu-virt/）
+pixi run qemu 4                                    # 4 hart 启动
+pixi run qemu 1 build/custom qemu-virt-debug       # 指定构建目录与 preset
+pixi run disk                                      # 构建 user_embeds 并生成 disk.img 与 scratch.img
+pixi run pack-disk                                 # 跳过 OS 构建，直接从已有 ELF 打包镜像
+pixi run test                                      # 汇总执行 test-host、test-tools 与 test-kernel
+pixi run test-host                                 # 宿主机 GoogleTest + ASan/UBSan（build/host-tests/）
+pixi run test-host 'FdtTest.*'                     # 透传 --gtest_filter
+pixi run tsc                                       # TypeScript 类型检查（tools/tsconfig.json）
+pixi run build-napi                                # 构建 Node-API 文件系统扩展（build/fs-napi/）
+pixi run test-tools                                # Node.js 工具链单测（tools/test/*.test.ts）
+pixi run test-kernel                               # 4 hart QEMU 内核自检 KTest（build/qemu-virt-test/）
+pixi run test-kernel 1 mm                          # 1 hart 仅运行 mm 套件
+pixi run clean [buildDir]                          # 递归删除构建目录（默认 build）
 ```
 
 使用说明：
 
-- **参数与缓存**：`configure` / `build` 接受 `[buildDir] [preset]`（可用 preset 见 [CMakePresets.json](../CMakePresets.json)）；`configure` 在目标目录已存在 `CMakeCache.txt` 时跳过重配，因此对已配置目录传入不同 preset 会被静默忽略（应换用新的 `buildDir` 或先 `pixi run clean <buildDir>`），修改缓存变量须显式调用 `pixi run cmake`。
-- **磁盘副作用**：`qemu`、`test-kernel` 与 `disk` 均会覆盖 `<buildDir>/disk.img`（1 MiB virtio-blk 测试盘，当前仅用于设备发现，内核尚不读写），请勿存放持久数据。
-- **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios default`（QEMU 内置 OpenSBI，可通过 `SEELE_BIOS` 覆盖）、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖 QEMU 路径）。shell 中执行 `poweroff` 可正常关机退出；因未启用 monitor multiplexer 且 `Ctrl-C` 仅取消当前输入行，若内核卡死请在另一终端确认本次启动的 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
+- **构建根目录与 preset**：所有构建产物统一落在 `build/` 下，三个独立 CMake 工程分别通过 [CMakePresets.json](../CMakePresets.json)、[tests/CMakePresets.json](../tests/CMakePresets.json) 与 [tools/fs_napi/CMakePresets.json](../tools/fs_napi/CMakePresets.json) 管理。
+- **参数与缓存**：`configure`、`build`、`build-user` 与 `disk` 接受 `[buildDir] [preset]`（默认 `build/qemu-virt`、`qemu-virt`）。`configure` 在已存在 `CMakeCache.txt` 时跳过重配，因此对已配置目录传入不同 preset 会被静默忽略，修改缓存变量须换用新目录或显式调用 `pixi run cmake`。
+- **磁盘副作用**：`disk` 仅构建 `user_embeds` 并生成 `<buildDir>/disk.img`（由 [tools/disk.json](../tools/disk.json) 生成的 64 MiB GPT + FAT32 镜像）与 `<buildDir>/scratch.img`（1 MiB 原始测试盘，LBA 0 带标记）。`qemu` 仅挂载 `disk.img`（`blk0`），`test-kernel` 额外挂载 `scratch.img`（`blk1`），`disk`、`pack-disk`、`qemu` 与 `test-kernel` 均会覆盖这两个镜像。
+- **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios default`（可通过 `SEELE_BIOS` 覆盖）、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖）。shell 中执行 `poweroff` 可正常关机，若内核卡死请在另一终端确认本次 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
 
 ### Debug 构建与参数覆写
 
-默认 preset 为 Release（`-O2 -DNDEBUG`，日志默认编译阈值 `INFO`），所有配置均带 `-g`。Debug 构建额外开启 `_GLIBCXX_ASSERTIONS` 并将日志默认编译阈值设为 `DEBUG`（`SEELE_ASSERT` 在所有构建中均启用，不受 `NDEBUG` 控制）：
+默认 preset 为 Release（`-O2 -DNDEBUG`，日志默认编译阈值 `INFO`），所有配置均带 `-g`。Debug 构建可直接使用 `qemu-virt-debug` preset，额外开启 `_GLIBCXX_ASSERTIONS` 并将日志默认编译阈值设为 `DEBUG`（`SEELE_ASSERT` 在所有构建中均启用）：
 
 ```bash
-pixi run cmake --preset qemu-virt -B build-debug -DCMAKE_BUILD_TYPE=Debug
-pixi run build build-debug
-pixi run qemu 1 build-debug
+pixi run build build/qemu-virt-debug qemu-virt-debug
+pixi run qemu 1 build/qemu-virt-debug qemu-virt-debug
 ```
 
-内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）：
-
-覆写值会持久写入该目录的 CMake 缓存，后续构建持续生效；建议使用独立构建目录，避免污染默认 `build/`：
+内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）。建议使用独立目录避免污染默认构建：
 
 ```bash
-pixi run cmake --preset qemu-virt -B build-custom -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
-pixi run build build-custom
+pixi run cmake --preset qemu-virt -B build/custom -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
+pixi run build build/custom
 ```
 
-### 两套测试的定位
+### 三套测试的定位
 
-- **宿主机单测（`test-host`）**：运行在独立的 Pixi `host` 环境，使用 conda-forge 提供的 `gxx_linux-64`（GCC 16）。该环境开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译 [src/tests/host/](../src/tests/host/) 中的纯逻辑单测。
-    - 通过定义 `SEELE_HOST=1`，[src/util/assert.h](../src/util/assert.h) 将断言失败输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH`。
-    - 同理，[src/kernel/fs/lock.h](../src/kernel/fs/lock.h) 将 `FsMutex` 切换为 `std::mutex`，以在宿主机验证 VFS 与 `MemFs`。
-- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build-test/`），优化级别和日志阈值与默认 Release 不同。
-    - `SEELE_TESTS=ON` 时编译 [src/kernel/test/](../src/kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../src/kernel/test/ktest.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。
-    - 运行完毕由 `sifive_test` 返回退出码 `0`/`1`。[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
+- **宿主机单测（`test-host`）**：运行在 `host` 环境，使用 `gxx_linux-64`（GCC 16），无 Node.js 依赖。该工程以 `host-tests` preset 构建至 `build/host-tests/`，开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译 [tests/](../tests/) 与 [kernel/portable_sources.cmake](../kernel/portable_sources.cmake) 中的纯逻辑代码。
+    - 通过定义 `SEELE_HOST=1`，[assert.h](../libs/util/assert.h) 将断言失败输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH`。
+    - `libs/fs/` 默认注入 `fs_mutex_host`（[mutex_backend.h](../libs/fs/host/fs/mutex_backend.h)），将 `FsMutex` 切换为 `std::mutex`。
+- **TS 工具单测（`test-tools`）**：运行在 `tools` 环境，先以 `fs-napi` preset 构建 `build/fs-napi/seele_fs_napi.node`（`-O2`，不开启 ASan/UBSan 以便未插桩的 `node` 直接 `dlopen`），再执行 `node --test tools/test/*.test.ts`。该插件仅链接 `libs/fs/`，共享文件系统实现已由 `test-host` 在 ASan/UBSan 下覆盖。
+- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build/qemu-virt-test/`），编译 [kernel/test/](../kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../kernel/test/ktest.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。运行完毕由 `sifive_test` 返回退出码 `0`/`1`，[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线
 
-- **编译硬约束**：内核与用户程序共享 `seele_freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。
+- **编译硬约束**：内核与用户程序共享 `freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。
 - **运行时缺失项**：不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic。工具链 freestanding 头文件额外提供仅限编译期（`consteval`）使用的 `<meta>` 反射支持。
 - **静态对象与原子宽度**：局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象。`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
-    - 共享 C 字符串库（`-fno-builtin`）：[src/libc/](../src/libc/)（内核 `seele_libc` 与用户 `seele_user_crt` 共用 `seele_string`）。
-    - 内核 C++ 运行时与 `operator new/delete`：[src/kernel/cxx/](../src/kernel/cxx/)（失败统一转入 `panic`）。
-    - 用户态 CRT 与 `#embed` 流水线：[src/user/CMakeLists.txt](../src/user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像，由 [src/kernel/proc/user_programs.cc](../src/kernel/proc/user_programs.cc) 通过 C++26 `#embed` 嵌入内核 `.rodata`。
+    - 共享 C 字符串库（`-fno-builtin`）：[libs/libc/](../libs/libc/) 提供单目标静态库 `libc`，内核与用户态 `user_crt` 共用。
+    - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc` 与 `abort.cc`，`abort()` 与分配失败统一转入 `panic`。
+    - 用户态 CRT 与 `#embed` 流水线：[user/CMakeLists.txt](../user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像，由 [user_programs.cc](../kernel/proc/user_programs.cc) 通过 C++26 `#embed` 嵌入内核 `.rodata`。
     - C 字符串接口使用仓库自带 `<string.h>` 而非 `<cstring>`。
 
 ### 新增运行时依赖验证流程
 
-改动 `src/libc/`、`src/kernel/cxx/`、`src/user/crt/` 或引入新的标准库头文件/宽整数/原子操作时：
+改动 `libs/libc/`、`kernel/cxx/`、`user/crt/` 或引入新的标准库头文件、宽整数、原子操作时：
 
-1. 在实际路径中覆盖正常与失败分支；新增链接段须核对 [src/kernel/linker.ld](../src/kernel/linker.ld) 保留规则。
+1. 在实际路径中覆盖正常与失败分支；新增链接段须核对 [kernel/linker.ld](../kernel/linker.ld) 保留规则。
 2. 构建 Release 与 Debug，确认最终 ELF 均无未定义符号（以下 `nm -u` 均应无输出）：
 
 ```bash
 pixi run build
-pixi run riscv64-unknown-elf-nm -u build/kernel.elf build/user/*.elf
-# build-debug 须先以 Debug 配置；否则 configure 会按默认 preset 生成 Release 构建
-pixi run cmake --preset qemu-virt -B build-debug -DCMAKE_BUILD_TYPE=Debug
-pixi run build build-debug
-pixi run riscv64-unknown-elf-nm -u build-debug/kernel.elf build-debug/user/*.elf
+pixi run riscv64-unknown-elf-nm -u build/qemu-virt/kernel.elf build/qemu-virt/user/*.elf
+pixi run build build/qemu-virt-debug qemu-virt-debug
+pixi run riscv64-unknown-elf-nm -u build/qemu-virt-debug/kernel.elf build/qemu-virt-debug/user/*.elf
 ```
 
 3. 在 QEMU 中实际运行并覆盖相关路径。
 
 ## 调试与诊断实操
 
-断言宏见 [src/util/assert.h](../src/util/assert.h)，panic 语义见 [panic.h](../src/kernel/diag/panic.h)，日志与格式串检查见 [console.h](../src/kernel/diag/console.h) 与 [src/util/format.h](../src/util/format.h)，帧指针栈回溯见 [stacktrace.cc](../src/kernel/diag/stacktrace.cc)。
+断言宏见 [assert.h](../libs/util/assert.h)，panic 语义见 [panic.h](../kernel/diag/panic.h)，日志与格式串检查见 [console.h](../kernel/diag/console.h) 与 [format.h](../libs/util/format.h)，帧指针栈回溯见 [stacktrace.cc](../kernel/diag/stacktrace.cc)。
 
 ### 地址符号化
 
 使用与本次运行严格一致的 `kernel.elf`（或 `user/shell.elf`）：
 
 ```bash
-pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/kernel.elf 0x8020019a
+pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/qemu-virt/kernel.elf 0x8020019a
 ```
 
 - `-f` 输出函数名，`-C` 还原 C++ 符号，`-i` 展开内联帧。

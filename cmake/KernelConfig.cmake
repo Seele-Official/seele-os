@@ -13,10 +13,6 @@
 # differs from the one on the command line. For the same reason the checks
 # below run at configure time, where the message can name the flag.
 
-set(SEELE_LINKER_SCRIPT
-    "${PROJECT_SOURCE_DIR}/src/kernel/linker.ld"
-    CACHE FILEPATH "Kernel linker script")
-
 # SEELE_MAX_HARTS is the one hart bound: it is MAX_HARTS in arch/hart.h, it sizes
 # platform::Info's harts, every PerHart<T> table and the boot stack pool (one
 # dense cpuid slot each). A hart whose dense cpuid does not fit is parked by
@@ -169,7 +165,6 @@ set(SEELE_KERNEL_DEFINITIONS
     SEELE_TESTS=${SEELE_TESTS_VALUE}
 )
 
-message(STATUS "seele-os linker: ${SEELE_LINKER_SCRIPT}")
 message(STATUS
     "seele-os harts: max=${SEELE_MAX_HARTS} (cpuid slots, boot stacks, PerHart<T>) "
     "boot_stack=${SEELE_BOOT_STACK_SIZE}B secondary_stack=${SEELE_SECONDARY_STACK_SIZE}B "

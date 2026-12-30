@@ -51,7 +51,7 @@ cli.command('mkfs', 'Build a raw or GPT disk image from a JSON manifest')
     .option('--output <path>', 'output image file path')
     .option('--var <entry>', 'template variable assignment (key=value), repeatable')
     .example(
-        '$ seele-os mkfs --config tools/disk.json --output build/disk.img --var buildDir=build',
+        '$ seele-os mkfs --config tools/disk.json --output build/qemu-virt/disk.img --var buildDir=build/qemu-virt',
     )
     .action(async (raw: unknown) => {
         const {
@@ -71,11 +71,11 @@ cli.command('mkfs', 'Build a raw or GPT disk image from a JSON manifest')
 
 cli.command('disk', 'Create disk.img (from tools/disk.json) and 1 MiB scratch.img in buildDir')
     .option('--config <path>', 'JSON disk manifest path', { default: 'tools/disk.json' })
-    .example('$ seele-os disk --build-dir build-debug')
+    .example('$ seele-os disk --build-dir build/qemu-virt-debug')
     .action(async (raw: unknown) => {
         const { buildDir: paths, config } = parseOptions(
             z.object({
-                buildDir: buildDirSchema('build'),
+                buildDir: buildDirSchema('build/qemu-virt'),
                 config: NonEmpty.default('tools/disk.json'),
             }),
             raw,
@@ -98,7 +98,7 @@ cli.command('disk', 'Create disk.img (from tools/disk.json) and 1 MiB scratch.im
 cli.command('qemu', 'Boot kernel.elf with disk.img in QEMU')
     .option('--harts <n>', 'number of QEMU harts, a positive integer', { default: 1 })
     .option('--append <cmdline>', 'optional kernel command line (/chosen/bootargs)')
-    .example('$ seele-os qemu --harts 4 --build-dir build-debug')
+    .example('$ seele-os qemu --harts 4 --build-dir build/qemu-virt-debug')
     .action(async (raw: unknown) => {
         const {
             buildDir: paths,
@@ -106,7 +106,7 @@ cli.command('qemu', 'Boot kernel.elf with disk.img in QEMU')
             append,
         } = parseOptions(
             z.object({
-                buildDir: buildDirSchema('build'),
+                buildDir: buildDirSchema('build/qemu-virt'),
                 harts: PositiveInt,
                 append: z.string().default(''),
             }),
@@ -124,7 +124,7 @@ cli.command('test', 'Boot a test-enabled kernel.elf in QEMU and check its exit s
     .option('--harts <n>', 'number of QEMU harts, a positive integer', { default: 4 })
     .option('--filter <suite>', 'suite or suite.case filter (or "all")', { default: 'all' })
     .option('--timeout <ms>', 'watchdog timeout in milliseconds', { default: 30000 })
-    .example('$ seele-os test --harts 4 --filter mm --build-dir build-test')
+    .example('$ seele-os test --harts 4 --filter mm --build-dir build/qemu-virt-test')
     .action(async (raw: unknown) => {
         const {
             buildDir: paths,
@@ -133,7 +133,7 @@ cli.command('test', 'Boot a test-enabled kernel.elf in QEMU and check its exit s
             timeout,
         } = parseOptions(
             z.object({
-                buildDir: buildDirSchema('build-test'),
+                buildDir: buildDirSchema('build/qemu-virt-test'),
                 harts: PositiveInt,
                 filter: FilterToken,
                 timeout: PositiveInt,

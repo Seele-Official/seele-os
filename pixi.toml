@@ -10,92 +10,206 @@ platforms = ["linux-64"]
 requires-pixi = ">=0.84"
 preview = ["pixi-build"]
 
+# ==============================================================================
+# Dependencies & Features
+# ==============================================================================
+
 [dependencies]
-clang-format = "==21.1.8"
-nodejs = ">=26,<27"
-typescript = "==6.0.2"
-pnpm = "==12.18.0"
-pre-commit = "==4.7.0"
 # Toolchain packages are served by https://prefix.dev/seele-official/seele-os-toolchain
 # (built from the separate seele-toolchain repo).
-qemu = "==10.2.4"
 riscv64-unknown-elf-gcc = "==16.2.0"
 riscv64-unknown-elf-libstdcxx = "==16.2.0"
 
 [feature.build-tools.dependencies]
 cmake = ">=3.28,<5"
 ninja = ">=1.11,<2"
-fatfs-src = { path = "cmake/fatfs/recipe.yaml" }
+fatfs-src = { path = "libs/fs/fatfs/recipe.yaml" }
 
-[feature.host.dependencies]
+[feature.host-cxx.dependencies]
 gxx_linux-64 = "==16.2.0"
+
+[feature.host-test.dependencies]
 gtest = ">=1.18.0,<2"
 libfdt = ">=1.7.2,<2"
 
-[environments]
-default = { features = ["build-tools"], solve-group = "default" }
-host = { features = ["build-tools", "host"], no-default-feature = true }
+[feature.tools.dependencies]
+clang-format = "==21.1.8"
+nodejs = ">=26,<27"
+typescript = "==6.0.2"
+pnpm = "==12.18.0"
+pre-commit = "==4.7.0"
+qemu = "==10.2.4"
 
-[tasks]
-setup = "pnpm install"
-format = "pre-commit run --all-files"
-disk = { cmd = "(test -f '{{ buildDir }}/CMakeCache.txt' || cmake --preset qemu-virt -B '{{ buildDir }}') && cmake --build '{{ buildDir }}' && pnpm run disk --build-dir '{{ buildDir }}'", depends-on = ["setup", { task = "build-napi", environment = "host" }], args = [{ arg = "buildDir", default = "build" }], description = "Build disk.img (64 MiB GPT via tools/disk.json) and 1 MiB scratch.img in buildDir." }
-clean = { cmd = "cmake -E rm -rf '{{ buildDir }}'", args = [{ arg = "buildDir", default = "build" }], description = "Remove buildDir (default: build)." }
-test = { depends-on = ["setup", { task = "test-host", environment = "host" }, "test-tools", "test-kernel"], description = "Run all test suites (host unit tests, TS tooling tests, and in-kernel KTest)." }
+# ==============================================================================
+# Environments
+# ==============================================================================
 
-[tasks.test-tools]
-cmd = "pnpm run test:tools"
-depends-on = ["setup", { task = "build-napi", environment = "host" }]
-description = "Run Node.js unit tests for tools/ (manifest, GPT, fs addon, sparse image, mkfs)."
+[environments.default]
+features = ["build-tools"]
+solve-group = "default"
 
-# buildDir is relative to the workspace root and defaults to "build".
-# configure / build accept positional [buildDir] [preset] (default: build, qemu-virt).
+[environments.host]
+features = ["build-tools", "host-cxx", "host-test"]
+no-default-feature = true
+
+[environments.tools]
+features = ["build-tools", "host-cxx", "tools"]
+no-default-feature = true
+
+# ==============================================================================
+# Default Tasks
+# ==============================================================================
+
+# buildDir is relative to the workspace root and defaults to "build/qemu-virt".
+# configure / build / build-user accept positional [buildDir] [preset].
+
 [tasks.configure]
+description = "Configure OS CMake in buildDir unless already configured (default: build/qemu-virt, qemu-virt)."
 cmd = "test -f '{{ buildDir }}/CMakeCache.txt' || cmake --preset '{{ preset }}' -B '{{ buildDir }}'"
-args = [{ arg = "buildDir", default = "build" }, { arg = "preset", default = "qemu-virt" }]
-description = "Configure CMake in buildDir unless already configured."
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+    { arg = "preset", default = "qemu-virt" },
+]
 
 [tasks.build]
+description = "Build OS targets in buildDir with preset (default: build/qemu-virt, qemu-virt)."
 cmd = "cmake --build '{{ buildDir }}'"
-depends-on = [{ task = "configure", args = ["{{ buildDir }}", "{{ preset }}"] }]
-args = [{ arg = "buildDir", default = "build" }, { arg = "preset", default = "qemu-virt" }]
-description = "Build buildDir with preset (default: build, qemu-virt)."
-
-# pixi matches qemu arguments positionally: [harts] [buildDir].
-[tasks.qemu]
-cmd = "pnpm run qemu --build-dir '{{ buildDir }}' --harts '{{ harts }}'"
 depends-on = [
-    "setup",
-    { task = "build", args = ["{{ buildDir }}", "qemu-virt"] },
-    { task = "disk", args = ["{{ buildDir }}"] },
+    { task = "configure", args = ["{{ buildDir }}", "{{ preset }}"] },
 ]
-args = [{ arg = "harts", default = "1" }, { arg = "buildDir", default = "build" }]
-description = "Boot kernel.elf from buildDir with harts CPUs (default: 1 hart, build)."
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+    { arg = "preset", default = "qemu-virt" },
+]
 
-# pixi matches test-kernel arguments positionally: [harts] [filter] [buildDir].
-[tasks.test-kernel]
-cmd = "pnpm run test --build-dir '{{ buildDir }}' --harts '{{ harts }}' --filter '{{ filter }}'"
+[tasks.build-user]
+description = "Build only stripped user ELFs (user_embeds) in buildDir (default: build/qemu-virt, qemu-virt)."
+cmd = "cmake --build '{{ buildDir }}' --target user_embeds"
+depends-on = [
+    { task = "configure", args = ["{{ buildDir }}", "{{ preset }}"] },
+]
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+    { arg = "preset", default = "qemu-virt" },
+]
+
+[tasks.clean]
+description = "Remove buildDir (default: build)."
+cmd = "cmake -E rm -rf '{{ buildDir }}'"
+args = [
+    { arg = "buildDir", default = "build" },
+]
+
+[tasks.test]
+description = "Run all test suites (host unit tests, TS tooling tests, and in-kernel KTest)."
+depends-on = [
+    { task = "test-host", environment = "host" },
+    { task = "test-tools", environment = "tools" },
+    { task = "test-kernel", environment = "tools" },
+]
+
+# ==============================================================================
+# Host Test Tasks
+# ==============================================================================
+
+# pixi matches test-host arguments positionally: [filter] [buildDir].
+
+[feature.host-test.tasks.test-host]
+description = "Build and run GoogleTest host unit tests with ASan/UBSan (default: *, build/host-tests)."
+cmd = """\
+    (test -f '{{ buildDir }}/CMakeCache.txt' || cmake -S tests --preset host-tests -B '{{ buildDir }}') \
+    && cmake --build '{{ buildDir }}' \
+    && '{{ buildDir }}/seele_host_tests' --gtest_filter='{{ filter }}'\
+    """
+args = [
+    { arg = "filter", default = "*" },
+    { arg = "buildDir", default = "build/host-tests" },
+]
+
+# ==============================================================================
+# Tools Tasks
+# ==============================================================================
+
+[feature.tools.tasks.setup]
+description = "Install Node/TS dependencies in tools/."
+cmd = "pnpm --dir tools install"
+
+[feature.tools.tasks.tsc]
+description = "Type-check TypeScript tooling in tools/."
+cmd = "tsc -p tools/tsconfig.json --noEmit"
 depends-on = [
     "setup",
-    { task = "build", args = ["{{ buildDir }}", "qemu-virt-test"] },
-    { task = "disk", args = ["{{ buildDir }}"] },
+]
+
+[feature.tools.tasks.format]
+description = "Run pre-commit formatting and hygiene hooks across all tracked files."
+cmd = "pre-commit run --all-files"
+depends-on = [
+    "setup",
+]
+
+[feature.tools.tasks.build-napi]
+description = "Build the host Node-API filesystem addon (build/fs-napi/seele_fs_napi.node)."
+cmd = """\
+    (test -f 'build/fs-napi/CMakeCache.txt' || cmake -S tools/fs_napi --preset fs-napi -B build/fs-napi) \
+    && cmake --build build/fs-napi\
+    """
+depends-on = [
+    "setup",
+]
+
+[feature.tools.tasks.test-tools]
+description = "Run Node.js unit tests for tools/ (manifest, GPT, fs addon, sparse image, mkfs)."
+cmd = "node --test tools/test/*.test.ts"
+depends-on = [
+    "setup",
+    "build-napi",
+]
+
+[feature.tools.tasks.pack-disk]
+description = "Pack disk.img and scratch.img into buildDir from already-built user ELFs."
+cmd = "node tools/cli.ts disk --build-dir '{{ buildDir }}'"
+depends-on = [
+    "setup",
+    "build-napi",
+]
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+]
+
+[feature.tools.tasks.disk]
+description = "Build stripped user ELFs and create disk.img + scratch.img in buildDir (does not build kernel.elf)."
+depends-on = [
+    { task = "build-user", environment = "default", args = ["{{ buildDir }}", "{{ preset }}"] },
+    { task = "pack-disk", args = ["{{ buildDir }}"] },
+]
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+    { arg = "preset", default = "qemu-virt" },
+]
+
+[feature.tools.tasks.qemu]
+description = "Build OS and boot kernel.elf from buildDir with harts CPUs (default: 1, build/qemu-virt, qemu-virt)."
+cmd = "node tools/cli.ts qemu --build-dir '{{ buildDir }}' --harts '{{ harts }}'"
+depends-on = [
+    { task = "build", environment = "default", args = ["{{ buildDir }}", "{{ preset }}"] },
+    { task = "pack-disk", args = ["{{ buildDir }}"] },
+]
+args = [
+    { arg = "harts", default = "1" },
+    { arg = "buildDir", default = "build/qemu-virt" },
+    { arg = "preset", default = "qemu-virt" },
+]
+
+[feature.tools.tasks.test-kernel]
+description = "Build and run in-kernel KTest suites in QEMU (default: 4 harts, all, build/qemu-virt-test)."
+cmd = "node tools/cli.ts test --build-dir '{{ buildDir }}' --harts '{{ harts }}' --filter '{{ filter }}'"
+depends-on = [
+    { task = "build", environment = "default", args = ["{{ buildDir }}", "qemu-virt-test"] },
+    { task = "pack-disk", args = ["{{ buildDir }}"] },
 ]
 args = [
     { arg = "harts", default = "4" },
     { arg = "filter", default = "all" },
-    { arg = "buildDir", default = "build-test" },
+    { arg = "buildDir", default = "build/qemu-virt-test" },
 ]
-description = "Build and run in-kernel KTest suites in QEMU (default: 4 harts, all, build-test)."
-
-[feature.host.tasks.build-napi]
-cmd = "(test -f 'build-host/CMakeCache.txt' || cmake --preset host-test -B 'build-host') && cmake --build 'build-host' --target seele_fs_napi"
-description = "Build the host Node-API filesystem addon (build-host/seele_fs_napi.node)."
-
-# pixi matches test-host arguments positionally: [filter] [buildDir].
-[feature.host.tasks.test-host]
-cmd = "(test -f '{{ buildDir }}/CMakeCache.txt' || cmake --preset host-test -B '{{ buildDir }}') && cmake --build '{{ buildDir }}' && '{{ buildDir }}/seele_host_tests' --gtest_filter='{{ filter }}'"
-args = [
-    { arg = "filter", default = "*" },
-    { arg = "buildDir", default = "build-host" },
-]
-description = "Build and run GoogleTest host unit tests with ASan/UBSan (default: *, build-host)."

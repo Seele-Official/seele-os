@@ -15,8 +15,8 @@
 在项目根目录运行：
 
 ```bash
-pixi install      # 安装 Pixi 依赖
-pixi run qemu     # 构建内核并启动 QEMU
+pixi install --all  # 安装全部 Pixi 环境（default / host / tools）
+pixi run qemu       # 构建内核与镜像并启动 QEMU
 ```
 
 串口输出启动日志后会出现：

@@ -22,7 +22,7 @@ repos:
 
           - id: prettier
             name: Prettier
-            entry: pnpm exec prettier --write
+            entry: tools/node_modules/.bin/prettier --write
             language: system
             files: '\.(ts|md|json|ya?ml)$'
             types: [file]

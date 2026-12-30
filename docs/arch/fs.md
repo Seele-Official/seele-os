@@ -1,6 +1,6 @@
 # 虚拟文件系统（VFS）
 
-本文记录 Plan 9 风格对称 VFS 模型、路径与卸载语义、流设备旁路、双端一致性与 VFS 锁序。接口契约与内部结构见 [filesystem.h](../../src/kernel/fs/filesystem.h)、[namespace.h](../../src/kernel/fs/namespace.h)、[chan.h](../../src/kernel/fs/chan.h)、[open_file.h](../../src/kernel/fs/open_file.h)、[memfs.h](../../src/kernel/fs/memfs.h)、[devfs.h](../../src/kernel/fs/devfs.h)、[vfs.h](../../src/kernel/fs/vfs.h) 与 [lock.h](../../src/kernel/fs/lock.h)。
+本文记录 Plan 9 风格对称 VFS 模型、路径与卸载语义、流设备旁路、双端一致性与 VFS 锁序。接口契约与内部结构见 [filesystem.h](../../libs/fs/filesystem.h)、[namespace.h](../../libs/fs/namespace.h)、[chan.h](../../libs/fs/chan.h)、[open_file.h](../../libs/fs/open_file.h)、[memfs.h](../../libs/fs/memfs.h)、[devfs.h](../../libs/fs/devfs.h)、[fatfs.h](../../libs/fs/fatfs/fatfs.h)、[lock.h](../../libs/fs/lock.h) 与 [vfs.h](../../kernel/fs/vfs.h)。
 
 ## 核心抽象与根命名空间
 
@@ -11,14 +11,15 @@
 
 ## 关键设计取舍
 
-- **词法 `..` 归约**：设计上不含符号链接与硬链接。`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../../src/util/path.h)）。
+- **词法 `..` 归约**：设计上不含符号链接与硬链接。`..` 一律基于 `Chan` 的规范绝对路径做词法归约（见 [path.h](../../libs/util/path.h)）。
 - **分离式（detach）卸载**：`unmount()` 仅在目标挂载下方存在嵌套子挂载时返回 `BUSY`。其余情况直接摘除挂载项，已持有的 `Chan` 与 `OpenFile` 经引用计数继续有效。
 - **流设备旁路（`QidType::Stream`）**：`DevFs` 将 `/dev/console`、`/dev/null` 与 `/dev/zero` 标记为流节点。`OpenFile` 对流节点绕过 `OpenFile::m_lock` 直接透传底层设备，并对 `seek()`、`pread()`、`pwrite()` 返回 `SPIPE`，避免阻塞控制台读写互相卡死或无法响应 `kill`。
-- **双端一致构建**：[lock.h](../../src/kernel/fs/lock.h) 借 `FsMutex` 在内核映射 `::Mutex`、在宿主机单测映射 `std::mutex`。各 VFS 堆对象与 `MemFs`、`DevFs` 内部结构均受 `heap::MAX_SIZE` 约束，确保内核与 `test-host` 共用同一实现。
+- **多端一致构建**：[lock.h](../../libs/fs/lock.h) 借 `LockGuard` 与 `SEELE_FS_MUTEX_TARGET` 注入的 `fs/mutex_backend.h` 适配后端。内核注入 `kernel_fs_mutex`（[mutex_backend.h](../../kernel/fs/backend/fs/mutex_backend.h)）映射 `::Mutex`，宿主机与 N-API 注入 `fs_mutex_host`（[mutex_backend.h](../../libs/fs/host/fs/mutex_backend.h)）映射 `std::mutex`。
+- **堆对象尺寸约束**：VFS、`MemFs`、`DevFs` 与 `FatFs` 分配尺寸受 `heap::MAX_SIZE` 约束的 `static_assert` 集中放在 [vfs.cc](../../kernel/fs/vfs.cc)，避免 `libs/fs/` 反向依赖内核堆头文件。
 
 ## 锁序与并发不变量
 
 - VFS 锁序为 `Namespace::m_lock → OpenFile::m_lock → Filesystem`。
 - 持 `Namespace::m_lock` 期间严禁调用任何 `Filesystem` 虚方法，也不得释放 `Chan`、`Filesystem` 或挂载节点的最后一个 `RefPtr`，以防持锁重入 `clunk()`。
-- `DevFs::m_lock` 仅保护槽位表，调用 `dev::CharDevice` 前必须释放。
+- `DevFs::m_lock` 仅保护槽位表，调用 `io::CharDevice` 前必须释放。
 - 内核下 `FsMutex` 为可睡眠互斥锁，严禁在无当前线程、关中断（`SIE = 0`）、`idle` 或持自旋锁的上下文加锁。

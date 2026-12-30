@@ -59,13 +59,13 @@ function isRawFsAddon(value: unknown): value is RawFsAddon {
 }
 
 export function defaultAddonPath(): string {
-    return resolve(ROOT_DIR, 'build-host/seele_fs_napi.node');
+    return resolve(ROOT_DIR, 'build/fs-napi/seele_fs_napi.node');
 }
 
 export function loadFsAddon(addonPath: string = defaultAddonPath()): FsAddon {
     if (!existsSync(addonPath)) {
         throw new Error(
-            `missing host N-API addon ${addonPath}; build it with 'pixi run -e host build-napi'`,
+            `missing host N-API addon ${addonPath}; build it with 'pixi run build-napi'`,
         );
     }
     const loaded: unknown = createRequire(import.meta.url)(addonPath);

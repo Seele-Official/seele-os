@@ -8,10 +8,10 @@
     "configurePresets": [
         {
             "name": "qemu-virt",
-            "displayName": "QEMU virt / GCC 16 / RV64GC",
-            "description": "Bare-metal RISC-V 64-bit kernel for QEMU virt, no OpenSBI",
+            "displayName": "QEMU virt / GCC 16 / RV64GC (Release)",
+            "description": "Bare-metal RISC-V 64-bit kernel for QEMU virt, Release build",
             "generator": "Ninja",
-            "binaryDir": "${sourceDir}/build",
+            "binaryDir": "${sourceDir}/build/qemu-virt",
             "toolchainFile": "${sourceDir}/cmake/riscv64-unknown-elf.cmake",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release",
@@ -21,25 +21,23 @@
             }
         },
         {
-            "name": "qemu-virt-test",
+            "name": "qemu-virt-debug",
             "inherits": "qemu-virt",
-            "displayName": "QEMU virt / GCC 16 / RV64GC (In-Kernel Tests)",
-            "description": "Debug kernel build with KTest runner and test suites enabled",
-            "binaryDir": "${sourceDir}/build-test",
+            "displayName": "QEMU virt / GCC 16 / RV64GC (Debug)",
+            "description": "Bare-metal RISC-V 64-bit kernel for QEMU virt, Debug build",
+            "binaryDir": "${sourceDir}/build/qemu-virt-debug",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug",
-                "SEELE_TESTS": "ON"
+                "CMAKE_BUILD_TYPE": "Debug"
             }
         },
         {
-            "name": "host-test",
-            "displayName": "Host x86-64 Unit Tests (ASan + UBSan)",
-            "description": "Native host unit tests for hardware-independent kernel modules",
-            "generator": "Ninja",
-            "binaryDir": "${sourceDir}/build-host",
+            "name": "qemu-virt-test",
+            "inherits": "qemu-virt-debug",
+            "displayName": "QEMU virt / GCC 16 / RV64GC (In-Kernel Tests)",
+            "description": "Debug kernel build with KTest runner and test suites enabled",
+            "binaryDir": "${sourceDir}/build/qemu-virt-test",
             "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug",
-                "SEELE_HOST_TESTS": "ON"
+                "SEELE_TESTS": "ON"
             }
         }
     ],
@@ -49,12 +47,12 @@
             "configurePreset": "qemu-virt"
         },
         {
-            "name": "qemu-virt-test",
-            "configurePreset": "qemu-virt-test"
+            "name": "qemu-virt-debug",
+            "configurePreset": "qemu-virt-debug"
         },
         {
-            "name": "host-test",
-            "configurePreset": "host-test"
+            "name": "qemu-virt-test",
+            "configurePreset": "qemu-virt-test"
         }
     ]
 }

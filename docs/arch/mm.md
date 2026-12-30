@@ -1,6 +1,6 @@
 # 内存管理与虚拟地址空间（Sv39）
 
-本文记录 Sv39 虚拟地址空间布局、共享内核根页表冻结策略、共享内核栈窗口、用户态拷贝边界及物理页与堆的分工。接口契约与实现细节见 [vm.h](../../src/kernel/mm/vm.h)、[sv39.h](../../src/kernel/mm/sv39.h)、[kalloc.h](../../src/kernel/mm/kalloc.h) 与 [heap.h](../../src/kernel/mm/heap.h)。
+本文记录 Sv39 虚拟地址空间布局、共享内核根页表冻结策略、共享内核栈窗口、用户态拷贝边界及物理页与堆的分工。接口契约与实现细节见 [vm.h](../../kernel/mm/vm.h)、[sv39.h](../../kernel/mm/sv39.h)、[kalloc.h](../../kernel/mm/kalloc.h) 与 [heap.h](../../kernel/mm/heap.h)。
 
 ## Sv39 地址空间布局
 

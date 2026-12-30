@@ -9,7 +9,6 @@ node_modules/
 
 # CMake/Ninja build tree
 /build/
-/build-*/
 CMakeUserPresets.json
 compile_commands.json
 
