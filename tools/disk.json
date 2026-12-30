@@ -1,0 +1,35 @@
+{
+    "size": "64MiB",
+    "table": "gpt",
+    "partitions": [
+        {
+            "name": "rootfs",
+            "type": "riscv64-root",
+            "size": "remaining",
+            "fs": "fat32",
+            "label": "SEELE_ROOT",
+            "tree": {
+                "bin": {
+                    "shell": {
+                        "$src": "${buildDir}/user/shell.stripped.elf",
+                        "$mode": "0755"
+                    },
+                    "ps": {
+                        "$src": "${buildDir}/user/ps.stripped.elf",
+                        "$mode": "0755"
+                    },
+                    "mtdemo": {
+                        "$src": "${buildDir}/user/mtdemo.stripped.elf",
+                        "$mode": "0755"
+                    },
+                    "spin": {
+                        "$src": "${buildDir}/user/spin.stripped.elf",
+                        "$mode": "0755"
+                    }
+                },
+                "dev": {},
+                "tmp": {}
+            }
+        }
+    ]
+}

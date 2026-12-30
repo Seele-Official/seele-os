@@ -25,6 +25,7 @@ if(SEELE_HOST_TESTS)
 
     enable_testing()
     add_subdirectory(src/tests/host)
+    add_subdirectory(src/tools/fs_napi)
     return()
 endif()
 
@@ -66,11 +67,11 @@ target_compile_options(seele_freestanding_options INTERFACE
     -mabi=${SEELE_RISCV_ABI}
     -mcmodel=${SEELE_RISCV_CMODEL}
     $<$<COMPILE_LANGUAGE:CXX>:-freflection>
-    -ffreestanding
     $<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-threadsafe-statics>
     $<$<COMPILE_LANGUAGE:CXX>:-fno-use-cxa-atexit>
+    -ffreestanding
     -fno-stack-protector
     -fno-pic
     -fno-pie

@@ -39,9 +39,14 @@ host = { features = ["build-tools", "host"], no-default-feature = true }
 [tasks]
 setup = "pnpm install"
 format = "pre-commit run --all-files"
-disk = { cmd = "pnpm run disk --build-dir '{{ buildDir }}'", args = [{ arg = "buildDir", default = "build" }], description = "Create the 1 MiB virtio test disk in buildDir." }
+disk = { cmd = "(test -f '{{ buildDir }}/CMakeCache.txt' || cmake --preset qemu-virt -B '{{ buildDir }}') && cmake --build '{{ buildDir }}' && pnpm run disk --build-dir '{{ buildDir }}'", depends-on = ["setup", { task = "build-napi", environment = "host" }], args = [{ arg = "buildDir", default = "build" }], description = "Build disk.img (64 MiB GPT via tools/disk.json) and 1 MiB scratch.img in buildDir." }
 clean = { cmd = "cmake -E rm -rf '{{ buildDir }}'", args = [{ arg = "buildDir", default = "build" }], description = "Remove buildDir (default: build)." }
-test = { depends-on = [{ task = "test-host", environment = "host" }, "test-kernel"], description = "Run all test suites (host unit tests and in-kernel KTest)." }
+test = { depends-on = ["setup", { task = "test-host", environment = "host" }, "test-tools", "test-kernel"], description = "Run all test suites (host unit tests, TS tooling tests, and in-kernel KTest)." }
+
+[tasks.test-tools]
+cmd = "pnpm run test:tools"
+depends-on = ["setup", { task = "build-napi", environment = "host" }]
+description = "Run Node.js unit tests for tools/ (manifest, GPT, fs addon, sparse image, mkfs)."
 
 # buildDir is relative to the workspace root and defaults to "build".
 # configure / build accept positional [buildDir] [preset] (default: build, qemu-virt).
@@ -81,6 +86,10 @@ args = [
     { arg = "buildDir", default = "build-test" },
 ]
 description = "Build and run in-kernel KTest suites in QEMU (default: 4 harts, all, build-test)."
+
+[feature.host.tasks.build-napi]
+cmd = "(test -f 'build-host/CMakeCache.txt' || cmake --preset host-test -B 'build-host') && cmake --build 'build-host' --target seele_fs_napi"
+description = "Build the host Node-API filesystem addon (build-host/seele_fs_napi.node)."
 
 # pixi matches test-host arguments positionally: [filter] [buildDir].
 [feature.host.tasks.test-host]

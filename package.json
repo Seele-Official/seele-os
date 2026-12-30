@@ -10,12 +10,17 @@
     },
     "scripts": {
         "disk": "node tools/cli.ts disk",
+        "mkfs": "node tools/cli.ts mkfs",
         "qemu": "node tools/cli.ts qemu",
-        "test": "node tools/cli.ts test"
+        "test": "node tools/cli.ts test",
+        "test:tools": "node --test tools/test/*.test.ts"
     },
     "devDependencies": {
         "@types/node": "26.6.6",
         "cac": "7.1.0",
-        "prettier": "3.9.10"
+        "gpt": "^3.0.0",
+        "node-addon-api": "^8.9.2",
+        "prettier": "3.9.10",
+        "zod": "^4.6.7"
     }
 }

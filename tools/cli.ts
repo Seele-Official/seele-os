@@ -1,49 +1,154 @@
 import { spawn } from 'node:child_process';
 import { mkdir } from 'node:fs/promises';
 import { constants as osConstants } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 import cac from 'cac';
+import { z } from 'zod';
 
-import { DISK_MARKER, DISK_SIZE, createDisk } from './lib/disk.ts';
-import { buildPaths, type BuildPaths } from './lib/paths.ts';
-import { assertArtifacts, qemuArgs, qemuBinary } from './lib/qemu.ts';
+import { DISK_MARKER, DISK_SIZE, createScratchDisk } from './lib/disk.ts';
+import { buildImageFromManifest, type MkfsResult } from './lib/mkfs.ts';
+import { ROOT_DIR, buildPaths } from './lib/paths.ts';
+import { assertArtifacts, qemuArgs, qemuBinary, type QemuCommand } from './lib/qemu.ts';
 
-interface CommonOptions {
-    readonly buildDir?: unknown;
-}
+const NonEmpty = z.string().trim().min(1);
+const buildDirSchema = (fallback: string) => NonEmpty.default(fallback).transform(buildPaths);
+const PositiveInt = z
+    .union([z.number(), z.string().trim().regex(/^\d+$/).transform(Number)])
+    .pipe(z.number().int().min(1).refine(Number.isSafeInteger));
+const FilterToken = z
+    .union([z.string(), z.number().transform(String)])
+    .pipe(NonEmpty.regex(/^\S+$/, 'must not contain spaces'));
 
-interface QemuOptions extends CommonOptions {
-    readonly harts: unknown;
-    readonly append?: unknown;
-}
+const VarRecord = z
+    .preprocess(
+        (v) => (v === undefined ? [] : Array.isArray(v) ? v : [v]),
+        z.array(z.string().regex(/^[^=\s]+=.*$/s, 'expected key=value')),
+    )
+    .transform((entries) =>
+        Object.fromEntries(
+            entries.map((entry) => {
+                const eq = entry.indexOf('=');
+                return [entry.slice(0, eq), entry.slice(eq + 1)] as const;
+            }),
+        ),
+    );
 
-interface TestOptions extends CommonOptions {
-    readonly harts: unknown;
-    readonly filter: unknown;
-    readonly timeout: unknown;
+function parseOptions<T>(schema: z.ZodType<T>, raw: unknown): T {
+    const parsed = schema.safeParse(raw);
+    if (!parsed.success) {
+        throw new Error(`invalid CLI options:\n${z.prettifyError(parsed.error)}`);
+    }
+    return parsed.data;
 }
 
 const cli = cac('seele-os');
 
 cli.option('--build-dir <dir>', 'build directory, relative to the repository root');
 
-cli.command('disk', 'Create the 1 MiB virtio test disk in buildDir')
-    .example('$ seele-os disk --build-dir build-debug')
-    .action((options: CommonOptions) => createDiskImage(options));
+cli.command('mkfs', 'Build a raw or GPT disk image from a JSON manifest')
+    .option('--config <path>', 'path to the JSON image manifest')
+    .option('--output <path>', 'output image file path')
+    .option('--var <entry>', 'template variable assignment (key=value), repeatable')
+    .example(
+        '$ seele-os mkfs --config tools/disk.json --output build/disk.img --var buildDir=build',
+    )
+    .action(async (raw: unknown) => {
+        const {
+            config,
+            output,
+            var: vars,
+        } = parseOptions(z.object({ config: NonEmpty, output: NonEmpty, var: VarRecord }), raw);
+        printMkfsSummary(
+            await buildImageFromManifest({
+                configPath: resolve(config),
+                outputPath: resolve(output),
+                vars,
+                repoRoot: ROOT_DIR,
+            }),
+        );
+    });
 
-cli.command('qemu', 'Boot kernel.elf from buildDir in QEMU')
+cli.command('disk', 'Create disk.img (from tools/disk.json) and 1 MiB scratch.img in buildDir')
+    .option('--config <path>', 'JSON disk manifest path', { default: 'tools/disk.json' })
+    .example('$ seele-os disk --build-dir build-debug')
+    .action(async (raw: unknown) => {
+        const { buildDir: paths, config } = parseOptions(
+            z.object({
+                buildDir: buildDirSchema('build'),
+                config: NonEmpty.default('tools/disk.json'),
+            }),
+            raw,
+        );
+        printMkfsSummary(
+            await buildImageFromManifest({
+                configPath: resolve(ROOT_DIR, config),
+                outputPath: paths.diskImage,
+                vars: { buildDir: paths.buildDir, repoRoot: ROOT_DIR },
+                repoRoot: ROOT_DIR,
+            }),
+        );
+        await mkdir(dirname(paths.scratchDiskImage), { recursive: true });
+        await createScratchDisk(paths.scratchDiskImage);
+        console.log(
+            `[seele-os] scratch disk: ${paths.scratchDiskImage} (${DISK_SIZE} bytes, LBA 0: ${JSON.stringify(DISK_MARKER.trimEnd())})`,
+        );
+    });
+
+cli.command('qemu', 'Boot kernel.elf with disk.img in QEMU')
     .option('--harts <n>', 'number of QEMU harts, a positive integer', { default: 1 })
     .option('--append <cmdline>', 'optional kernel command line (/chosen/bootargs)')
     .example('$ seele-os qemu --harts 4 --build-dir build-debug')
-    .action((options: QemuOptions) => runQemu(options));
+    .action(async (raw: unknown) => {
+        const {
+            buildDir: paths,
+            harts,
+            append,
+        } = parseOptions(
+            z.object({
+                buildDir: buildDirSchema('build'),
+                harts: PositiveInt,
+                append: z.string().default(''),
+            }),
+            raw,
+        );
+        assertArtifacts(paths, { attachScratchDisk: false });
+        console.log(`[seele-os] qemu: ${harts} hart(s), build: ${paths.buildDir}`);
+        process.exitCode = await spawnQemu(
+            { harts, paths, append, attachScratchDisk: false },
+            { kind: 'none' },
+        );
+    });
 
 cli.command('test', 'Boot a test-enabled kernel.elf in QEMU and check its exit status')
     .option('--harts <n>', 'number of QEMU harts, a positive integer', { default: 4 })
     .option('--filter <suite>', 'suite or suite.case filter (or "all")', { default: 'all' })
     .option('--timeout <ms>', 'watchdog timeout in milliseconds', { default: 30000 })
     .example('$ seele-os test --harts 4 --filter mm --build-dir build-test')
-    .action((options: TestOptions) => runTests(options));
+    .action(async (raw: unknown) => {
+        const {
+            buildDir: paths,
+            harts,
+            filter,
+            timeout,
+        } = parseOptions(
+            z.object({
+                buildDir: buildDirSchema('build-test'),
+                harts: PositiveInt,
+                filter: FilterToken,
+                timeout: PositiveInt,
+            }),
+            raw,
+        );
+        assertArtifacts(paths, { attachScratchDisk: true });
+        console.log(
+            `[seele-os] test: ${harts} hart(s), filter: ${filter}, timeout: ${timeout} ms, build: ${paths.buildDir}`,
+        );
+        process.exitCode = await spawnQemu(
+            { harts, paths, append: `test=${filter}`, attachScratchDisk: true },
+            { kind: 'timeout', ms: timeout },
+        );
+    });
 
 cli.help();
 
@@ -55,139 +160,54 @@ try {
         cli.outputHelp();
     }
 } catch (error) {
-    console.error(`[seele-os] ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`[seele-os] ${Error.isError(error) ? error.message : String(error)}`);
     process.exitCode = 1;
 }
 
-async function createDiskImage(options: CommonOptions): Promise<void> {
-    const paths = resolveBuildPaths(options, 'build');
-
-    await mkdir(dirname(paths.diskImage), { recursive: true });
-    await createDisk(paths.diskImage);
-
-    console.log(`[seele-os] disk: ${paths.diskImage}`);
+function printMkfsSummary(result: MkfsResult): void {
     console.log(
-        `[seele-os] size: ${DISK_SIZE} bytes, LBA 0: ${JSON.stringify(DISK_MARKER.trimEnd())}`,
+        `[seele-os] mkfs (${result.table}): ${result.outputPath} (${result.totalBytes} bytes)`,
     );
+    for (const part of result.partitions) {
+        console.log(
+            `[seele-os]   ${part.name}: ${part.fs}, LBAs [${part.firstLba}, ${part.lastLba}] (${part.sizeBytes} bytes, ${part.dirCount} dirs, ${part.fileCount} files)`,
+        );
+    }
 }
 
-async function runQemu(options: QemuOptions): Promise<void> {
-    const paths = resolveBuildPaths(options, 'build');
-    const harts = requirePositiveInteger('--harts', options.harts);
-    const append = optionalString('--append', options.append);
+type Watchdog = { readonly kind: 'none' } | { readonly kind: 'timeout'; readonly ms: number };
 
-    assertArtifacts(paths);
-
-    console.log(`[seele-os] qemu: ${harts} hart(s), build: ${paths.buildDir}`);
-
-    process.exitCode = await spawnQemu({ harts, paths, append });
-}
-
-async function runTests(options: TestOptions): Promise<void> {
-    const paths = resolveBuildPaths(options, 'build-test');
-    const harts = requirePositiveInteger('--harts', options.harts);
-    const timeoutMs = requirePositiveInteger('--timeout', options.timeout);
-    const filter = requireNonEmptyString('--filter', options.filter);
-
-    assertArtifacts(paths);
-
-    const append = `test=${filter}`;
-    console.log(
-        `[seele-os] test: ${harts} hart(s), filter: ${filter}, timeout: ${timeoutMs} ms, build: ${paths.buildDir}`,
-    );
-
-    process.exitCode = await spawnQemu({ harts, paths, append }, timeoutMs);
-}
-
-async function spawnQemu(
-    command: { readonly harts: number; readonly paths: BuildPaths; readonly append?: string },
-    timeoutMs?: number,
-): Promise<number> {
+async function spawnQemu(command: QemuCommand, watchdog: Watchdog): Promise<number> {
     const child = spawn(qemuBinary(), qemuArgs(command), { stdio: 'inherit' });
+    const { promise, resolve: finish, reject } = Promise.withResolvers<number>();
+    using cleanup = new DisposableStack();
 
-    const forwardSignal = (signal: NodeJS.Signals) => {
-        if (!child.killed) {
+    const forwardSignal = (signal: NodeJS.Signals): void => {
+        if (child.exitCode === null && child.signalCode === null) {
             child.kill(signal);
         }
     };
-    process.on('SIGINT', forwardSignal);
-    process.on('SIGTERM', forwardSignal);
-
-    let timedOut = false;
-    let killEscalation: NodeJS.Timeout | undefined;
-    const timer =
-        timeoutMs !== undefined
-            ? setTimeout(() => {
-                  timedOut = true;
-                  console.error(
-                      `\n[seele-os] test timed out after ${timeoutMs} ms; terminating QEMU (pid ${String(child.pid)})`,
-                  );
-                  child.kill('SIGTERM');
-                  killEscalation = setTimeout(() => {
-                      if (child.exitCode === null && child.signalCode === null) {
-                          child.kill('SIGKILL');
-                      }
-                  }, 2000);
-                  killEscalation.unref();
-              }, timeoutMs)
-            : undefined;
-
-    try {
-        const exitCode = await new Promise<number>((resolve, reject) => {
-            child.once('error', reject);
-            child.once('exit', (code, signal) => {
-                if (timedOut) {
-                    resolve(124);
-                } else if (signal) {
-                    const signum = osConstants.signals[signal];
-                    resolve(signum ? 128 + signum : 1);
-                } else {
-                    resolve(code ?? 1);
-                }
-            });
-        });
-        return exitCode;
-    } finally {
-        if (timer !== undefined) {
-            clearTimeout(timer);
-        }
-        if (killEscalation !== undefined) {
-            clearTimeout(killEscalation);
-        }
-        process.off('SIGINT', forwardSignal);
-        process.off('SIGTERM', forwardSignal);
+    for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+        process.on(signal, forwardSignal);
+        cleanup.defer(() => process.off(signal, forwardSignal));
     }
-}
 
-function resolveBuildPaths(options: CommonOptions, defaultDir: string): BuildPaths {
-    const raw = options.buildDir ?? defaultDir;
-    if (typeof raw !== 'string' || raw.trim() === '') {
-        throw new Error('--build-dir must be a non-empty directory path');
-    }
-    return buildPaths(raw);
-}
+    child.once('error', reject);
+    child.once('exit', (code, signal) => {
+        finish(signal !== null ? 128 + (osConstants.signals[signal] ?? 1) : (code ?? 1));
+    });
 
-function requirePositiveInteger(flag: string, value: unknown): number {
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-        throw new Error(`${flag} must be a positive integer, got '${String(value)}'`);
+    if (watchdog.kind === 'timeout') {
+        const timer = setTimeout(() => {
+            console.error(
+                `\n[seele-os] test timed out after ${watchdog.ms} ms; terminating QEMU (pid ${String(child.pid)})`,
+            );
+            child.kill('SIGTERM');
+            setTimeout(() => child.kill('SIGKILL'), 2000).unref();
+            finish(124);
+        }, watchdog.ms);
+        cleanup.defer(() => clearTimeout(timer));
     }
-    return value;
-}
 
-function requireNonEmptyString(flag: string, value: unknown): string {
-    const text = typeof value === 'number' ? String(value) : value;
-    if (typeof text !== 'string' || text.trim() === '' || text.includes(' ')) {
-        throw new Error(`${flag} must be a non-empty token without spaces, got '${String(value)}'`);
-    }
-    return text;
-}
-
-function optionalString(flag: string, value: unknown): string | undefined {
-    if (value === undefined) {
-        return undefined;
-    }
-    if (typeof value !== 'string') {
-        throw new Error(`${flag} must be a string, got '${String(value)}'`);
-    }
-    return value;
+    return await promise;
 }

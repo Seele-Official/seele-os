@@ -27,11 +27,20 @@ void fill_pattern(std::span<std::byte> buf, uint64_t seed) noexcept {
     }
 }
 
+dev::BlockDevice* scratch_block_device() noexcept {
+    dev::BlockDevice* const blk1 = dev::find_block("blk1");
+    return blk1 != nullptr ? blk1 : dev::find_block("blk0");
+}
+
 KTEST_CASE(block, probe_and_disk_marker) {
     KTEST_ASSERT(!dev::block_devices().empty());
-    dev::BlockDevice* const blk = dev::find_block("blk0");
+    dev::BlockDevice* const blk = scratch_block_device();
     KTEST_ASSERT(blk != nullptr);
-    KTEST_EXPECT_EQ(blk, dev::block_device(0));
+    if(blk == dev::find_block("blk1")) {
+        KTEST_EXPECT_EQ(blk, dev::block_device(1));
+    } else {
+        KTEST_EXPECT_EQ(blk, dev::block_device(0));
+    }
     KTEST_EXPECT(blk->block_size() >= 512u);
     KTEST_EXPECT_EQ(blk->total_bytes(), uint64_t{1024 * 1024});
     KTEST_EXPECT(!blk->is_read_only());
@@ -59,7 +68,7 @@ KTEST_CASE(block, probe_and_disk_marker) {
 }
 
 KTEST_CASE(block, write_readback_and_flush) {
-    dev::BlockDevice* const blk = dev::find_block("blk0");
+    dev::BlockDevice* const blk = scratch_block_device();
     KTEST_ASSERT(blk != nullptr);
     const std::size_t bsz = blk->block_size();
     const uint64_t bcnt = blk->block_count();
@@ -106,7 +115,7 @@ KTEST_CASE(block, write_readback_and_flush) {
 }
 
 KTEST_CASE(block, scatter_gather_and_large_chunking) {
-    dev::BlockDevice* const blk = dev::find_block("blk0");
+    dev::BlockDevice* const blk = scratch_block_device();
     KTEST_ASSERT(blk != nullptr);
     const std::size_t bsz = blk->block_size();
 
@@ -141,7 +150,7 @@ KTEST_CASE(block, scatter_gather_and_large_chunking) {
 }
 
 KTEST_SMP_CASE(block, smp_concurrent_io) {
-    dev::BlockDevice* const blk = dev::find_block("blk0");
+    dev::BlockDevice* const blk = scratch_block_device();
     KTEST_ASSERT(blk != nullptr);
     const std::size_t bsz = blk->block_size();
     const uint64_t self = cpuid();

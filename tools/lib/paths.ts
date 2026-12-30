@@ -1,15 +1,13 @@
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 
-const toolsDir = dirname(fileURLToPath(import.meta.url));
-
-export const rootDir = resolve(toolsDir, '../..');
+export const ROOT_DIR = resolve(import.meta.dirname, '../..');
 
 export interface BuildPaths {
     /** Absolute path of the CMake build directory. */
     readonly buildDir: string;
     readonly kernelElf: string;
     readonly diskImage: string;
+    readonly scratchDiskImage: string;
 }
 
 /**
@@ -19,10 +17,11 @@ export interface BuildPaths {
  * (`build-debug`) and absolute paths work regardless of the current directory.
  */
 export function buildPaths(buildDir: string): BuildPaths {
-    const directory = resolve(rootDir, buildDir);
+    const directory = resolve(ROOT_DIR, buildDir);
     return {
         buildDir: directory,
         kernelElf: resolve(directory, 'kernel.elf'),
         diskImage: resolve(directory, 'disk.img'),
+        scratchDiskImage: resolve(directory, 'scratch.img'),
     };
 }

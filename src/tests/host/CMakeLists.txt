@@ -6,6 +6,7 @@ include(FatFs)
 
 add_executable(seele_host_tests
     "${PROJECT_SOURCE_DIR}/src/kernel/dev/block_device.cc"
+    "${PROJECT_SOURCE_DIR}/src/kernel/dev/gpt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/drivers/virtio/virtqueue.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fdt/fdt.cc"
     "${PROJECT_SOURCE_DIR}/src/kernel/fs/chan.cc"
@@ -27,6 +28,7 @@ add_executable(seele_host_tests
     fixed_string_test.cc
     format_test.cc
     fs_test.cc
+    gpt_test.cc
     interface_test.cc
     list_test.cc
     path_test.cc

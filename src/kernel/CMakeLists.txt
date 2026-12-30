@@ -20,6 +20,7 @@ add_executable(kernel
     arch/tvec.S
     dev/block_device.cc
     dev/char_device.cc
+    dev/gpt.cc
     dev/power.cc
     diag/console.cc
     diag/panic.cc
