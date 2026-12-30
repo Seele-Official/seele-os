@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <string.h>
 
 #include "linker.h"
@@ -212,6 +213,54 @@ KTEST_CASE(platform, char_device_read_interrupt_fast_path) {
 
     KTEST_ASSERT(!res.has_value());
     KTEST_EXPECT_EQ(res.error(), uapi::err::INTR);
+}
+
+KTEST_CASE(platform, console_helpers) {
+    using console::Level;
+
+    // Active threshold matches the configured MIN_LOG_LEVEL.
+    static_assert(console::level_enabled(Level::Debug) ==
+                  (console::MIN_LOG_LEVEL <= console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Err) ==
+                  (console::MIN_LOG_LEVEL <= console::LOG_LEVEL_ERR));
+
+    // DEBUG threshold enables every severity.
+    static_assert(console::level_enabled(Level::Debug, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_DEBUG));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_DEBUG));
+
+    // INFO threshold drops Debug only.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_INFO));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_INFO));
+
+    // WARN threshold keeps Warn and Err.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_WARN));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_WARN));
+    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_WARN));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_WARN));
+
+    // ERROR threshold keeps Err only.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_ERR));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_ERR));
+    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_ERR));
+    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_ERR));
+
+    // OFF disables every log level.
+    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_OFF));
+    static_assert(!console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
+
+    KTEST_EXPECT(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
+    KTEST_EXPECT(!console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
+    KTEST_EXPECT(!console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
+
+    KTEST_EXPECT_EQ(console::file_basename("src/kernel/mm/vm.cc"), std::string_view{"vm.cc"});
+    KTEST_EXPECT_EQ(console::file_basename("vm.cc"), std::string_view{"vm.cc"});
+    KTEST_EXPECT_EQ(console::file_basename("dir/"), std::string_view{""});
 }
 
 }  // namespace

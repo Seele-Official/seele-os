@@ -1,7 +1,9 @@
 #include "diag/panic.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <source_location>
+#include <span>
 #include <string_view>
 
 #include "arch/riscv.h"
@@ -11,6 +13,10 @@
 
 #ifndef SEELE_TESTS
 #error "SEELE_TESTS is not defined: build the kernel through CMake (see CMakeLists.txt)"
+#endif
+
+#if SEELE_TESTS
+#include "test/expect_panic.h"
 #endif
 
 namespace {
@@ -45,37 +51,80 @@ void begin_panic() noexcept {
     console::enter_panic();
 }
 
-void print_position(const char* file, int line, const char* function) noexcept {
+void print_position(const char* file,
+                    uint32_t line,
+                    uint32_t column,
+                    const char* function) noexcept {
+    const bool has_file = file != nullptr && file[0] != '\0';
+    const bool has_func = function != nullptr && function[0] != '\0';
+    if(!has_file && line == 0 && column == 0 && !has_func) {
+        return;
+    }
     const std::string_view name =
-        file != nullptr ? console::file_basename(file) : std::string_view{"(unknown)"};
-    console::println_emergency("  at {}:{} in {}",
-                               name,
-                               line,
-                               function != nullptr ? function : "(unknown)");
+        has_file ? console::file_basename(file) : std::string_view{"(unknown)"};
+    if(has_func) {
+        console::println_emergency("  at {}:{} in {}", name, line, function);
+    } else if(column != 0) {
+        console::println_emergency("  at {}:{}:{}", name, line, column);
+    } else {
+        console::println_emergency("  at {}:{}", name, line);
+    }
 }
 
-// The one printer behind SEELE_ASSERT / SEELE_DASSERT. The fields arrive split
-// apart because std::source_location exposes them that way; an empty `fmt`
-// means "no message".
-[[noreturn]] void assert_fail_impl(const char* file,
-                                   int line,
-                                   const char* function,
-                                   const char* condition,
-                                   std::string_view fmt,
-                                   format_args args) noexcept {
+// The single panic path behind panic(), debug::vpanic()/panicf(), and
+// SEELE_ASSERT / SEELE_DASSERT. Non-null `assert_cond` prefixes the message
+// with "assertion failed: <cond>"; an empty `fmt` means no message body.
+[[noreturn]] void panic_impl(const char* file,
+                             uint32_t line,
+                             uint32_t column,
+                             const char* function,
+                             const char* assert_cond,
+                             std::string_view fmt,
+                             format_args args) noexcept {
+#if SEELE_TESTS
+    if(ktest::panic_trap* const trap = ktest::take_panic_trap(); trap != nullptr) {
+        char buf[ktest::PANIC_MSG_CAPACITY]{};
+        size_t pos = 0;
+        auto append = [&](std::string_view text) noexcept {
+            const size_t rem = sizeof(buf) - pos;
+            const size_t n = text.size() < rem ? text.size() : rem;
+            for(size_t i = 0; i < n; ++i) {
+                buf[pos + i] = text[i];
+            }
+            pos += n;
+        };
+        if(assert_cond != nullptr) {
+            append("assertion failed: ");
+            append(assert_cond);
+            if(!fmt.empty()) {
+                append(": ");
+            }
+        }
+        if(!fmt.empty()) {
+            pos += vformat_to(std::span<char>{buf + pos, sizeof(buf) - pos}, fmt, args);
+        }
+        (void)trap->msg.assign(std::string_view{buf, pos});
+        ktest::resume_panic_trap(*trap);
+    }
+#endif
     // From here on every line goes through the dedicated lock-free emergency
     // output path straight to hardware polling. That lets panic() report even
     // while already holding the console or UART lock.
     begin_panic();
 
-    console::print_emergency("panic: assertion failed: {}",
-                             condition != nullptr ? condition : "(null)");
-    if(!fmt.empty()) {
-        console::print_emergency(": ");
-        console::vprint_emergency(fmt, args);
+    console::print_emergency("panic: ");
+    if(assert_cond != nullptr) {
+        console::print_emergency("assertion failed: {}", assert_cond);
+        if(!fmt.empty()) {
+            console::print_emergency(": ");
+        }
     }
-    console::println_emergency("");
-    print_position(file, line, function);
+    if(!fmt.empty()) {
+        console::vprintln_emergency(fmt, args);
+    } else {
+        console::println_emergency("");
+    }
+    print_position(file, line, column, function);
     console::println_emergency("stack trace:");
     debug::print_stacktrace();
     park();
@@ -84,33 +133,28 @@ void print_position(const char* file, int line, const char* function) noexcept {
 }  // namespace
 
 extern "C" [[noreturn]] void panic(const char* message) {
-    begin_panic();
-    console::println_emergency("panic: {}", message != nullptr ? message : "(null)");
-    console::println_emergency("stack trace:");
-    debug::print_stacktrace();
-    park();
+    const char* const text = message != nullptr ? message : "(null)";
+    panic_impl(nullptr, 0, 0, nullptr, nullptr, "{}", ::make_format_args(text));
 }
 
-void debug::vpanic(std::source_location location, std::string_view fmt, format_args args) noexcept {
-    begin_panic();
-    console::print_emergency("panic: ");
-    console::vprintln_emergency(fmt, args);
-    print_position(location.file_name(),
-                   static_cast<int>(location.line()),
-                   location.function_name());
-    console::println_emergency("stack trace:");
-    debug::print_stacktrace();
-    park();
+void debug::vpanic(const char* file,
+                   uint32_t line,
+                   uint32_t column,
+                   const char* function,
+                   std::string_view fmt,
+                   format_args args) noexcept {
+    panic_impl(file, line, column, function, nullptr, fmt, args);
 }
 
 void debug::vassert_fail(std::source_location location,
                          const char* condition,
                          std::string_view fmt,
                          format_args args) noexcept {
-    assert_fail_impl(location.file_name(),
-                     static_cast<int>(location.line()),
-                     location.function_name(),
-                     condition,
-                     fmt,
-                     args);
+    panic_impl(location.file_name(),
+               location.line(),
+               location.column(),
+               location.function_name(),
+               condition != nullptr ? condition : "(null)",
+               fmt,
+               args);
 }

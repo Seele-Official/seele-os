@@ -1,11 +1,12 @@
 #pragma once
 
-// Pure, header-only, host-testable Sv39 page-table helpers, cursor-based
+// Pure, header-only Sv39 page-table helpers, cursor-based
 // recursive range mapping (4 KiB / 2 MiB / 1 GiB leaves), and superpage-aware
 // translation.
 //
 // Unsynchronized and free of kernel allocator/lock dependencies so the same
-// code runs inside the kernel and under host GoogleTest + ASan/UBSan. Callers
+// code works with both the live kernel page-table allocator and mock table
+// pools in KTest. Callers
 // inject page-table access and allocation through a policy type `Ops` passed
 // as a template parameter satisfying `page_table_reader` / `page_table_ops`:
 //   - `static Ops::pa_to_table(Paddr pa)` -> table pointer (const-convertible

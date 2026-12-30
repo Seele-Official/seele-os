@@ -8,7 +8,7 @@
 #include <libfdt.h>
 
 #include "fdt/fdt.h"
-#include "platform/isa.h"
+#include "fdt/riscv.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -133,49 +133,49 @@ struct CpuSpec {
 
 // ---------- isa_string_has_extension ----------
 
-TEST(PlatformIsaTest, Qemu820VirtIsaStringMatchesExpectedExtensions) {
-    EXPECT_TRUE(platform::isa_string_has_extension(kQemu820VirtIsa, "sstc"));
-    EXPECT_TRUE(platform::isa_string_has_extension(kQemu820VirtIsa, "svadu"));
-    EXPECT_TRUE(platform::isa_string_has_extension(kQemu820VirtIsa, "zicsr"));
-    EXPECT_TRUE(platform::isa_string_has_extension(kQemu820VirtIsa, "zicbom"));
-    EXPECT_FALSE(platform::isa_string_has_extension(kQemu820VirtIsa, "svpbmt"));
+TEST(FdtRiscvIsaTest, Qemu820VirtIsaStringMatchesExpectedExtensions) {
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, "sstc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, "svadu"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, "zicsr"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, "zicbom"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, "svpbmt"));
 }
 
-TEST(PlatformIsaTest, StripsVersionSuffixWithoutCorruptingDigitsInName) {
+TEST(FdtRiscvIsaTest, StripsVersionSuffixWithoutCorruptingDigitsInName) {
     constexpr std::string_view isa = "rv64imafdc_sstc1p0_sv39";
-    EXPECT_TRUE(platform::isa_string_has_extension(isa, "sstc"));
-    EXPECT_TRUE(platform::isa_string_has_extension(isa, "sv39"));
-    EXPECT_FALSE(platform::isa_string_has_extension(isa, "sv"));
-    EXPECT_FALSE(platform::isa_string_has_extension(isa, "sstc1p0"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(isa, "sstc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(isa, "sv39"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension(isa, "sv"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension(isa, "sstc1p0"));
 }
 
-TEST(PlatformIsaTest, MatchesCaseInsensitively) {
+TEST(FdtRiscvIsaTest, MatchesCaseInsensitively) {
     constexpr std::string_view isa = "RV64IMAFDC_SSTC";
-    EXPECT_TRUE(platform::isa_string_has_extension(isa, "sstc"));
-    EXPECT_TRUE(platform::isa_string_has_extension(isa, "SSTC"));
-    EXPECT_TRUE(platform::isa_string_has_extension(isa, "SsTc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(isa, "sstc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(isa, "SSTC"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension(isa, "SsTc"));
 }
 
-TEST(PlatformIsaTest, RejectsPartialAndBaseOnlyMatches) {
-    EXPECT_FALSE(platform::isa_string_has_extension("rv64imafdc_sstcx_xsstc", "sstc"));
-    EXPECT_FALSE(platform::isa_string_has_extension("rv64imafdc", "imafdc"));
-    EXPECT_FALSE(platform::isa_string_has_extension("rv64imafdc", "c"));
-    EXPECT_FALSE(platform::isa_string_has_extension("rv64imafdc", "sstc"));
+TEST(FdtRiscvIsaTest, RejectsPartialAndBaseOnlyMatches) {
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("rv64imafdc_sstcx_xsstc", "sstc"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("rv64imafdc", "imafdc"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("rv64imafdc", "c"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("rv64imafdc", "sstc"));
 }
 
-TEST(PlatformIsaTest, HandlesEmptyInputsAndExtraUnderscores) {
-    EXPECT_FALSE(platform::isa_string_has_extension("", "sstc"));
-    EXPECT_FALSE(platform::isa_string_has_extension(kQemu820VirtIsa, ""));
-    EXPECT_FALSE(platform::isa_string_has_extension("", ""));
+TEST(FdtRiscvIsaTest, HandlesEmptyInputsAndExtraUnderscores) {
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("", "sstc"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension(kQemu820VirtIsa, ""));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("", ""));
 
-    EXPECT_TRUE(platform::isa_string_has_extension("rv64imafdc___sstc__", "sstc"));
-    EXPECT_TRUE(platform::isa_string_has_extension("rv64imafdc__svadu___sstc", "sstc"));
-    EXPECT_FALSE(platform::isa_string_has_extension("rv64imafdc___", "sstc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension("rv64imafdc___sstc__", "sstc"));
+    EXPECT_TRUE(fdt::riscv::isa_string_has_extension("rv64imafdc__svadu___sstc", "sstc"));
+    EXPECT_FALSE(fdt::riscv::isa_string_has_extension("rv64imafdc___", "sstc"));
 }
 
 // ---------- cpu_node_has_extension ----------
 
-TEST(PlatformIsaTest, CpuNodePrefersRiscvIsaExtensionsList) {
+TEST(FdtRiscvIsaTest, CpuNodePrefersRiscvIsaExtensionsList) {
     const auto blob = build_dtb({
         CpuSpec{
                 .hartid = 0,
@@ -197,18 +197,18 @@ TEST(PlatformIsaTest, CpuNodePrefersRiscvIsaExtensionsList) {
 
     const fdt::Node cpu0 = tree.find("/cpus/cpu@0");
     ASSERT_TRUE(cpu0.valid());
-    EXPECT_TRUE(platform::cpu_node_has_extension(cpu0, "sstc"));
-    EXPECT_TRUE(platform::cpu_node_has_extension(cpu0, "SSTC"));
-    EXPECT_FALSE(platform::cpu_node_has_extension(cpu0, "svpbmt"));
+    EXPECT_TRUE(fdt::riscv::cpu_node_has_extension(cpu0, "sstc"));
+    EXPECT_TRUE(fdt::riscv::cpu_node_has_extension(cpu0, "SSTC"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(cpu0, "svpbmt"));
 
     // riscv,isa-extensions is authoritative when present, even if riscv,isa lists sstc.
     const fdt::Node cpu1 = tree.find("/cpus/cpu@1");
     ASSERT_TRUE(cpu1.valid());
-    EXPECT_FALSE(platform::cpu_node_has_extension(cpu1, "sstc"));
-    EXPECT_TRUE(platform::cpu_node_has_extension(cpu1, "c"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(cpu1, "sstc"));
+    EXPECT_TRUE(fdt::riscv::cpu_node_has_extension(cpu1, "c"));
 }
 
-TEST(PlatformIsaTest, CpuNodeFallsBackToRiscvIsaAndHandlesMissingOrInvalid) {
+TEST(FdtRiscvIsaTest, CpuNodeFallsBackToRiscvIsaAndHandlesMissingOrInvalid) {
     const auto blob = build_dtb({
         CpuSpec{
                 .hartid = 0,
@@ -225,20 +225,20 @@ TEST(PlatformIsaTest, CpuNodeFallsBackToRiscvIsaAndHandlesMissingOrInvalid) {
 
     const fdt::Node cpu0 = tree.find("/cpus/cpu@0");
     ASSERT_TRUE(cpu0.valid());
-    EXPECT_TRUE(platform::cpu_node_has_extension(cpu0, "sstc"));
-    EXPECT_FALSE(platform::cpu_node_has_extension(cpu0, "svpbmt"));
-    EXPECT_FALSE(platform::cpu_node_has_extension(cpu0, ""));
+    EXPECT_TRUE(fdt::riscv::cpu_node_has_extension(cpu0, "sstc"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(cpu0, "svpbmt"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(cpu0, ""));
 
     const fdt::Node cpu1 = tree.find("/cpus/cpu@1");
     ASSERT_TRUE(cpu1.valid());
-    EXPECT_FALSE(platform::cpu_node_has_extension(cpu1, "sstc"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(cpu1, "sstc"));
 
-    EXPECT_FALSE(platform::cpu_node_has_extension(fdt::Node{}, "sstc"));
+    EXPECT_FALSE(fdt::riscv::cpu_node_has_extension(fdt::Node{}, "sstc"));
 }
 
 // ---------- resolve_plic_context ----------
 
-TEST(PlatformPlicTest, StandardFourHartQemuVirtLayout) {
+TEST(FdtRiscvPlicTest, StandardFourHartQemuVirtLayout) {
     const auto blob = build_dtb(
         {
             CpuSpec{.hartid = 0, .intc_phandle = 10},
@@ -253,17 +253,17 @@ TEST(PlatformPlicTest, StandardFourHartQemuVirtLayout) {
     const fdt::Node plic = tree.find("/soc/plic");
     ASSERT_TRUE(plic.valid());
 
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 0), std::optional<uint32_t>{1});
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{3});
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{5});
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 3), std::optional<uint32_t>{7});
-    EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 4).has_value());
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 0), std::optional<uint32_t>{1});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{3});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{5});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 3), std::optional<uint32_t>{7});
+    EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 4).has_value());
 
     // Verify explicit M-mode external interrupt code (11) lookup as well.
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 0, 11), std::optional<uint32_t>{0});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 0, 11), std::optional<uint32_t>{0});
 }
 
-TEST(PlatformPlicTest, AsymmetricMonitorCoreTopology) {
+TEST(FdtRiscvPlicTest, AsymmetricMonitorCoreTopology) {
     // SiFive FU740 style: hart 0 has M-mode only, harts 1..2 have M+S contexts.
     const auto blob = build_dtb(
         {
@@ -278,12 +278,12 @@ TEST(PlatformPlicTest, AsymmetricMonitorCoreTopology) {
     const fdt::Node plic = tree.find("/soc/plic");
     ASSERT_TRUE(plic.valid());
 
-    EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{2});
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{4});
+    EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{2});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{4});
 }
 
-TEST(PlatformPlicTest, PlaceholderZeroPhandleShiftsContextIndices) {
+TEST(FdtRiscvPlicTest, PlaceholderZeroPhandleShiftsContextIndices) {
     const auto blob = build_dtb(
         {
             CpuSpec{.hartid = 0, .intc_phandle = 10},
@@ -296,11 +296,11 @@ TEST(PlatformPlicTest, PlaceholderZeroPhandleShiftsContextIndices) {
     const fdt::Node plic = tree.find("/soc/plic");
     ASSERT_TRUE(plic.valid());
 
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 0), std::optional<uint32_t>{2});
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{5});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 0), std::optional<uint32_t>{2});
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{5});
 }
 
-TEST(PlatformPlicTest, DisabledCpuOrDisabledIntcAreIgnored) {
+TEST(FdtRiscvPlicTest, DisabledCpuOrDisabledIntcAreIgnored) {
     const auto blob = build_dtb(
         {
             CpuSpec{.hartid = 0, .intc_phandle = 10, .cpu_status = "disabled" },
@@ -314,12 +314,12 @@ TEST(PlatformPlicTest, DisabledCpuOrDisabledIntcAreIgnored) {
     const fdt::Node plic = tree.find("/soc/plic");
     ASSERT_TRUE(plic.valid());
 
-    EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
-    EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 1).has_value());
-    EXPECT_EQ(platform::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{5});
+    EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
+    EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 1).has_value());
+    EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 2), std::optional<uint32_t>{5});
 }
 
-TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
+TEST(FdtRiscvPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
     // Missing interrupts-extended property.
     {
         const auto blob = build_dtb(
@@ -333,9 +333,9 @@ TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
         ASSERT_TRUE(tree.valid());
         const fdt::Node plic = tree.find("/soc/plic");
         ASSERT_TRUE(plic.valid());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
-        EXPECT_FALSE(platform::resolve_plic_context(fdt::Tree{nullptr}, plic, 0).has_value());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, fdt::Node{}, 0).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(fdt::Tree{nullptr}, plic, 0).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, fdt::Node{}, 0).has_value());
     }
 
     // Invalid/unknown phandle stops parsing cleanly.
@@ -350,7 +350,7 @@ TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
         ASSERT_TRUE(tree.valid());
         const fdt::Node plic = tree.find("/soc/plic");
         ASSERT_TRUE(plic.valid());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
     }
 
     // Truncated cell after valid phandle.
@@ -365,7 +365,7 @@ TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
         ASSERT_TRUE(tree.valid());
         const fdt::Node plic = tree.find("/soc/plic");
         ASSERT_TRUE(plic.valid());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
     }
 
     // Multi-cell foreign interrupt controller (#interrupt-cells == 2) is skipped
@@ -382,8 +382,8 @@ TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
         ASSERT_TRUE(tree.valid());
         const fdt::Node plic = tree.find("/soc/plic");
         ASSERT_TRUE(plic.valid());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 0).has_value());
-        EXPECT_EQ(platform::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{2});
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 0).has_value());
+        EXPECT_EQ(fdt::riscv::resolve_plic_context(tree, plic, 1), std::optional<uint32_t>{2});
     }
 
     // Invalid #interrupt-cells (0 or > 4) aborts parsing cleanly.
@@ -399,7 +399,7 @@ TEST(PlatformPlicTest, MissingOrMalformedInterruptsExtendedReturnsNullopt) {
         ASSERT_TRUE(tree.valid());
         const fdt::Node plic = tree.find("/soc/plic");
         ASSERT_TRUE(plic.valid());
-        EXPECT_FALSE(platform::resolve_plic_context(tree, plic, 1).has_value());
+        EXPECT_FALSE(fdt::riscv::resolve_plic_context(tree, plic, 1).has_value());
     }
 }
 

@@ -4,7 +4,7 @@
 // declarations in `sbi::abi` (`arch/sbi/decl.h`) and validated against
 // `sbi::eid` (`arch/sbi/types.h`).
 //
-// Host-testable: uses C++26 reflection (`<meta>`) with no inline assembly.
+// Uses C++26 reflection (`<meta>`) with no inline assembly.
 
 #include <algorithm>
 #include <cstddef>

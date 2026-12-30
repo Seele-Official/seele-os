@@ -23,6 +23,7 @@
 #include <type_traits>
 
 #include "diag/console.h"
+#include "test/expect_panic.h"
 #include "util/format.h"
 
 namespace ktest {
@@ -73,6 +74,8 @@ public:
     void barrier() noexcept;
 
     void fail(const char* expr, std::source_location location) noexcept;
+
+    void fail_message(std::string_view message, std::source_location location) noexcept;
 
     void fail_binary(const char* op,
                      const char* lhs_expr,

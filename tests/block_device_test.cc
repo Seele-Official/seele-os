@@ -5,7 +5,6 @@
 #include <span>
 #include <vector>
 
-#include "dev/block_registry.h"
 #include "io/block_device.h"
 #include "uapi/syscall.h"
 #include <gtest/gtest.h>
@@ -137,30 +136,6 @@ TEST(BlockDeviceTest, ReadOnlyNoFlushAndCustomBlockSize) {
 
     EXPECT_TRUE(ro_disk.read_blocks(3, buf).has_value());
     EXPECT_EQ(ro_disk.read_calls, 1u);
-}
-
-TEST(BlockDeviceTest, RegistryAssignsNamesAndEnforcesCapacity) {
-    dev::BlockRegistry<8> registry{};
-    EXPECT_TRUE(registry.devices().empty());
-
-    std::vector<RamBlockDevice> disks;
-    disks.reserve(registry.CAPACITY + 1);
-    for(std::size_t i = 0; i < registry.CAPACITY + 1; ++i) {
-        disks.emplace_back(512, 4);
-    }
-
-    for(std::size_t i = 0; i < registry.CAPACITY; ++i) {
-        const auto name = registry.attach(disks[i]);
-        ASSERT_TRUE(name.has_value());
-        EXPECT_EQ(*name, "blk" + std::to_string(i));
-        EXPECT_EQ(registry.at(i), &disks[i]);
-        EXPECT_EQ(registry.find(*name), &disks[i]);
-    }
-
-    EXPECT_EQ(registry.devices().size(), registry.CAPACITY);
-    EXPECT_FALSE(registry.attach(disks[registry.CAPACITY]).has_value());
-    EXPECT_EQ(registry.at(registry.CAPACITY), nullptr);
-    EXPECT_EQ(registry.find("blk99"), nullptr);
 }
 
 TEST(BlockDeviceTest, PartitionBlockDeviceSlicingBoundsReadOnlyAndFlush) {

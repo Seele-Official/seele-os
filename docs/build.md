@@ -51,7 +51,7 @@ pixi run clean [buildDir]                          # 递归删除构建目录（
 
 ### Debug 构建与参数覆写
 
-默认 preset 为 Release（`-O2 -DNDEBUG`，日志默认编译阈值 `INFO`），所有配置均带 `-g`。Debug 构建可直接使用 `qemu-virt-debug` preset，额外开启 `_GLIBCXX_ASSERTIONS` 并将日志默认编译阈值设为 `DEBUG`（`SEELE_ASSERT` 在所有构建中均启用）：
+默认 preset 为 Release（`-O2 -DNDEBUG`，日志默认编译阈值 `INFO`，`SEELE_UBSAN=OFF`），所有配置均带 `-g`。Debug 构建可直接使用 `qemu-virt-debug` preset，额外开启 `_GLIBCXX_ASSERTIONS`、freestanding UBSan（`SEELE_UBSAN=ON`）并将日志默认编译阈值设为 `DEBUG`（`SEELE_ASSERT` 在所有构建中均启用）：
 
 ```bash
 pixi run build build/qemu-virt-debug qemu-virt-debug
@@ -67,11 +67,11 @@ pixi run build build/custom
 
 ### 三套测试的定位
 
-- **宿主机单测（`test-host`）**：运行在 `host` 环境，使用 `gxx_linux-64`（GCC 16），无 Node.js 依赖。该工程以 `host-tests` preset 构建至 `build/host-tests/`，开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，直接编译 [tests/](../tests/) 与 [kernel/portable_sources.cmake](../kernel/portable_sources.cmake) 中的纯逻辑代码。
+- **宿主机单测（`test-host`）**：运行在 `host` 环境，使用 `gxx_linux-64`（GCC 16），无 Node.js 依赖。该工程以 `host-tests` preset 构建至 `build/host-tests/`，开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，仅测试 [libs/](../libs/) 下的共享库代码，不引入 `kernel/` 头文件。
     - 通过定义 `SEELE_HOST=1`，[assert.h](../libs/util/assert.h) 将断言失败输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH`。
     - `libs/fs/` 默认注入 `fs_mutex_host`（[mutex_backend.h](../libs/fs/host/fs/mutex_backend.h)），将 `FsMutex` 切换为 `std::mutex`。
 - **TS 工具单测（`test-tools`）**：运行在 `tools` 环境，先以 `fs-napi` preset 构建 `build/fs-napi/seele_fs_napi.node`（`-O2`，不开启 ASan/UBSan 以便未插桩的 `node` 直接 `dlopen`），再执行 `node --test tools/test/*.test.ts`。该插件仅链接 `libs/fs/`，共享文件系统实现已由 `test-host` 在 ASan/UBSan 下覆盖。
-- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON`，默认目录 `build/qemu-virt-test/`），编译 [kernel/test/](../kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../kernel/test/ktest.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。运行完毕由 `sifive_test` 返回退出码 `0`/`1`，[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
+- **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON` + `SEELE_UBSAN=ON`，默认目录 `build/qemu-virt-test/`），编译 [kernel/test/](../kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../kernel/test/ktest.h)），支持 `KTEST_EXPECT_PANIC` 断言捕获（[expect_panic.h](../kernel/test/expect_panic.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。运行完毕由 `sifive_test` 返回退出码 `0`/`1`，[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线
 
@@ -80,7 +80,7 @@ pixi run build build/custom
 - **静态对象与原子宽度**：局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象。`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
     - 共享 C 字符串库（`-fno-builtin`）：[libs/libc/](../libs/libc/) 提供单目标静态库 `libc`，内核与用户态 `user_crt` 共用。
-    - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc` 与 `abort.cc`，`abort()` 与分配失败统一转入 `panic`。
+    - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc`、`abort.cc` 与 freestanding UBSan 桩 `ubsan.cc`（仅 `SEELE_UBSAN=ON` 时编译），`abort()`、UBSan 命中与分配失败统一转入 `panic`。
     - 用户态 CRT 与 `#embed` 流水线：[user/CMakeLists.txt](../user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像，由 [user_programs.cc](../kernel/proc/user_programs.cc) 通过 C++26 `#embed` 嵌入内核 `.rodata`。
     - C 字符串接口使用仓库自带 `<string.h>` 而非 `<cstring>`。
 

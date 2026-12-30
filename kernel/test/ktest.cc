@@ -46,6 +46,8 @@ std::atomic<size_t> g_workers_done{0};
 std::atomic<const test_case*> g_active_case{nullptr};
 Context g_context{};
 
+panic_trap* g_panic_traps[MAX_HARTS]{};
+
 void wake_worker(size_t hart) noexcept {
     proc::Thread* target = nullptr;
     {
@@ -154,6 +156,97 @@ void verify_hart_postconditions(const test_case& tc) noexcept {
 
 }  // namespace
 
+panic_trap* take_panic_trap() noexcept {
+    const uint64_t self = cpuid();
+    if(self >= MAX_HARTS || g_panic_traps[self] == nullptr) {
+        return nullptr;
+    }
+    const bool prev_sie = riscv::is_intr_on();
+    riscv::intr_off();
+    panic_trap* const trap = g_panic_traps[self];
+    if(trap == nullptr || trap->owner != sched::current()) {
+        riscv::intr_restore(prev_sie);
+        return nullptr;
+    }
+    g_panic_traps[self] = nullptr;
+    return trap;
+}
+
+void resume_panic_trap(const panic_trap& trap) noexcept {
+    ktest_longjmp(&trap.jmp, 1);
+}
+
+bool catch_panic(void (*fn)(void*) noexcept,
+                 void* ctx,
+                 FixedString<PANIC_MSG_CAPACITY>& out_msg) noexcept {
+    SEELE_ASSERT(Spinlock::held_depth() == 0,
+                 "ktest::catch_panic: cannot install panic trap while holding spinlock(s)");
+
+    const uint64_t self = cpuid();
+    SEELE_ASSERT(self < MAX_HARTS, "ktest::catch_panic: invalid cpuid {}", self);
+    SEELE_ASSERT(g_panic_traps[self] == nullptr,
+                 "ktest::catch_panic: nested panic traps are not supported");
+
+    const bool saved_sie = riscv::is_intr_on();
+    panic_trap trap{};
+    trap.owner = sched::current();
+    g_panic_traps[self] = &trap;
+
+    if(ktest_setjmp(&trap.jmp) == 0) {
+        fn(ctx);
+        g_panic_traps[self] = nullptr;
+        return false;
+    }
+
+    SEELE_ASSERT(Spinlock::held_depth() == 0,
+                 "ktest::catch_panic: panicked while holding {} spinlock(s)",
+                 Spinlock::held_depth());
+    riscv::intr_restore(saved_sie);
+    out_msg = trap.msg;
+    return true;
+}
+
+void expect_panic_impl(void (*fn)(void*) noexcept,
+                       void* ctx,
+                       std::string_view expected_substr,
+                       const char* expr_text,
+                       std::source_location location) noexcept {
+    FixedString<PANIC_MSG_CAPACITY> msg{};
+    if(!catch_panic(fn, ctx, msg)) {
+        char err[384]{};
+        const size_t n = format_to(std::span<char>{err},
+                                   "expected panic containing '{}' in `{}`",
+                                   expected_substr,
+                                   expr_text != nullptr ? expr_text : "(null)");
+        g_context.fail_message(std::string_view{err, n}, location);
+        return;
+    }
+
+    if(!expected_substr.empty() && msg.view().find(expected_substr) == std::string_view::npos) {
+        char err[512]{};
+        const size_t n = format_to(std::span<char>{err},
+                                   "panic message mismatch: expected substring '{}', got '{}'",
+                                   expected_substr,
+                                   msg.view());
+        g_context.fail_message(std::string_view{err, n}, location);
+    }
+}
+
+namespace {
+
+KTEST_CASE(ktest, panic_catch) {
+    FixedString<PANIC_MSG_CAPACITY> msg{};
+    const bool caught = catch_panic([](void*) noexcept {}, nullptr, msg);
+    KTEST_EXPECT(!caught);
+
+    KTEST_EXPECT_PANIC(panic("direct panic msg"), "direct panic msg");
+    KTEST_EXPECT_PANIC(SEELE_PANIC("formatted panic {}", 42), "formatted panic 42");
+    KTEST_EXPECT_PANIC(SEELE_ASSERT(1 == 2, "assert detail {}", 7),
+                       "assertion failed: 1 == 2: assert detail 7");
+}
+
+}  // namespace
+
 Context& current() noexcept {
     return g_context;
 }
@@ -179,6 +272,15 @@ void Context::fail(const char* expr, std::source_location location) noexcept {
             location.line(),
             cpuid(),
             expr);
+}
+
+void Context::fail_message(std::string_view message, std::source_location location) noexcept {
+    m_failures.fetch_add(1, std::memory_order_acq_rel);
+    println("  [FAIL] {}:{} (hart {}): {}",
+            console::file_basename(location.file_name()),
+            location.line(),
+            cpuid(),
+            message);
 }
 
 void Context::fail_binary(const char* op,

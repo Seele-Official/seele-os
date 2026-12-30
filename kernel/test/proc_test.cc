@@ -7,7 +7,10 @@
 
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/sbi/table.h"
+#include "arch/sbi/types.h"
 #include "concurrency/intr_guard.h"
+#include "diag/console.h"
 #include "fs/namespace.h"
 #include "fs/open_file.h"
 #include "fs/types.h"
@@ -16,6 +19,7 @@
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "platform/platform.h"
+#include "proc/elf_format.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "sched/schedule.h"
@@ -23,6 +27,7 @@
 #include "uapi/syscall.h"
 #include "uapi/syscall_table.h"
 #include "util/enum.h"
+#include "util/format.h"
 
 namespace {
 
@@ -433,7 +438,72 @@ KTEST_SMP_CASE(proc, smp_multithread_process_exit) {
     ktest::barrier();
 }
 
+consteval bool check_sbi_table_metadata() noexcept {
+    size_t sbi_count = 0;
+    size_t spec_version_arity = 99;
+    size_t hart_start_arity = 0;
+    size_t sfence_asid_arity = 0;
+    size_t fwft_set_arity = 0;
+    size_t fwft_get_arity = 0;
+
+    template for(constexpr sbi::call_desc entry: sbi::SBI_TABLE) {
+        constexpr auto eid = entry.eid;
+        constexpr auto fid = entry.fid;
+        constexpr auto name = entry.name();
+        constexpr size_t arity = std::meta::parameters_of(entry.fn).size();
+        ++sbi_count;
+        if(sbi::call_name(eid, fid).value_or("") != name) {
+            return false;
+        }
+        if constexpr(eid == sbi::eid::BASE && fid == 0) {
+            spec_version_arity = arity;
+        } else if constexpr(eid == sbi::eid::HSM && fid == 0) {
+            hart_start_arity = arity;
+        } else if constexpr(eid == sbi::eid::RFNC && fid == 2) {
+            sfence_asid_arity = arity;
+        } else if constexpr(eid == sbi::eid::FWFT && fid == 0) {
+            fwft_set_arity = arity;
+        } else if constexpr(eid == sbi::eid::FWFT && fid == 1) {
+            fwft_get_arity = arity;
+        }
+    }
+
+    return sbi_count == 22 && spec_version_arity == 0 && hart_start_arity == 3 &&
+           sfence_asid_arity == 5 && fwft_set_arity == 3 && fwft_get_arity == 1 &&
+           !sbi::call_name(sbi::eid::BASE, 7).has_value();
+}
+
 KTEST_CASE(proc, reflection_metadata) {
+    // Empty strong-typedef enums stay safe and return nullopt/fallback.
+    static_assert(enum_name(paddr(0)) == std::nullopt);
+    static_assert(enum_name(Vaddr{}, "none") == "none");
+    static_assert(enum_cast<Paddr>(0ull) == std::nullopt);
+
+    // Compile-time verification of reflected SBI metadata.
+    static_assert(sbi::SBI_CALL_COUNT == 22);
+    static_assert(sbi::SBI_TABLE.size() == 22);
+    static_assert(sbi::call_name(sbi::eid::BASE, 0) == std::string_view{"sbi_get_spec_version"});
+    static_assert(sbi::call_name(sbi::eid::BASE, 6) == std::string_view{"sbi_get_mimpid"});
+    static_assert(sbi::call_name(sbi::eid::TIME, 0) == std::string_view{"sbi_set_timer"});
+    static_assert(sbi::call_name(sbi::eid::IPI, 0) == std::string_view{"sbi_send_ipi"});
+    static_assert(sbi::call_name(sbi::eid::RFNC, 0) == std::string_view{"sbi_remote_fence_i"});
+    static_assert(sbi::call_name(sbi::eid::RFNC, 2) ==
+                  std::string_view{"sbi_remote_sfence_vma_asid"});
+    static_assert(sbi::call_name(sbi::eid::HSM, 0) == std::string_view{"sbi_hart_start"});
+    static_assert(sbi::call_name(sbi::eid::HSM, 3) == std::string_view{"sbi_hart_suspend"});
+    static_assert(sbi::call_name(sbi::eid::SRST, 0) == std::string_view{"sbi_system_reset"});
+    static_assert(sbi::call_name(sbi::eid::DBCN, 2) ==
+                  std::string_view{"sbi_debug_console_write_byte"});
+    static_assert(sbi::call_name(sbi::eid::FWFT, 0) == std::string_view{"sbi_fwft_set"});
+    static_assert(sbi::call_name(sbi::eid::FWFT, 1) == std::string_view{"sbi_fwft_get"});
+    static_assert(sbi::call_name(sbi::eid::FWFT, 99) == std::nullopt);
+    static_assert(sbi::call_name(0xdeadbeefull, 0) == std::nullopt);
+
+    static_assert(formattable<sbi::Error>);
+    static_assert(BitmaskEnum<sbi::FwftFlags>);
+    static_assert(formattable<console::Level>);
+    static_assert(formattable<elf::Error>);
+
     KTEST_EXPECT_EQ(enum_name(proc::ThreadState::Created, "unknown"), "created");
     KTEST_EXPECT_EQ(enum_name(proc::ThreadState::BlockingKillable, "unknown"),
                     "blocking(killable)");
@@ -449,6 +519,42 @@ KTEST_CASE(proc, reflection_metadata) {
     KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::GETCWD).value_or(""), "sys_getcwd");
     KTEST_EXPECT_EQ(uapi::syscall_name(uapi::sys::SPAWN).value_or(""), "sys_spawn");
     KTEST_EXPECT(!uapi::syscall_name(999999).has_value());
+
+    // Project enum labels.
+    KTEST_EXPECT_EQ(enum_name(console::Level::Debug), "[DEBUG] ");
+    KTEST_EXPECT_EQ(enum_name(console::Level::Info), "[INFO] ");
+    KTEST_EXPECT_EQ(enum_name(console::Level::Warn), "[WARN] ");
+    KTEST_EXPECT_EQ(enum_name(console::Level::Err), "[ERROR] ");
+
+    KTEST_EXPECT_EQ(elf::error_name(elf::Error::Ok), "ok");
+    KTEST_EXPECT_EQ(elf::error_name(elf::Error::BadMagic), "invalid ELF magic");
+    KTEST_EXPECT_EQ(elf::error_name(elf::Error::BadSegmentFlags),
+                    "invalid or non-W^X segment permissions");
+    KTEST_EXPECT_EQ(elf::error_name(static_cast<elf::Error>(255)), "unknown");
+
+    // Project enum formatting.
+    char fmt_buf[128]{};
+    const size_t fmt_n = format_to(std::span<char>{fmt_buf},
+                                   "{}|{}|{}|{}|{:<8}|{}",
+                                   console::Level::Warn,
+                                   static_cast<console::Level>(99),
+                                   elf::Error::BadMagic,
+                                   static_cast<elf::Error>(99),
+                                   uapi::ProcState::Alive,
+                                   static_cast<uapi::ProcState>(99));
+    KTEST_EXPECT_EQ(std::string_view(fmt_buf, fmt_n),
+                    "[WARN] |[UNKNOWN] |invalid ELF magic|unknown|alive   |unknown");
+
+    // Reflected SBI table metadata (evaluated at compile time to avoid GCC 16
+    // early_uninit ICE when combining `template for` with UBSan at -O0).
+    static_assert(check_sbi_table_metadata());
+
+    KTEST_EXPECT_EQ(enum_name(sbi::Error::Success), "SBI_SUCCESS");
+    KTEST_EXPECT_EQ(enum_name(sbi::Error::NotSupported), "SBI_ERR_NOT_SUPPORTED");
+    KTEST_EXPECT_EQ(enum_name(sbi::Error::DeniedLocked), "SBI_ERR_DENIED_LOCKED");
+
+    KTEST_EXPECT(has_flag(sbi::FwftFlags::Lock, sbi::FwftFlags::Lock));
+    KTEST_EXPECT(!has_flag(sbi::FwftFlags::None, sbi::FwftFlags::Lock));
 }
 
 KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {

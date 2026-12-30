@@ -19,15 +19,16 @@
 #include <string_view>
 #include <type_traits>
 
-#include "mm/addr.h"
+#include "util/range_set.h"
 
 namespace fdt {
 
-// Maximum depth Tree::walk() descends below the root node (-DSEELE_FDT_MAX_DEPTH).
-#ifndef SEELE_FDT_MAX_DEPTH
-#error "SEELE_FDT_MAX_DEPTH is not defined: build the kernel through CMake (see CMakeLists.txt)"
-#endif
-constexpr uint32_t MAX_DEPTH = SEELE_FDT_MAX_DEPTH;
+// Default maximum depth Tree::walk() descends below the root node.
+inline constexpr uint32_t DEFAULT_MAX_DEPTH = 32;
+
+// Raw unsigned address/size range decoded from a devicetree property before
+// platform bus translation.
+using addr_range = value_range<uint64_t>;
 
 // Read a big-endian cell without requiring alignment. Avoids std::byteswap,
 // which lowers to libgcc's __bswapsi2/__bswapdi2 on rv64gc without Zbb.
@@ -173,7 +174,7 @@ private:
     size_t m_size = 0;
 };
 
-// Range-for view over non-zero `phys_range` entries of a `reg` property.
+// Range-for view over non-zero `addr_range` entries of a `reg` property.
 // Supports 1- or 2-cell addresses and sizes; skips zero-length entries.
 class RegRange {
 public:
@@ -181,7 +182,7 @@ public:
     public:
         constexpr Iterator() noexcept = default;
 
-        [[nodiscard]] constexpr phys_range operator* () const noexcept {
+        [[nodiscard]] constexpr addr_range operator* () const noexcept {
             return m_current;
         }
 
@@ -207,7 +208,7 @@ public:
         Property m_reg{};
         cell_counts m_cells{};
         size_t m_offset = 0;
-        phys_range m_current{};
+        addr_range m_current{};
         bool m_done = true;
     };
 
@@ -235,7 +236,7 @@ public:
     public:
         constexpr Iterator() noexcept = default;
 
-        [[nodiscard]] constexpr phys_range operator* () const noexcept {
+        [[nodiscard]] constexpr addr_range operator* () const noexcept {
             return m_current;
         }
 
@@ -260,7 +261,7 @@ public:
 
         const Tree* m_tree = nullptr;
         uint32_t m_offset = 0;
-        phys_range m_current{};
+        addr_range m_current{};
         bool m_done = true;
     };
 
@@ -418,11 +419,11 @@ public:
     [[nodiscard]] Node by_phandle(uint32_t phandle) const noexcept;
     [[nodiscard]] ReservedRange reserved_regions() const noexcept;
 
-    // Non-recursive pre-order depth-first walk capped at MAX_DEPTH.
+    // Non-recursive pre-order depth-first walk capped at `MaxDepth`.
     // `fn` may accept either `(Node)` or `(Node, std::span<const Node> ancestors)`
     // (root-to-parent order) and returns `WalkAction`. When `truncated` is
-    // non-null, it is set to true if any subtree was cut off by MAX_DEPTH.
-    template <typename Fn>
+    // non-null, it is set to true if any subtree was cut off by `MaxDepth`.
+    template <uint32_t MaxDepth = DEFAULT_MAX_DEPTH, typename Fn>
     void walk(Fn&& fn, bool* truncated = nullptr) const noexcept {
         auto thunk =
             [](Node node, std::span<const Node> ancestors, void* ctx) noexcept -> WalkAction {
@@ -434,7 +435,8 @@ public:
                 return visitor(node);
             }
         };
-        walk_raw(thunk, &fn, truncated);
+        Node ancestors[MaxDepth + 1]{};
+        walk_raw(thunk, &fn, std::span<Node>{ancestors, MaxDepth + 1}, truncated);
     }
 
 private:
@@ -445,7 +447,10 @@ private:
                                         std::span<const Node> ancestors,
                                         void* ctx) noexcept;
 
-    void walk_raw(WalkCallback callback, void* ctx, bool* truncated) const noexcept;
+    void walk_raw(WalkCallback callback,
+                  void* ctx,
+                  std::span<Node> ancestors_buf,
+                  bool* truncated) const noexcept;
 
     [[nodiscard]] bool contains(uint32_t offset, size_t length) const noexcept;
     [[nodiscard]] bool read_u32(uint32_t offset, uint32_t& value) const noexcept;

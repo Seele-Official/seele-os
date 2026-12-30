@@ -23,6 +23,8 @@ set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_ASM_FLAGS_RELEASE "-O2")
 
+include(KernelConfig)
+
 # RV64GC = IMAFD + C, plus Zicsr/Zifencei for CSR access and the
 # standard F/D floating-point registers. The ABI is lp64d (hardware double).
 set(SEELE_RISCV_ARCH   "rv64gc"  CACHE STRING "RISC-V ISA string")
@@ -65,8 +67,16 @@ add_library(build_options INTERFACE)
 target_link_libraries(build_options INTERFACE freestanding_options)
 target_compile_definitions(build_options INTERFACE
     SEELE_KERNEL=1
+    SEELE_UBSAN=${SEELE_UBSAN_VALUE}
     $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
 )
+if(SEELE_UBSAN)
+    target_compile_options(build_options INTERFACE
+        $<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=undefined>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-fno-sanitize=vptr>
+        $<$<COMPILE_LANGUAGE:C,CXX>:-fno-sanitize-recover=all>
+    )
+endif()
 
 add_subdirectory(kernel/fs/backend)
 set(SEELE_FS_MUTEX_TARGET kernel_fs_mutex)

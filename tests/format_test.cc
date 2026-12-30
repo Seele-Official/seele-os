@@ -7,8 +7,6 @@
 #include <string_view>
 #include <type_traits>
 
-#include "diag/console.h"
-#include "mm/addr.h"
 #include "util/format.h"
 #include "util/static_str.h"
 #include <gtest/gtest.h>
@@ -197,7 +195,7 @@ struct StaticStringTag {
     static constexpr StaticString value = Value;
 };
 
-TEST(FormatTest, StaticStringAndBasename) {
+TEST(FormatTest, StaticString) {
     // Structural view backed by canonicalized static NUL-terminated storage.
     constexpr StaticString empty{};
     static_assert(empty.empty());
@@ -263,52 +261,6 @@ TEST(FormatTest, StaticStringAndBasename) {
     constexpr auto fmt_empty = format_staticstr("");
     static_assert(fmt_empty.empty());
     static_assert(fmt_empty.data()[0] == '\0');
-
-    EXPECT_EQ(console::file_basename("src/kernel/mm/vm.cc"), "vm.cc");
-    EXPECT_EQ(console::file_basename("vm.cc"), "vm.cc");
-    EXPECT_EQ(console::file_basename("dir/"), "");
-}
-
-TEST(FormatTest, ConsoleLogLevelFilter) {
-    using console::Level;
-
-    static_assert(console::MIN_LOG_LEVEL == console::LOG_LEVEL_DEBUG);
-    static_assert(console::level_enabled(Level::Debug));
-    static_assert(console::level_enabled(Level::Err));
-
-    // DEBUG threshold enables every severity.
-    static_assert(console::level_enabled(Level::Debug, console::LOG_LEVEL_DEBUG));
-    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_DEBUG));
-    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_DEBUG));
-    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_DEBUG));
-
-    // INFO threshold drops Debug only.
-    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
-    static_assert(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
-    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_INFO));
-    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_INFO));
-
-    // WARN threshold keeps Warn and Err.
-    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_WARN));
-    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_WARN));
-    static_assert(console::level_enabled(Level::Warn, console::LOG_LEVEL_WARN));
-    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_WARN));
-
-    // ERROR threshold keeps Err only.
-    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_ERR));
-    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_ERR));
-    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_ERR));
-    static_assert(console::level_enabled(Level::Err, console::LOG_LEVEL_ERR));
-
-    // OFF disables every log level.
-    static_assert(!console::level_enabled(Level::Debug, console::LOG_LEVEL_OFF));
-    static_assert(!console::level_enabled(Level::Info, console::LOG_LEVEL_OFF));
-    static_assert(!console::level_enabled(Level::Warn, console::LOG_LEVEL_OFF));
-    static_assert(!console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
-
-    EXPECT_TRUE(console::level_enabled(Level::Info, console::LOG_LEVEL_INFO));
-    EXPECT_FALSE(console::level_enabled(Level::Debug, console::LOG_LEVEL_INFO));
-    EXPECT_FALSE(console::level_enabled(Level::Err, console::LOG_LEVEL_OFF));
 }
 
 TEST(FormatTest, FormatToSink) {
@@ -508,24 +460,6 @@ TEST(FormatTest, CustomFormatterAndRecursion) {
                                             TaggedLabel{"ok"});
     static_assert(built == "(1, 10)|2,3|(0xa, 0xb)|[ok]");
     EXPECT_EQ(built.view(), "(1, 10)|2,3|(0xa, 0xb)|[ok]");
-}
-
-TEST(FormatTest, AddressFormatters) {
-    static_assert(formattable<Paddr>);
-    static_assert(formattable<Vaddr>);
-
-    const Paddr pa = paddr(0x8020'0000ull);
-    const Vaddr va = vaddr(0xffff'ffc0'0000'1000ull);
-
-    StringSink sink;
-    const size_t n = format_to(sink, "{}|{:#x}|{:018X}|{:d}|{}", pa, pa, pa, paddr(42), va);
-    EXPECT_EQ(n, sink.output.size());
-    EXPECT_EQ(sink.output,
-              "0x0000000080200000|0x80200000|000000000080200000|42|0xffffffc000001000");
-
-    constexpr auto built = format_staticstr("pa={} va={:#x}", paddr(0x1000), vaddr(0x2000));
-    static_assert(built == "pa=0x0000000000001000 va=0x2000");
-    EXPECT_EQ(built.view(), "pa=0x0000000000001000 va=0x2000");
 }
 
 }  // namespace

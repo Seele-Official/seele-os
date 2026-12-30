@@ -3,7 +3,7 @@
 // VirtIO 1.2 Split Virtqueue ring layout and descriptor-chain state machine.
 //
 // Depends only on freestanding standard headers and `util/assert.h` so it can
-// be exercised directly in the host test suite under ASan/UBSan. Caller owns
+// be exercised in isolation by in-kernel unit tests. Caller owns
 // both the backing DMA memory (one contiguous aligned buffer) and external
 // locking.
 

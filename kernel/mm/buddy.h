@@ -1,6 +1,6 @@
 #pragma once
 
-// Pure, host-testable buddy allocator core for one physical RAM zone
+// Pure, self-contained buddy allocator core for one physical RAM zone
 // (single `is_free` bitmap; callers supply explicit block order on free).
 //
 // Each zone indexes blocks in a coordinate frame aligned outward to
@@ -100,7 +100,7 @@ public:
 
     // Return a previously allocated block of `2^order` pages to the zone and
     // coalesce with free buddies. Checks alignment, zone bounds, and both
-    // direct and ancestor `is_free` bits in every build; Debug/host builds
+    // direct and ancestor `is_free` bits in every build; Debug builds
     // also verify that no descendant block (orders `0..order-1`) is already
     // marked free. Panics on invalid order, misaligned or interior addresses,
     // out-of-zone addresses, double-free, or wrong-order free.

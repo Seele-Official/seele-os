@@ -1,4 +1,4 @@
-#include "dev/gpt.h"
+#include "gpt/gpt.h"
 
 #include <algorithm>
 #include <array>
@@ -11,7 +11,7 @@
 #include "uapi/syscall.h"
 #include "util/ascii.h"
 
-namespace dev::gpt {
+namespace gpt {
 
 namespace {
 
@@ -226,4 +226,4 @@ Result<table> parse(io::BlockDevice& disk) noexcept {
     return out;
 }
 
-}  // namespace dev::gpt
+}  // namespace gpt

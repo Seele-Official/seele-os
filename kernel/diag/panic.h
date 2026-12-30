@@ -16,6 +16,7 @@
 // Assertion macros (`SEELE_ASSERT*`, `SEELE_DASSERT*`, `SEELE_ASSUME`) live in
 // `util/assert.h` and route to `debug::vassert_fail()` in panic.cc.
 
+#include <cstdint>
 #include <source_location>
 #include <string_view>
 
@@ -28,12 +29,27 @@ extern "C" [[noreturn]] void panic(const char* message);
 
 namespace debug {
 
-// Print "panic: <message>", the caller's source position and the stack trace,
-// then park the hart. The message is formatted like println(): the literal is
-// checked at the call site and the arguments follow the same grammar.
-[[noreturn]] void vpanic(std::source_location location,
+// Print "panic: <message>", the source position when present, and the stack
+// trace, then park the hart. The message is formatted like println(): the
+// literal is checked at the call site and the arguments follow the same
+// grammar.
+[[noreturn]] void vpanic(const char* file,
+                         uint32_t line,
+                         uint32_t column,
+                         const char* function,
                          std::string_view fmt,
                          format_args args) noexcept;
+
+[[noreturn]] inline void vpanic(std::source_location location,
+                                std::string_view fmt,
+                                format_args args) noexcept {
+    vpanic(location.file_name(),
+           location.line(),
+           location.column(),
+           location.function_name(),
+           fmt,
+           args);
+}
 
 template <typename... Args>
 [[noreturn]] void panicf(std::source_location location,

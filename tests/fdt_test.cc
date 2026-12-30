@@ -106,12 +106,12 @@ TEST(FdtTest, ValidQueriesAndUnalignedBlob) {
     ASSERT_TRUE(tree.valid());
     EXPECT_EQ(tree.size(), static_cast<uint32_t>(aligned.size()));
 
-    std::vector<phys_range> rsv;
-    for(const phys_range r: tree.reserved_regions()) {
+    std::vector<fdt::addr_range> rsv;
+    for(const fdt::addr_range r: tree.reserved_regions()) {
         rsv.push_back(r);
     }
     ASSERT_EQ(rsv.size(), size_t{1});
-    EXPECT_EQ(rsv[0].base, paddr(0x8000'0000));
+    EXPECT_EQ(rsv[0].base, uint64_t{0x8000'0000});
     EXPECT_EQ(rsv[0].size, uint64_t{0x2000});
 
     const fdt::Node cpu0 = tree.find("/cpus/cpu@0");
@@ -136,12 +136,12 @@ TEST(FdtTest, ValidQueriesAndUnalignedBlob) {
     EXPECT_EQ(tree.by_phandle(0x2b), uart);
     EXPECT_FALSE(tree.by_phandle(0x99).valid());
 
-    std::vector<phys_range> regs;
-    for(const phys_range r: uart.regs()) {
+    std::vector<fdt::addr_range> regs;
+    for(const fdt::addr_range r: uart.regs()) {
         regs.push_back(r);
     }
     ASSERT_EQ(regs.size(), size_t{1});
-    EXPECT_EQ(regs[0].base, paddr(0x1000'0000));
+    EXPECT_EQ(regs[0].base, uint64_t{0x1000'0000});
     EXPECT_EQ(regs[0].size, uint64_t{0x100});
 
     size_t visited_without_cpus = 0;
@@ -208,7 +208,7 @@ TEST(FdtTest, ReservedMemoryNoMap) {
             EXPECT_EQ(child.name(), "nomap@80200000");
             auto it = child.regs().begin();
             ASSERT_NE(it, child.regs().end());
-            EXPECT_EQ((*it).base, paddr(0x8020'0000));
+            EXPECT_EQ((*it).base, uint64_t{0x8020'0000});
             EXPECT_EQ((*it).size, uint64_t{0x2000});
         } else {
             EXPECT_EQ(child.name(), "normal@80100000");
@@ -219,16 +219,16 @@ TEST(FdtTest, ReservedMemoryNoMap) {
 }
 
 TEST(FdtTest, MaxDepthTruncation) {
-    std::vector<std::byte> blob(4096 + (size_t{fdt::MAX_DEPTH} + 4) * 32);
+    std::vector<std::byte> blob(4096 + (size_t{fdt::DEFAULT_MAX_DEPTH} + 4) * 32);
     void* fdt = blob.data();
 
     ASSERT_EQ(fdt_create(fdt, static_cast<int>(blob.size())), 0);
     ASSERT_EQ(fdt_finish_reservemap(fdt), 0);
     ASSERT_EQ(fdt_begin_node(fdt, ""), 0);
-    for(uint32_t d = 0; d < fdt::MAX_DEPTH + 3; ++d) {
+    for(uint32_t d = 0; d < fdt::DEFAULT_MAX_DEPTH + 3; ++d) {
         ASSERT_EQ(fdt_begin_node(fdt, "n"), 0);
     }
-    for(uint32_t d = 0; d < fdt::MAX_DEPTH + 3; ++d) {
+    for(uint32_t d = 0; d < fdt::DEFAULT_MAX_DEPTH + 3; ++d) {
         ASSERT_EQ(fdt_end_node(fdt), 0);
     }
     ASSERT_EQ(fdt_end_node(fdt), 0);
@@ -247,14 +247,25 @@ TEST(FdtTest, MaxDepthTruncation) {
         },
         &truncated);
     EXPECT_TRUE(truncated);
-    EXPECT_EQ(visited, size_t{fdt::MAX_DEPTH + 1});
+    EXPECT_EQ(visited, size_t{fdt::DEFAULT_MAX_DEPTH + 1});
+
+    bool custom_truncated = false;
+    size_t custom_visited = 0;
+    tree.walk<4>(
+        [&](fdt::Node) noexcept {
+            ++custom_visited;
+            return fdt::WalkAction::Continue;
+        },
+        &custom_truncated);
+    EXPECT_TRUE(custom_truncated);
+    EXPECT_EQ(custom_visited, size_t{5});
 }
 
 void exercise_tree_queries(const std::byte* data, size_t size) {
     std::vector<std::byte> tight(data, data + size);
     const fdt::Tree tree{tight.empty() ? nullptr : tight.data()};
     (void)tree.valid();
-    for(const phys_range r: tree.reserved_regions()) {
+    for(const fdt::addr_range r: tree.reserved_regions()) {
         (void)r;
     }
     (void)tree.find("/cpus/cpu@0");
@@ -269,7 +280,7 @@ void exercise_tree_queries(const std::byte* data, size_t size) {
             (void)node.enabled();
             (void)node.is_compatible("ns16550a");
             (void)node.reg_address();
-            for(const phys_range r: node.regs(ancestors)) {
+            for(const fdt::addr_range r: node.regs(ancestors)) {
                 (void)r;
             }
             return fdt::WalkAction::Continue;

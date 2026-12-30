@@ -12,11 +12,11 @@
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "fdt/fdt.h"
+#include "fdt/riscv.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
 #include "platform/device.h"
 #include "platform/early_console.h"
-#include "platform/isa.h"
 
 namespace platform {
 namespace {
@@ -82,17 +82,18 @@ void collect_memory(const fdt::Tree& tree,
         add_required(reserved, phys_range{dtb, tree.size()}, "reserved");
     }
 
-    tree.walk([&](fdt::Node node, std::span<const fdt::Node> ancestors) noexcept {
-        if(const auto type = node.property("device_type").string(); type && *type == "memory") {
-            for(const phys_range bank: node.regs(ancestors)) {
-                add_usable(usable, bank, usable_overflow);
+    tree.walk<SEELE_FDT_MAX_DEPTH>(
+        [&](fdt::Node node, std::span<const fdt::Node> ancestors) noexcept {
+            if(const auto type = node.property("device_type").string(); type && *type == "memory") {
+                for(const fdt::addr_range bank: node.regs(ancestors)) {
+                    add_usable(usable, phys_range{paddr(bank.base), bank.size}, usable_overflow);
+                }
             }
-        }
-        return fdt::WalkAction::Continue;
-    });
+            return fdt::WalkAction::Continue;
+        });
 
-    for(const phys_range entry: tree.reserved_regions()) {
-        add_required(reserved, entry, "reserved");
+    for(const fdt::addr_range entry: tree.reserved_regions()) {
+        add_required(reserved, phys_range{paddr(entry.base), entry.size}, "reserved");
     }
 
     if(const fdt::Node reserved_memory = tree.find("/reserved-memory");
@@ -102,10 +103,11 @@ void collect_memory(const fdt::Tree& tree,
                 continue;
             }
             const bool is_no_map = child.property("no-map").boolean();
-            for(const phys_range entry: child.regs()) {
-                add_required(reserved, entry, "reserved");
+            for(const fdt::addr_range entry: child.regs()) {
+                const phys_range phys{paddr(entry.base), entry.size};
+                add_required(reserved, phys, "reserved");
                 if(is_no_map) {
-                    add_required(no_map, entry, "no-map");
+                    add_required(no_map, phys, "no-map");
                 }
             }
         }
@@ -201,7 +203,7 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
 
             const std::string_view isa =
                 child.property("riscv,isa").string().value_or(std::string_view{});
-            const bool has_sstc = cpu_node_has_extension(child, "sstc");
+            const bool has_sstc = fdt::riscv::cpu_node_has_extension(child, "sstc");
             const bool is_boot = (*hartid == boot_hartid);
             if(g_info.m_hart_count < MAX_HARTS) {
                 slot_sstc[g_info.m_hart_count] = has_sstc;

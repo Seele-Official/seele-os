@@ -3,7 +3,7 @@
 // Core RISC-V Supervisor Binary Interface (SBI) v3.0 types, error codes,
 // extension IDs, and parameter enums.
 //
-// Host-testable: contains no inline assembly or target-only headers.
+// Contains no inline assembly or hardware-register dependencies.
 
 #include <cstddef>
 #include <cstdint>

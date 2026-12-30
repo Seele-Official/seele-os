@@ -4,7 +4,7 @@
 //
 // Validates static ET_EXEC ELF64 images against strict W^X, bounds, alignment,
 // and non-overlap rules without touching page tables or physical memory, so the
-// same code runs in both the kernel loader and host-side ASan/UBSan tests.
+// same code runs in both the kernel loader and isolated KTest cases.
 
 #include <cstddef>
 #include <cstdint>

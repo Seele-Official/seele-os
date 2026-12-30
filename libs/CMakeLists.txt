@@ -1,10 +1,11 @@
 # -----------------------------------------------------------------------------
-# Shared libraries (`util`, `uapi`, `libc`, `io`, `fs`)
+# Shared libraries (`util`, `uapi`, `libc`, `io`, `gpt`, `fdt`, `fs`)
 #
 # Headers live directly under `libs/<name>/` (e.g. `libs/util/result.h`), so
 # `${CMAKE_CURRENT_SOURCE_DIR}` is exposed as the include root for `#include
-# "util/..."`, `"uapi/..."`, `"io/..."`, and `"fs/..."`. `libc` is freestanding
-# only and exposes `${CMAKE_CURRENT_SOURCE_DIR}/libc` for `<string.h>`.
+# "util/..."`, `"uapi/..."`, `"io/..."`, `"gpt/..."`, `"fdt/..."`, and
+# `"fs/..."`. `libc` is freestanding only and exposes
+# `${CMAKE_CURRENT_SOURCE_DIR}/libc` for `<string.h>`.
 # -----------------------------------------------------------------------------
 
 add_library(util INTERFACE)
@@ -24,6 +25,14 @@ endif()
 add_library(io STATIC io/block_device.cc)
 target_include_directories(io PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(io PUBLIC uapi util PRIVATE build_options)
+
+add_library(gpt STATIC gpt/gpt.cc)
+target_include_directories(gpt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(gpt PUBLIC io uapi util PRIVATE build_options)
+
+add_library(fdt STATIC fdt/fdt.cc)
+target_include_directories(fdt PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(fdt PUBLIC util PRIVATE build_options)
 
 # Locate the Pixi-installed upstream FatFs source package (`fatfs-src`).
 #

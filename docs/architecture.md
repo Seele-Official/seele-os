@@ -25,19 +25,20 @@ kernel/boot/start.S → start.cc        S-mode 入口：选栈、cpuid、S-mode 
                 │
                 ▼
 kernel/kmain.cc                       S-mode 启动编排
-  ├─ fdt                              只读设备树解析
   ├─ platform                         早期 console、内存/hart/设备发现、MMIO
   ├─ mm                               物理页 → Sv39 页表 → 堆与线程栈
-  ├─ dev                              活动设备绑定与 GPT 解析（char/power/block）
+  ├─ dev                              活动设备绑定（char/power/block）
   ├─ drivers                          控制器与外设 probe、串口、关机与 VirtIO 块设备
   ├─ arch                             RISC-V CSR、hart 标识、SBI 封装、定时器（Sstc / SBI TIME）与 trap 入口
   ├─ proc + sched + concurrency       进程/线程、ELF64、FdTable、调度与同步原语
   ├─ fs                               根命名空间装配与内核互斥锁后端
   ├─ syscall                          U-mode 系统调用分发、uaccess 边界与 proc/io/fs/misc 处理
   ├─ diag                             同步日志、紧急输出、panic 与帧指针回溯
-  └─ cxx                              内核 C++ 运行时、operator new/delete 与 abort()
+  └─ cxx                              内核 C++ 运行时、operator new/delete、abort() 与 UBSan 桩
 
 libs/fs                               Plan 9 风格对称 VFS（MemFs、DevFs 与 FatFs）
+libs/gpt                              只读 GPT 分区表与 UEFI GUID 解析
+libs/fdt                              只读 DTB v17 与 RISC-V 绑定解析
 libs/io                               纯设备接口（io::BlockDevice、io::CharDevice）
 libs/uapi                             内核与用户态共享的系统调用 ABI 表
 libs/libc + libs/util                 共享 freestanding C 字符串库与工具原语
@@ -46,7 +47,7 @@ user/crt                              用户态启动与系统调用运行时
 
 | 边界               | 约定                                                                                  | 权威入口                                                                                                                                                                                                           |
 | ------------------ | ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| FDT → 平台 → 驱动  | `fdt/` 与 `platform/` 严格位于 `drivers/` 之下，驱动不直接包含 `fdt.h`                | [fdt.h](../kernel/fdt/fdt.h)、[device.h](../kernel/platform/device.h)、[registry.h](../kernel/drivers/registry.h)                                                                                                  |
+| FDT → 平台 → 驱动  | `libs/fdt/` 与 `platform/` 严格位于 `drivers/` 之下，驱动不直接包含 `fdt.h`           | [fdt.h](../libs/fdt/fdt.h)、[device.h](../kernel/platform/device.h)、[registry.h](../kernel/drivers/registry.h)                                                                                                    |
 | 平台 → VM / MMIO   | `vm::k::init()` 统一建图，`mmio::map()` 仅借用已有 direct-map 别名                    | [vm.h](../kernel/mm/vm.h)、[mmio.h](../kernel/platform/mmio.h)                                                                                                                                                     |
 | 控制器/设备 → trap | 控制器与外设分别实现 `ExternalController` 与 `ExternalHandler`，`trap` 不依赖具体硬件 | [trap.h](../kernel/arch/trap.h)、[plic.cc](../kernel/drivers/irq/plic.cc)                                                                                                                                          |
 | 驱动 → 设备抽象    | 经无 RTTI 的 `Implements` / `interface_cast` 暴露设备接口，probe 失败或缺失回滚 arena | [interface.h](../libs/util/interface.h)、[console_sink.h](../kernel/diag/console_sink.h)、[char_device.h](../libs/io/char_device.h)、[power.h](../kernel/dev/power.h)、[block_device.h](../libs/io/block_device.h) |

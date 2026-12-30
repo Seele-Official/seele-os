@@ -62,6 +62,18 @@ else()
     set(SEELE_TESTS_VALUE 0)
 endif()
 
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    set(_seele_default_ubsan ON)
+else()
+    set(_seele_default_ubsan OFF)
+endif()
+option(SEELE_UBSAN "Enable freestanding UndefinedBehaviorSanitizer for kernel and kernel libs" ${_seele_default_ubsan})
+if(SEELE_UBSAN)
+    set(SEELE_UBSAN_VALUE 1)
+else()
+    set(SEELE_UBSAN_VALUE 0)
+endif()
+
 # Validate and normalize the integers above. `LESS`/`GREATER` on two strings
 # would compare lexicographically, so every parameter is first checked to be a
 # non-negative integer.
@@ -163,6 +175,7 @@ set(SEELE_KERNEL_DEFINITIONS
     SEELE_UART_BAUD=${SEELE_UART_BAUD}
     SEELE_LOG_LEVEL=${SEELE_LOG_LEVEL_VALUE}
     SEELE_TESTS=${SEELE_TESTS_VALUE}
+    SEELE_UBSAN=${SEELE_UBSAN_VALUE}
 )
 
 message(STATUS
@@ -174,4 +187,4 @@ message(STATUS
     "resources=${SEELE_MAX_RESOURCES} drivers=${SEELE_MAX_DRIVERS} "
     "block_devices=${SEELE_MAX_BLOCK_DEVICES} "
     "irq_handlers=${SEELE_MAX_IRQ_HANDLERS} fdt_depth=${SEELE_FDT_MAX_DEPTH} "
-    "uart_baud=${SEELE_UART_BAUD} log_level=${_seele_log_level_name} tests=${SEELE_TESTS}")
+    "uart_baud=${SEELE_UART_BAUD} log_level=${_seele_log_level_name} tests=${SEELE_TESTS} ubsan=${SEELE_UBSAN}")

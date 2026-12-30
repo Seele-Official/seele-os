@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <new>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <string.h>
 
@@ -13,6 +14,8 @@
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "test/ktest.h"
+#include "util/format.h"
+#include "util/static_str.h"
 #include "util/unique_ptr.h"
 #include "util/unique_resource.h"
 
@@ -46,6 +49,257 @@ KTEST_CASE(mm, addr_ranges) {
     KTEST_EXPECT_EQ(set[1].size, uint64_t{0x1000});
     KTEST_EXPECT(set.overlaps(paddr(0x4000), 0x1000));
     KTEST_EXPECT(!set.overlaps(paddr(0x4800), 0x0800));
+}
+
+KTEST_CASE(mm, addr_strong_types_and_alignment) {
+    static_assert(address_like<Paddr>);
+    static_assert(address_like<Vaddr>);
+    static_assert(!address_like<uint64_t>);
+
+    KTEST_EXPECT(is_null(null_paddr()));
+    KTEST_EXPECT(!is_null(paddr(0x1000)));
+
+    KTEST_EXPECT_EQ(align_down(paddr(0)), paddr(0));
+    KTEST_EXPECT_EQ(align_up(paddr(0)), paddr(0));
+    KTEST_EXPECT_EQ(align_down(paddr(0x1fff)), paddr(0x1000));
+    KTEST_EXPECT_EQ(align_up(paddr(0x1001)), paddr(0x2000));
+
+    // Wrap behavior documented on align_up() past UINT64_MAX - PGOFFSET_MASK.
+    KTEST_EXPECT_EQ(align_up(paddr(UINT64_MAX)), paddr(0));
+    KTEST_EXPECT_EQ(align_down(paddr(UINT64_MAX)), paddr(UINT64_MAX & ~riscv::PGOFFSET_MASK));
+
+    int dummy = 0;
+    KTEST_EXPECT_EQ(to_pointer<int>(vaddr(&dummy)), &dummy);
+}
+
+KTEST_CASE(mm, addr_range_saturation_and_overlap) {
+    KTEST_EXPECT(range_fits(vaddr(0x1000), 0));
+    KTEST_EXPECT(range_fits(vaddr(UINT64_MAX - 4096), 4096));
+    KTEST_EXPECT(!range_fits(vaddr(UINT64_MAX - 4095), 4096));
+    KTEST_EXPECT_EQ(range_end(vaddr(UINT64_MAX - 10), 100), vaddr(UINT64_MAX));
+
+    // Empty ranges overlap nothing, even inside another range.
+    KTEST_EXPECT(!ranges_overlap(paddr(0x2000), paddr(0x2000), paddr(0x1000), paddr(0x3000)));
+    KTEST_EXPECT(!ranges_overlap(paddr(0x1000), paddr(0x2000), paddr(0x2000), paddr(0x3000)));
+    KTEST_EXPECT(ranges_overlap(paddr(0x1000), paddr(0x2001), paddr(0x2000), paddr(0x3000)));
+
+    KTEST_EXPECT(!page_overlaps(paddr(0x4000), paddr(0x4000), 0));
+    KTEST_EXPECT(page_overlaps(paddr(0x4000), paddr(0x4fff), 1));
+    KTEST_EXPECT(!page_overlaps(paddr(0x4000), paddr(0x5000), 1));
+}
+
+KTEST_CASE(mm, range_set_insert_coalesce_and_overflow) {
+    // Verify constexpr usability on both physical and virtual address sets.
+    constexpr auto compute_merged = [] {
+        PhysRangeSet<4> set{};
+        bool ok = true;
+        ok = ok && set.insert(paddr(0x3000), 0x1000);
+        ok = ok && set.insert(paddr(0x1000), 0x2000);
+        ok = ok && set.insert(paddr(0x5000), 0x1000);
+        return ok ? set.size() : size_t{99};
+    };
+    static_assert(compute_merged() == 2);
+
+    // Unsorted, duplicate, nested, adjacent, empty, and saturating-top intervals.
+    PhysRangeSet<8> set{};
+    KTEST_EXPECT(set.empty());
+    KTEST_EXPECT(set.insert(paddr(0x9000), 0));
+    KTEST_EXPECT(set.empty());
+    KTEST_EXPECT(set.insert(paddr(UINT64_MAX - 0x500), 0x1000));
+    KTEST_EXPECT(set.insert(paddr(0x3000), 0x1000));
+    KTEST_EXPECT(set.insert(paddr(0x1000), 0x4000));
+    KTEST_EXPECT(set.insert(paddr(0x5000), 0x1000));
+    KTEST_EXPECT(set.insert(paddr(0x1000), 0x1000));
+    KTEST_EXPECT(set.insert(paddr(UINT64_MAX - 0x800), 0x400));
+
+    KTEST_ASSERT_EQ(set.size(), size_t{2});
+    KTEST_EXPECT_EQ(set[0], (phys_range{paddr(0x1000), 0x5000}));
+    KTEST_EXPECT_EQ(set[1], (phys_range{paddr(UINT64_MAX - 0x800), 0x800}));
+
+    // Full-capacity behavior: disjoint insert fails, adjacent/bridging succeeds
+    // and reduces count.
+    PhysRangeSet<3> bounded{};
+    KTEST_EXPECT(bounded.insert(paddr(0x5000), 0x1000));
+    KTEST_EXPECT(bounded.insert(paddr(0x1000), 0x1000));
+    KTEST_EXPECT(bounded.insert(paddr(0x8000), 0x1000));
+    KTEST_EXPECT_EQ(bounded.size(), size_t{3});
+
+    // Disjoint when full -> false, unchanged.
+    KTEST_EXPECT(!bounded.insert(paddr(0xc000), 0x1000));
+    KTEST_ASSERT_EQ(bounded.size(), size_t{3});
+
+    // Adjacent to an existing entry when full -> merges in place.
+    KTEST_EXPECT(bounded.insert(paddr(0x2000), 0x1000));
+    KTEST_ASSERT_EQ(bounded.size(), size_t{3});
+    KTEST_EXPECT_EQ(bounded[0], (phys_range{paddr(0x1000), 0x2000}));
+
+    // Bridging two existing entries reduces count from 3 to 2.
+    KTEST_EXPECT(bounded.insert(paddr(0x3000), 0x2000));
+    KTEST_ASSERT_EQ(bounded.size(), size_t{2});
+    KTEST_EXPECT_EQ(bounded[0], (phys_range{paddr(0x1000), 0x5000}));
+    KTEST_EXPECT_EQ(bounded[1], (phys_range{paddr(0x8000), 0x1000}));
+
+    // Multi-range collapse across three existing entries.
+    KTEST_EXPECT(bounded.insert(paddr(0xc000), 0x1000));
+    KTEST_ASSERT_EQ(bounded.size(), size_t{3});
+    KTEST_EXPECT(bounded.insert(paddr(0x0000), 0xe000));
+    KTEST_ASSERT_EQ(bounded.size(), size_t{1});
+    KTEST_EXPECT_EQ(bounded[0], (phys_range{paddr(0x0000), 0xe000}));
+
+    // Virtual address instantiation and overlaps() queries.
+    VirtRangeSet<4> vset{};
+    KTEST_EXPECT(vset.insert(vaddr(0x2000), 0x2000));
+    KTEST_EXPECT(vset.insert(vaddr(0x6000), 0x1000));
+    KTEST_EXPECT(!vset.overlaps(vaddr(0x1000), 0x1000));
+    KTEST_EXPECT(vset.overlaps(vaddr(0x1fff), 0x0002));
+    KTEST_EXPECT(!vset.overlaps(vaddr(0x4000), 0x2000));
+    KTEST_EXPECT(vset.overlaps(vaddr(0x5000), 0x1001));
+    KTEST_EXPECT(!vset.overlaps(vaddr(0x2000), 0));
+    vset.clear();
+    KTEST_EXPECT(vset.empty());
+    KTEST_EXPECT(!vset.overlaps(vaddr(0x2000), 0x1000));
+}
+
+KTEST_CASE(mm, range_set_difference_and_cover) {
+    // Disjoint, partial left/right, full cover, interior split, multi-cut.
+    PhysRangeSet<8> base{};
+    KTEST_ASSERT(base.insert(paddr(0x1000), 0x1000));
+    KTEST_ASSERT(base.insert(paddr(0x3000), 0x5000));
+    KTEST_ASSERT(base.insert(paddr(0x9000), 0x2000));
+    KTEST_ASSERT(base.insert(paddr(0xc000), 0x1000));
+
+    PhysRangeSet<8> cut{};
+    KTEST_ASSERT(cut.insert(paddr(0x0500), 0x0500));  // before everything
+    KTEST_ASSERT(cut.insert(paddr(0x2800), 0x1000));  // trims left of [0x3000, 0x8000)
+    KTEST_ASSERT(cut.insert(paddr(0x4000), 0x1000));  // punches hole in [0x3800, 0x8000)
+    KTEST_ASSERT(cut.insert(paddr(0x6000), 0x0800));  // second hole
+    KTEST_ASSERT(cut.insert(paddr(0x7800), 0x1000));  // trims right of [0x6800, 0x8000)
+    KTEST_ASSERT(cut.insert(paddr(0x9000), 0x2000));  // covers [0x9000, 0xb000) completely
+    KTEST_ASSERT(cut.insert(paddr(0xe000), 0x1000));  // after everything
+
+    phys_range out[16]{};
+    size_t count = 0;
+    base.for_each_difference(cut, [&](const phys_range& r) noexcept { out[count++] = r; });
+    KTEST_ASSERT_EQ(count, size_t{5});
+    KTEST_EXPECT_EQ(out[0], (phys_range{paddr(0x1000), 0x1000}));
+    KTEST_EXPECT_EQ(out[1], (phys_range{paddr(0x3800), 0x0800}));
+    KTEST_EXPECT_EQ(out[2], (phys_range{paddr(0x5000), 0x1000}));
+    KTEST_EXPECT_EQ(out[3], (phys_range{paddr(0x6800), 0x1000}));
+    KTEST_EXPECT_EQ(out[4], (phys_range{paddr(0xc000), 0x1000}));
+
+    // Single-range overload matches full subtraction for [0x3000, 0x8000).
+    size_t single_count = 0;
+    phys_range single_out[8]{};
+    for_each_subtracted_range(
+        paddr(0x3000),
+        paddr(0x8000),
+        cut.span(),
+        [&](const phys_range& r) noexcept { single_out[single_count++] = r; });
+    KTEST_ASSERT_EQ(single_count, size_t{3});
+    KTEST_EXPECT_EQ(single_out[0], (phys_range{paddr(0x3800), 0x0800}));
+    KTEST_EXPECT_EQ(single_out[1], (phys_range{paddr(0x5000), 0x1000}));
+    KTEST_EXPECT_EQ(single_out[2], (phys_range{paddr(0x6800), 0x1000}));
+
+    // Empty / inverted single range visits nothing.
+    size_t empty_calls = 0;
+    for_each_subtracted_range(paddr(0x5000), paddr(0x5000), cut.span(), [&](const phys_range&) {
+        ++empty_calls;
+    });
+    for_each_subtracted_range(paddr(0x6000), paddr(0x5000), cut.span(), [&](const phys_range&) {
+        ++empty_calls;
+    });
+    KTEST_EXPECT_EQ(empty_calls, size_t{0});
+
+    // Empty cut leaves base unchanged; empty base emits nothing.
+    size_t unchanged = 0;
+    base.for_each_difference(std::span<const phys_range>{},
+                             [&](const phys_range&) { ++unchanged; });
+    KTEST_EXPECT_EQ(unchanged, base.size());
+    size_t none = 0;
+    PhysRangeSet<4>{}.for_each_difference(cut, [&](const phys_range&) { ++none; });
+    KTEST_EXPECT_EQ(none, size_t{0});
+
+    // page_aligned_cover: zero-size, aligned, unaligned, saturating top, and
+    // degenerate {UINT64_MAX, nonzero} saturated-to-empty range.
+    KTEST_EXPECT_EQ(page_aligned_cover(paddr(0x1234), 0), (phys_range{paddr(0x1000), 0}));
+    KTEST_EXPECT_EQ(page_aligned_cover(paddr(UINT64_MAX), 1),
+                    (phys_range{align_down(paddr(UINT64_MAX)), 0}));
+    KTEST_EXPECT_EQ(page_aligned_cover(paddr(0x2000), 0x3000), (phys_range{paddr(0x2000), 0x3000}));
+    KTEST_EXPECT_EQ(page_aligned_cover(paddr(0x2100), 0x1000), (phys_range{paddr(0x2000), 0x2000}));
+    const phys_range top = page_aligned_cover(paddr(UINT64_MAX - 0x200), 0x1000);
+    KTEST_EXPECT_EQ(top.base, paddr(UINT64_MAX & ~riscv::PGOFFSET_MASK));
+    KTEST_EXPECT_EQ(range_end(top.base, top.size), paddr(UINT64_MAX));
+
+    // Direct-map exclusion scenario: subtract page 0 and unaligned no-map from
+    // usable U reserved (with RAM starting at 0x0).
+    PhysRangeSet<4> raw{};
+    KTEST_ASSERT(raw.insert(paddr(0x0000), 0x10000));
+    KTEST_ASSERT(raw.insert(paddr(0x4100), 0x0800));
+    PhysRangeSet<4> excl{};
+    KTEST_ASSERT(excl.insert(paddr(0), riscv::PGSIZE));
+    KTEST_ASSERT(excl.insert(page_aligned_cover(paddr(0x4100), 0x0800)));
+
+    size_t final_count = 0;
+    phys_range final_out[4]{};
+    raw.for_each_difference(excl,
+                            [&](const phys_range& r) noexcept { final_out[final_count++] = r; });
+    KTEST_ASSERT_EQ(final_count, size_t{2});
+    KTEST_EXPECT_EQ(final_out[0], (phys_range{paddr(0x1000), 0x3000}));
+    KTEST_EXPECT_EQ(final_out[1], (phys_range{paddr(0x5000), 0xb000}));
+}
+
+KTEST_CASE(mm, heap_size_classes_exhaustive) {
+    KTEST_EXPECT_EQ(heap::allocation_size(0), size_t{16});
+    KTEST_EXPECT_EQ(heap::class_of(0), size_t{0});
+
+    for(size_t req = 1; req <= heap::MAX_SIZE; ++req) {
+        const size_t cls = heap::class_of(req);
+        KTEST_ASSERT(cls < heap::CLASS_COUNT);
+        const size_t slot = heap::class_size(cls);
+        KTEST_EXPECT(slot >= req);
+        KTEST_EXPECT_EQ(slot, heap::allocation_size(req));
+        if(cls > 0) {
+            KTEST_EXPECT(heap::class_size(cls - 1) < req);
+        }
+    }
+}
+
+KTEST_CASE(mm, heap_aligned_class_and_fragmentation) {
+    for(size_t req = 0; req <= heap::MAX_SIZE; ++req) {
+        if(req >= 33) {
+            const size_t slot = heap::class_size(heap::class_of(req));
+            KTEST_EXPECT((slot - req) * 3 < slot);
+        }
+        for(size_t align = 1; align <= heap::MAX_SIZE; align <<= 1) {
+            const size_t cls = heap::class_of(req, align);
+            KTEST_ASSERT(cls < heap::CLASS_COUNT);
+            const size_t slot = heap::class_size(cls);
+            KTEST_EXPECT(slot >= req);
+            KTEST_EXPECT_EQ(slot % align, size_t{0});
+            for(size_t prev = 0; prev < cls; ++prev) {
+                const size_t prev_slot = heap::class_size(prev);
+                KTEST_EXPECT(prev_slot < req || prev_slot % align != 0);
+            }
+        }
+    }
+}
+
+KTEST_CASE(mm, addr_formatting) {
+    static_assert(formattable<Paddr>);
+    static_assert(formattable<Vaddr>);
+
+    const Paddr pa = paddr(0x8020'0000ull);
+    const Vaddr va = vaddr(0xffff'ffc0'0000'1000ull);
+
+    char buf[128]{};
+    const size_t n =
+        format_to(std::span<char>{buf}, "{}|{:#x}|{:018X}|{:d}|{}", pa, pa, pa, paddr(42), va);
+    KTEST_EXPECT_EQ(std::string_view(buf, n),
+                    "0x0000000080200000|0x80200000|000000000080200000|42|0xffffffc000001000");
+
+    constexpr auto built = format_staticstr("pa={} va={:#x}", paddr(0x1000), vaddr(0x2000));
+    static_assert(built == "pa=0x0000000000001000 va=0x2000");
+    KTEST_EXPECT_EQ(built.view(), "pa=0x0000000000001000 va=0x2000");
 }
 
 KTEST_CASE(mm, phymem_alloc_free) {

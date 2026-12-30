@@ -1,6 +1,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string_view>
 #include <string.h>
 
 #include "arch/hart.h"
@@ -148,6 +149,65 @@ KTEST_CASE(block, scatter_gather_and_large_chunking) {
     KTEST_ASSERT(blk->flush().has_value());
     KTEST_ASSERT(blk->read_blocks(256, ldst).has_value());
     KTEST_EXPECT_EQ(memcmp(lsrc.data(), ldst.data(), LARGE_BUF_SIZE), 0);
+}
+
+class StubBlockDevice final : public io::BlockDevice {
+public:
+    StubBlockDevice() noexcept = default;
+
+    [[nodiscard]] const io::block_info& info() const noexcept override {
+        return m_info;
+    }
+
+protected:
+    [[nodiscard]] Result<void> do_read_blocks(uint64_t, std::span<std::byte>) noexcept override {
+        return std::unexpected(uapi::err::NOTSUP);
+    }
+
+    [[nodiscard]] Result<void> do_write_blocks(uint64_t,
+                                               std::span<const std::byte>) noexcept override {
+        return std::unexpected(uapi::err::NOTSUP);
+    }
+
+    [[nodiscard]] Result<void> do_flush() noexcept override {
+        return std::unexpected(uapi::err::NOTSUP);
+    }
+
+private:
+    io::block_info m_info{.block_size = 512,
+                          .block_count = 4,
+                          .read_only = false,
+                          .supports_flush = true};
+};
+
+KTEST_CASE(block, registry_names_and_capacity) {
+    dev::BlockRegistry<8> registry{};
+    KTEST_EXPECT(registry.devices().empty());
+
+    constexpr std::string_view EXPECTED_NAMES[dev::BlockRegistry<8>::CAPACITY] = {
+        "blk0",
+        "blk1",
+        "blk2",
+        "blk3",
+        "blk4",
+        "blk5",
+        "blk6",
+        "blk7",
+    };
+
+    StubBlockDevice disks[dev::BlockRegistry<8>::CAPACITY + 1]{};
+    for(std::size_t i = 0; i < registry.CAPACITY; ++i) {
+        const auto name = registry.attach(disks[i]);
+        KTEST_ASSERT(name.has_value());
+        KTEST_EXPECT_EQ(*name, EXPECTED_NAMES[i]);
+        KTEST_EXPECT_EQ(registry.at(i), &disks[i]);
+        KTEST_EXPECT_EQ(registry.find(*name), &disks[i]);
+    }
+
+    KTEST_EXPECT_EQ(registry.devices().size(), registry.CAPACITY);
+    KTEST_EXPECT(!registry.attach(disks[registry.CAPACITY]).has_value());
+    KTEST_EXPECT_EQ(registry.at(registry.CAPACITY), nullptr);
+    KTEST_EXPECT_EQ(registry.find("blk99"), nullptr);
 }
 
 KTEST_SMP_CASE(block, smp_concurrent_io) {

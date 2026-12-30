@@ -149,7 +149,7 @@ void RegRange::Iterator::advance() noexcept {
         const uint64_t length =
             read_cells(entry + m_cells.address * sizeof(uint32_t), m_cells.size);
         if(length != 0) {
-            m_current = phys_range{paddr(address), length};
+            m_current = addr_range{address, length};
             return;
         }
     }
@@ -170,7 +170,7 @@ void ReservedRange::Iterator::advance() noexcept {
         const uint64_t address = be64(entry);
         const uint64_t length = be64(entry + sizeof(uint64_t));
         if(address != 0 || length != 0) {
-            m_current = phys_range{paddr(address), length};
+            m_current = addr_range{address, length};
             return;
         }
     }
@@ -584,12 +584,15 @@ ReservedRange Tree::reserved_regions() const noexcept {
                                             : ReservedRange{};
 }
 
-void Tree::walk_raw(WalkCallback callback, void* ctx, bool* truncated) const noexcept {
-    if(!m_valid || callback == nullptr) {
+void Tree::walk_raw(WalkCallback callback,
+                    void* ctx,
+                    std::span<Node> ancestors_buf,
+                    bool* truncated) const noexcept {
+    if(!m_valid || callback == nullptr || ancestors_buf.empty()) {
         return;
     }
 
-    Node ancestors[MAX_DEPTH + 1]{};
+    const uint32_t max_depth = static_cast<uint32_t>(ancestors_buf.size() - 1);
     uint32_t depth = 0;
     uint32_t skip_depth = 0;
     uint32_t p = m_off_struct;
@@ -605,7 +608,7 @@ void Tree::walk_raw(WalkCallback callback, void* ctx, bool* truncated) const noe
                     ++skip_depth;
                     continue;
                 }
-                if(depth > MAX_DEPTH) {
+                if(depth > max_depth) {
                     if(truncated != nullptr) {
                         *truncated = true;
                     }
@@ -613,8 +616,8 @@ void Tree::walk_raw(WalkCallback callback, void* ctx, bool* truncated) const noe
                     continue;
                 }
                 const Node current{this, node_offset};
-                switch(callback(current, std::span<const Node>{ancestors, depth}, ctx)) {
-                    case WalkAction::Continue: ancestors[depth++] = current; break;
+                switch(callback(current, std::span<const Node>{ancestors_buf.data(), depth}, ctx)) {
+                    case WalkAction::Continue: ancestors_buf[depth++] = current; break;
                     case WalkAction::SkipChildren: skip_depth = 1; break;
                     case WalkAction::Stop: return;
                 }

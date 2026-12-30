@@ -5,7 +5,6 @@
 #include <string>
 #include <string_view>
 
-#include "diag/console_sink.h"
 #include "io/char_device.h"
 #include "util/interface.h"
 #include <gtest/gtest.h>
@@ -90,7 +89,18 @@ TEST(InterfaceTest, MultipleInheritanceCastAndIdentity) {
     EXPECT_EQ(interface_cast<AlphaInterface>(static_cast<const Queryable*>(nullptr)), nullptr);
 }
 
-class SinkOnlyDevice final : public Implements<console::Sink> {
+class MockLogSink {
+public:
+    virtual void write_sync(std::string_view data) noexcept = 0;
+    virtual void flush() noexcept = 0;
+    virtual void write_emergency(std::string_view data) noexcept = 0;
+    virtual void enter_panic() noexcept = 0;
+
+protected:
+    ~MockLogSink() = default;
+};
+
+class SinkOnlyDevice final : public Implements<MockLogSink> {
 public:
     void write_sync(std::string_view data) noexcept override {
         sync_out.append(data.data(), data.size());
@@ -132,7 +142,7 @@ public:
     std::string stream_out;
 };
 
-class DualConsoleDevice final : public Implements<console::Sink, io::CharDevice> {
+class DualConsoleDevice final : public Implements<MockLogSink, io::CharDevice> {
 public:
     void write_sync(std::string_view data) noexcept override {
         sync_out.append(data.data(), data.size());
@@ -164,18 +174,18 @@ public:
     std::string stream_out;
 };
 
-TEST(InterfaceTest, ConsoleSinkAndCharDeviceOrthogonal) {
+TEST(InterfaceTest, MockLogSinkAndCharDeviceOrthogonal) {
     SinkOnlyDevice sink_only{};
     CharOnlyDevice char_only{};
     DualConsoleDevice dual{};
 
-    EXPECT_NE(interface_cast<console::Sink>(&sink_only), nullptr);
+    EXPECT_NE(interface_cast<MockLogSink>(&sink_only), nullptr);
     EXPECT_EQ(interface_cast<io::CharDevice>(&sink_only), nullptr);
 
-    EXPECT_EQ(interface_cast<console::Sink>(&char_only), nullptr);
+    EXPECT_EQ(interface_cast<MockLogSink>(&char_only), nullptr);
     EXPECT_NE(interface_cast<io::CharDevice>(&char_only), nullptr);
 
-    auto* sink = interface_cast<console::Sink>(&dual);
+    auto* sink = interface_cast<MockLogSink>(&dual);
     auto* chars = interface_cast<io::CharDevice>(&dual);
     ASSERT_NE(sink, nullptr);
     ASSERT_NE(chars, nullptr);

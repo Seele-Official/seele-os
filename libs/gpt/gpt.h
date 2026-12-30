@@ -22,10 +22,10 @@
 #include "util/format.h"
 #include "util/result.h"
 
-namespace dev {
+namespace gpt {
 
 static_assert(std::endian::native == std::endian::little,
-              "dev::guid and dev::gpt wire structs require a little-endian architecture");
+              "gpt::guid and GPT wire structs require a little-endian architecture");
 
 // 16-byte UEFI mixed-endian GUID value.
 //
@@ -131,8 +131,6 @@ static_assert(is_zero(GUID_UNUSED));
 static_assert(!is_zero(GUID_EFI_SYSTEM));
 static_assert(format_guid(GUID_EFI_SYSTEM) == "C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
 static_assert(format_guid(GUID_RISCV64_ROOT) == "72EC70A6-CF74-40E6-BD49-4BDA08E8F224");
-
-namespace gpt {
 
 inline constexpr std::size_t MAX_PARTITIONS = 16;
 inline constexpr uint64_t SIGNATURE = 0x5452415020494645ULL;  // "EFI PART"
@@ -248,13 +246,12 @@ struct table {
 [[nodiscard]] Result<table> parse(io::BlockDevice& disk) noexcept;
 
 }  // namespace gpt
-}  // namespace dev
 
 template <>
-struct formatter<dev::guid> : formatter<std::string_view> {
-    constexpr void format(const dev::guid& value, FormatSink& out) const noexcept {
-        formatter<std::string_view>::format(dev::format_guid(value).view(), out);
+struct formatter<gpt::guid> : formatter<std::string_view> {
+    constexpr void format(const gpt::guid& value, FormatSink& out) const noexcept {
+        formatter<std::string_view>::format(gpt::format_guid(value).view(), out);
     }
 };
 
-static_assert(formattable<dev::guid>);
+static_assert(formattable<gpt::guid>);

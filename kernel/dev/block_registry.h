@@ -5,7 +5,7 @@
 // `dev::BlockRegistry<Capacity>` is a self-contained, zero-global-state table
 // mapping sequential bus-agnostic names (`blk0`, `blk1`, ...) to borrowed
 // `io::BlockDevice*` pointers. The kernel instantiates one global registry in
-// `dev/block_registry.cc` sized by `SEELE_MAX_BLOCK_DEVICES`, while host unit
+// `dev/block_registry.cc` sized by `SEELE_MAX_BLOCK_DEVICES`, while in-kernel
 // tests can instantiate `dev::BlockRegistry<N>` directly on the stack.
 
 #include <array>

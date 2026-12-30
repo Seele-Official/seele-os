@@ -3,9 +3,6 @@ set(SEELE_LINKER_SCRIPT
     CACHE FILEPATH "Kernel linker script")
 message(STATUS "seele-os linker: ${SEELE_LINKER_SCRIPT}")
 
-include(KernelConfig)
-include("${CMAKE_CURRENT_SOURCE_DIR}/portable_sources.cmake")
-
 # The `riscv64-unknown-elf-gcc` pixi package provides the compiler, binutils
 # and the freestanding libstdc++ headers. The kernel still provides its own
 # C library, C++ ABI and heap, and does not link libstdc++/libc.
@@ -45,9 +42,12 @@ add_executable(kernel
     drivers/uart/ns16550.cc
     drivers/virtio/mmio.cc
     drivers/virtio/blk.cc
+    drivers/virtio/virtqueue.cc
+    mm/buddy.cc
     mm/kalloc.cc
     mm/heap.cc
     mm/vm.cc
+    proc/elf_format.cc
     proc/elf_loader.cc
     proc/fd_table.cc
     proc/process.cc
@@ -64,19 +64,37 @@ add_executable(kernel
     cxx/abort.cc
     cxx/new.cc
     cxx/runtime.cc
-    ${SEELE_KERNEL_PORTABLE_SOURCES}
 )
+
+if(SEELE_UBSAN)
+    target_sources(kernel PRIVATE
+        cxx/ubsan.cc
+    )
+    set_source_files_properties(
+        boot/start.cc
+        cxx/ubsan.cc
+        diag/panic.cc
+        diag/stacktrace.cc
+        PROPERTIES COMPILE_OPTIONS "-fno-sanitize=undefined"
+    )
+endif()
 
 if(SEELE_TESTS)
     target_sources(kernel PRIVATE
         test/block_test.cc
+        test/buddy_test.cc
+        test/elf_test.cc
+        test/expect_panic.S
         test/ktest.cc
         test/mm_test.cc
         test/platform_test.cc
         test/proc_test.cc
+        test/sv39_test.cc
         test/sync_test.cc
+        test/ubsan_test.cc
         test/user_test.cc
         test/vfs_test.cc
+        test/virtio_test.cc
     )
 endif()
 
@@ -87,7 +105,7 @@ set_target_properties(kernel PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
 )
 
-# Kernel headers are included as "fdt/fdt.h" and "mm/addr.h", i.e. relative to
+# Kernel headers are included as "arch/riscv.h" and "mm/addr.h", i.e. relative to
 # the kernel source root rather than to the file doing the include.
 target_include_directories(kernel PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -98,9 +116,7 @@ target_include_directories(kernel PRIVATE
 # abort(), which the kernel routes to panic(). The kernel's own SEELE_ASSERT
 # macros do not use this switch: they are always on.
 target_compile_definitions(kernel PRIVATE
-    SEELE_KERNEL=1
     ${SEELE_KERNEL_DEFINITIONS}
-    $<$<CONFIG:Debug>:_GLIBCXX_ASSERTIONS>
 )
 
 target_link_options(kernel PRIVATE
@@ -116,11 +132,12 @@ target_link_options(kernel PRIVATE
 )
 
 target_link_libraries(kernel PRIVATE
-    freestanding_options
-    libc
+    build_options
     util
     uapi
     io
+    gpt
+    fdt
     fs
 )
 

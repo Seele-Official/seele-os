@@ -15,7 +15,7 @@
 #include "fdt/fdt.h"
 #include "util/ascii.h"
 
-namespace platform {
+namespace fdt::riscv {
 namespace detail {
 
 // Strip a trailing RISC-V ISA version suffix of the form `<major>p<minor>`
@@ -151,4 +151,4 @@ namespace detail {
     return std::nullopt;
 }
 
-}  // namespace platform
+}  // namespace fdt::riscv

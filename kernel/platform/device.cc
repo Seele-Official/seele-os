@@ -11,7 +11,7 @@
 
 #include "diag/console.h"
 #include "fdt/fdt.h"
-#include "platform/isa.h"
+#include "fdt/riscv.h"
 
 namespace platform {
 namespace {
@@ -93,11 +93,11 @@ struct controller_ref {
                                     std::span<const fdt::Node> ancestors,
                                     device_phandle* irq_bindings,
                                     uint32_t device_id) noexcept {
-    for(const phys_range range: node.regs(ancestors)) {
+    for(const fdt::addr_range range: node.regs(ancestors)) {
         if(g_mmio_count == MAX_RESOURCES) {
             return false;
         }
-        g_mmios[g_mmio_count++] = range;
+        g_mmios[g_mmio_count++] = phys_range{paddr(range.base), range.size};
     }
 
     const fdt::Property interrupts = node.property("interrupts");
@@ -150,7 +150,7 @@ void enumerate_devices(const fdt::Tree& tree) noexcept {
     device_phandle irq_bindings[MAX_RESOURCES]{};
     bool truncated = false;
 
-    tree.walk(
+    tree.walk<SEELE_FDT_MAX_DEPTH>(
         [&](fdt::Node node, std::span<const fdt::Node> ancestors) noexcept {
             if(node.basename() == "reserved-memory") {
                 return fdt::WalkAction::SkipChildren;
@@ -198,7 +198,7 @@ void enumerate_devices(const fdt::Tree& tree) noexcept {
         &truncated);
 
     if(truncated) {
-        LOG_WARN("device: tree deeper than {}, truncating", fdt::MAX_DEPTH);
+        LOG_WARN("device: tree deeper than {}, truncating", SEELE_FDT_MAX_DEPTH);
     }
 
     // Resolve each IRQ line's interrupt-parent phandle to its controller device
@@ -270,7 +270,7 @@ std::optional<uint32_t> Device::plic_s_context(uint64_t hartid) const noexcept {
     if(g_tree == nullptr) {
         return std::nullopt;
     }
-    return resolve_plic_context(*g_tree, node_of(m_fdt_offset), hartid, 9);
+    return fdt::riscv::resolve_plic_context(*g_tree, node_of(m_fdt_offset), hartid, 9);
 }
 
 }  // namespace platform
