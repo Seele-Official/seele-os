@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <source_location>
 #include <string_view>
 
@@ -12,6 +13,7 @@
 #include "mm/vm.h"
 #include "proc/context.h"
 #include "proc/process.h"
+#include "proc/process_manager.h"
 #include "sched/switch.h"
 #include "util/lock_guard.h"
 
@@ -108,6 +110,7 @@ public:
     HartScheduler& operator= (HartScheduler&&) = delete;
 
     void bind_idle(proc::Thread& idle_thread) noexcept {
+        LockGuard guard{m_lock};
         SEELE_ASSERT(m_idle == nullptr && m_current == nullptr,
                      "sched: hart idle thread already bound");
         SEELE_ASSERT(idle_thread.state(std::memory_order_acquire) == ThreadState::Created,
@@ -116,7 +119,7 @@ public:
         SEELE_ASSERT(idle_thread.bound_hart(std::memory_order_acquire) == UNBOUND_HART,
                      "sched: idle thread is already bound to a hart");
 
-        idle_thread.bind_hart(slot_cpuid(), std::memory_order_relaxed);
+        idle_thread.bind_hart(slot_cpuid(), std::memory_order_release);
         idle_thread.set_state(ThreadState::Running, std::memory_order_release);
         m_idle = &idle_thread;
         m_current = &idle_thread;
@@ -241,22 +244,14 @@ public:
     }
 
     void wake(proc::Thread& thread) noexcept {
-        LockGuard guard{m_lock};
-        SEELE_ASSERT(thread.bound_hart(std::memory_order_relaxed) == slot_cpuid(),
-                     "sched::wake(): thread does not belong to target hart");
-        wake_from_state_locked(thread, thread.state(std::memory_order_acquire));
+        wake_impl(thread, std::memory_order_acquire, std::nullopt);
     }
 
-    void complete_interrupt(proc::Thread& thread, InterruptKind kind) noexcept {
-        LockGuard guard{m_lock};
-        SEELE_ASSERT(thread.bound_hart(std::memory_order_relaxed) == slot_cpuid(),
-                     "sched::interrupt(): thread does not belong to target hart");
-
-        const auto state = thread.state(std::memory_order_seq_cst);
-        if(!matches_interrupt(state, kind)) {
-            return;
-        }
-        wake_from_state_locked(thread, state);
+    void interrupt(proc::Thread& thread, InterruptKind kind) noexcept {
+        // Dekker store-load pair with prepare_sleep(): publish the interrupt bit
+        // with seq_cst before reading sleep state under m_lock.
+        thread.set_interrupt_flag(interrupt_bit(kind), std::memory_order_seq_cst);
+        wake_impl(thread, std::memory_order_seq_cst, kind);
     }
 
 private:
@@ -298,16 +293,35 @@ private:
         return next;
     }
 
-    void wake_from_state_locked(proc::Thread& thread, ThreadState state) noexcept {
-        if(is_blocking(state)) {
-            thread.set_state(ThreadState::Running, std::memory_order_release);
-            return;
+    void wake_impl(proc::Thread& thread,
+                   std::memory_order state_order,
+                   std::optional<InterruptKind> kind) noexcept {
+        bool send_wakeup_ipi = false;
+        {
+            LockGuard guard{m_lock};
+            SEELE_ASSERT(thread.bound_hart(std::memory_order_relaxed) == slot_cpuid(),
+                         "sched: thread does not belong to target hart");
+
+            const ThreadState state = thread.state(state_order);
+            if(kind && !matches_interrupt(state, *kind)) {
+                return;
+            }
+
+            if(is_blocking(state)) {
+                thread.set_state(ThreadState::Running, std::memory_order_release);
+                return;
+            }
+
+            if(is_blocked(state)) {
+                m_sleeping.erase(&thread);
+                thread.set_state(ThreadState::Ready, std::memory_order_release);
+                m_ready.enqueue(thread);
+                send_wakeup_ipi = (slot_cpuid() != cpuid() && m_current == m_idle);
+            }
         }
 
-        if(is_blocked(state)) {
-            m_sleeping.erase(&thread);
-            thread.set_state(ThreadState::Ready, std::memory_order_release);
-            m_ready.enqueue(thread);
+        if(send_wakeup_ipi) {
+            hart::send_ipi(slot_cpuid());
         }
     }
 
@@ -369,11 +383,19 @@ void reschedule() noexcept {
 
 }  // namespace
 
-[[noreturn]] void start_hart(proc::Thread* idle_thread) noexcept {
-    SEELE_ASSERT(idle_thread != nullptr, "sched::start_hart(nullptr)");
+[[noreturn]] void start_hart(void (*idle_entry)()) noexcept {
+    SEELE_ASSERT(idle_entry != nullptr, "sched::start_hart(nullptr)");
     require_switch_preconditions();
 
-    HartScheduler::local().bind_idle(*idle_thread);
+    proc::Process* const kproc = proc::kernel_proc();
+    SEELE_ASSERT(kproc != nullptr, "sched::start_hart() before proc::init()");
+
+    proc::Thread* const idle_thread =
+        kproc
+            ->attach_kernel_thread(
+                idle_entry,
+                [](proc::Thread& thread) noexcept { HartScheduler::local().bind_idle(thread); })
+            .thread;
 
     // The boot context is disposable and never resumed (idle() frees the boot
     // stack pages immediately on entry).
@@ -441,9 +463,7 @@ void wake(proc::Thread* thread) noexcept {
     }
 
     const uint64_t target_cpu = thread->bound_hart(std::memory_order_acquire);
-    if(target_cpu == UNBOUND_HART) {
-        return;
-    }
+    SEELE_ASSERT(target_cpu != UNBOUND_HART, "sched::wake(): thread is not bound to a hart");
 
     HartScheduler::at(target_cpu).wake(*thread);
 }
@@ -453,16 +473,10 @@ void interrupt(proc::Thread* thread, InterruptKind kind) noexcept {
         return;
     }
 
-    // Dekker store-load pair with prepare_sleep(): publish the interrupt bit
-    // with seq_cst before inspecting bound_hart / sleep state.
-    thread->set_interrupt_flag(interrupt_bit(kind), std::memory_order_seq_cst);
-
     const uint64_t target_cpu = thread->bound_hart(std::memory_order_acquire);
-    if(target_cpu == UNBOUND_HART) {
-        return;
-    }
+    SEELE_ASSERT(target_cpu != UNBOUND_HART, "sched::interrupt(): thread is not bound to a hart");
 
-    HartScheduler::at(target_cpu).complete_interrupt(*thread, kind);
+    HartScheduler::at(target_cpu).interrupt(*thread, kind);
 }
 
 [[noreturn]] void exit_current() noexcept {

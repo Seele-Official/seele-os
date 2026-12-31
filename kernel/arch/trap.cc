@@ -99,6 +99,12 @@ extern "C" trap_scratch* usertrap(trap_frame* frame) {
     const uint64_t cause = csrr(scause);
 
     switch(cause) {
+        case csr::scause::SOFT_INT: {
+            // Wakeup IPIs only kick an idle hart out of wfi(); a hart executing
+            // in U-mode is never idle, so only clear SSIP without preempting.
+            csrc(sip, csr::sip::SSIP);
+            break;
+        }
         case csr::scause::TIME_INT: {
             timer::arm_next();
             sched::schedule();
@@ -156,6 +162,11 @@ extern "C" void kerneltrap(trap_frame* frame) {
     const uint64_t cause = csrr(scause);
 
     switch(cause) {
+        case csr::scause::SOFT_INT: {
+            csrc(sip, csr::sip::SSIP);
+            sched::schedule();
+            break;
+        }
         case csr::scause::TIME_INT: {
             // Re-arm the timer before scheduling: whichever thread resumes
             // must find a future deadline, not an expired one waiting to fire

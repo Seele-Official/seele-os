@@ -9,6 +9,7 @@
 - **三级睡眠与无丢失唤醒**：调度层支持 `Uninterruptible`、`Killable` 与 `Interruptible` 睡眠，通过 Dekker store-load 配对避免并发唤醒或打断丢失。等待者醒来后须在 `WaitQueue::wait()` 内重新获取外部锁作为屏障，消除并发打断下的栈上节点与对象回收竞态。
 - **调度器叶锁**：每 hart 调度器锁是全内核严格叶锁。持锁期间禁止嵌套其他锁或调用常规 `LOG_*`。
 - **调度切换前提**：`sleep()`、`schedule()`、`yield()` 与 `exit_current()` 均要求本地关中断（`SIE = 0`）且不持任何自旋锁。跨进程切换页表由 C++ 调度层在 `switch_context()` 前完成。
+- **跨核唤醒 IPI**：当 `HartScheduler` 将远端处于 `idle` 的 hart 上阻塞线程移入就绪队列时，在释放调度器锁后经 `hart::send_ipi()` 发送 S-mode 软件中断（`SSIP`）。目标核在 `kerneltrap` 处理 `SOFT_INT` 时清除 `SSIP` 并调用 `sched::schedule()`，在 `usertrap` 中仅清除 `SSIP` 而不抢占用户态线程。
 
 ## 进程生命周期与退出清理
 

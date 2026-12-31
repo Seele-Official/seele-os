@@ -45,6 +45,10 @@ void init(uint64_t hardware_hartid) noexcept;
 // Return this hart's firmware hartid recorded by `hart::init()`.
 [[nodiscard]] uint64_t hartid() noexcept;
 
+// Send a supervisor software interrupt (IPI) to the hart identified by dense
+// `target_cpuid`.
+void send_ipi(uint64_t target_cpuid) noexcept;
+
 }  // namespace hart
 
 // Cache-line-isolated per-hart static storage indexed by dense `cpuid()`.

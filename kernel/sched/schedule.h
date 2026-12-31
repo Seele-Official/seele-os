@@ -79,11 +79,12 @@ private:
     bool m_armed = false;
 };
 
-// Perform the one-way boot-to-idle handoff on the calling hart: bind
-// `idle_thread` as this hart's fallback/current thread and switch onto its
-// kernel context. Requires local interrupts disabled and no spinlock held.
-// Never returns.
-[[noreturn]] void start_hart(proc::Thread* idle_thread) noexcept;
+// Perform the one-way boot-to-idle handoff on the calling hart: create and
+// attach this hart's idle thread (running `idle_entry`) in `PID 0`, bind it as
+// this hart's fallback/current thread under `Process::m_lock -> scheduler
+// lock`, and switch onto its kernel context. Requires `proc::init()` to have
+// run, local interrupts disabled, and no spinlock held. Never returns.
+[[noreturn]] void start_hart(void (*idle_entry)()) noexcept;
 
 // Complete post-switch cleanup on the resumed thread's stack and address space
 // (reclaiming any exited thread just retired by `exit_current()`). Requires
@@ -101,7 +102,9 @@ void finish_switch() noexcept;
 void might_sleep(std::source_location location = std::source_location::current()) noexcept;
 
 // Bind a newly created thread (`ThreadState::Created`, unbound) to the current
-// hart and append it to its ready queue in `ThreadState::Ready`.
+// hart and append it to its ready queue in `ThreadState::Ready`. Called by
+// `proc::Process` while holding `Process::m_lock` so no observer ever sees an
+// unbound or `Created` thread.
 void enqueue(proc::Thread* thread) noexcept;
 
 // Two-phase sleep preparation with interruptibility `mode` (defaults to
@@ -147,16 +150,18 @@ void yield() noexcept;
 // - `Blocking* -> Running` (early wake consumed by `sleep()` without parking).
 // - `Blocked*  -> Ready`   (removed from target hart's sleeping queue in O(1)
 //                           and appended to its ready queue).
-// - Other states / nullptr / unbound threads are a no-op.
+// - Other states / nullptr are a no-op; non-null threads must already be bound
+//   to a hart.
 //
-// Does not switch contexts and does not send a cross-hart IPI yet; a thread
-// woken on an idle remote hart runs on that hart's next timer or external IRQ.
+// Does not switch contexts directly; when moving a `Blocked*` thread onto a
+// remote idle hart's ready queue, sends a wakeup IPI via `hart::send_ipi()`
+// after releasing the scheduler lock.
 void wake(proc::Thread* thread) noexcept;
 
 // Record an interrupt (`Signal` or `Kill`) on `thread` and wake it if its
 // current sleep state is interruptible by `kind`. Safe from any hart (and
 // while holding `Process::m_lock`): acquires the target run-queue lock as a
-// leaf lock.
+// leaf lock. Non-null threads must already be bound to a hart.
 void interrupt(proc::Thread* thread, InterruptKind kind) noexcept;
 
 // Retire the current non-idle thread and switch to the next ready thread (or

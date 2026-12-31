@@ -106,6 +106,6 @@ secondary 由 boot hart 在共享状态就绪后经 SBI HSM `hart_start` 拉起�
 - **硬件与驱动**：仅面向 QEMU `virt`。PLIC 通过 `interrupts-extended` 解析 boot hart 的 S-mode context，但仍为单控制器、仅绑定 boot hart 单个 context，不支持多控制器或共享 IRQ 仲裁。
 - **块设备与驱动框架**：VirtIO 仅实现现代 MMIO v2 的原始 `virtio-blk` 读写，尚无块缓存、分区表或持久化磁盘文件系统。不支持设备卸载或热插拔。
 - **内存管理**：无跨 hart TLB shootdown、按需分页或栈溢出恢复。内核堆不归还数据页，物理页分配器无引用计数。
-- **进程与调度**：内置用户程序仍经 `#embed` 驻留内核而未挂载到 `/bin`。尚无 POSIX 信号、睡眠超时、管道或 Socket、`fork`/`exec`、优先级、跨 hart 迁移、唤醒 IPI 或浮点寄存器上下文保存。
+- **进程与调度**：内置用户程序仍经 `#embed` 驻留内核而未挂载到 `/bin`。尚无 POSIX 信号、睡眠超时、管道或 Socket、`fork`/`exec`、优先级、跨 hart 迁移或浮点寄存器上下文保存。
 - **文件系统**：尚无 union mount、`/bin` 或内核状态虚拟文件系统、持久化磁盘文件系统、符号链接、硬链接或路径权限鉴权。
 - **诊断**：日志级别仅支持编译期过滤（`SEELE_LOG_LEVEL`），无运行期调整。默认构建 panic 后仅停住当前 hart，无内核转储或跨特权级用户栈回溯。

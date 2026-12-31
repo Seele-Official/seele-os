@@ -87,6 +87,7 @@ namespace registers {
 CSR(sstatus);
 CSR(satp);
 CSR(sie);
+CSR(sip);
 
 // S-mode trap CSRs.
 //
@@ -169,6 +170,11 @@ constexpr uint64_t SEIE = 0b1ull << 9;
 
 }  // namespace sie
 
+namespace sip {
+// SSIP[1]: S-mode software interrupt pending (cleared by S-mode after an IPI).
+constexpr uint64_t SSIP = 0b1ull << 1;
+}  // namespace sip
+
 namespace scause {
 // INTERRUPT[63]: 0 = the code is an exception, 1 = it is an interrupt.
 constexpr uint64_t INTERRUPT = 0b1ull << 63;
@@ -183,6 +189,8 @@ constexpr uint64_t SSI = 1;
 constexpr uint64_t STI = 5;
 constexpr uint64_t SEI = 9;
 
+// Supervisor software interrupt
+constexpr uint64_t SOFT_INT = INTERRUPT | SSI;
 // Supervisor timer interrupt
 constexpr uint64_t TIME_INT = INTERRUPT | STI;
 // Supervisor external interrupt

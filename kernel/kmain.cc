@@ -74,6 +74,8 @@ static void start_secondary_harts(const platform::Info& plat,
 
     SEELE_ASSERT(sbi::base::probe_extension(sbi::eid::HSM),
                  "boot: SBI HSM extension required to start secondary harts");
+    SEELE_ASSERT(sbi::base::probe_extension(sbi::eid::IPI),
+                 "boot: SBI IPI extension required for cross-hart wakeup IPIs");
 
     const Paddr secondary_pa = vm::k::v2p(vaddr(reinterpret_cast<uintptr_t>(&_secondary_entry)));
     uint64_t next_cpuid = 1;
@@ -123,7 +125,7 @@ static void free_boot_stack() noexcept {
     // Trap entry and the first timer deadline must be ready before interrupts
     // can run the scheduler. A ready kernel thread replaces idle; idle resumes
     // only when no other thread is runnable.
-    csrs(sie, csr::sie::SEIE | csr::sie::STIE);
+    csrs(sie, csr::sie::SSIE | csr::sie::SEIE | csr::sie::STIE);
     intr_on();
     while(true) {
         riscv::wfi();
@@ -199,7 +201,6 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     // process (PID 0) around the shared kernel root page table; every kernel
     // thread across all harts runs in this process.
     proc::init(vm::k::pagetable());
-    proc::Thread* const idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 
     LOG_DEBUG("boot: satp={:#018x}", riscv::csrr(satp));
 
@@ -216,7 +217,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     // been initialized and published.
     start_secondary_harts(plat, hartid, boot_stack_slots);
 
-    sched::start_hart(idle_thread);
+    sched::start_hart(&idle);
 }
 
 extern "C" [[noreturn]] void kmain_secondary(uint64_t hartid) {
@@ -229,10 +230,9 @@ extern "C" [[noreturn]] void kmain_secondary(uint64_t hartid) {
     enable_adue();
     vm::enable(vm::k::pagetable());
 
-    proc::Thread* const idle_thread = proc::kernel_proc()->create_kernel_thread(&idle);
 #if SEELE_TESTS
     (void)proc::kernel_proc()->spawn_kernel_thread(&ktest::worker_entry);
 #endif
 
-    sched::start_hart(idle_thread);
+    sched::start_hart(&idle);
 }
