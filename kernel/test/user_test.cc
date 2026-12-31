@@ -194,10 +194,8 @@ template <typename Pred>
 }
 
 Semaphore g_kthread_ran{0};
-std::atomic<uint64_t> g_kthread_kstack{0};
 
 void kthread_self_exit_fn() noexcept {
-    g_kthread_kstack.store(to_uint64(sched::current()->kstack().base()), std::memory_order_release);
     g_kthread_ran.release();
 }
 
@@ -1153,14 +1151,12 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
     //    kernel_thread_trampoline and immediately recycles its kstack slot.
     {
         const size_t kthreads_before = proc::kernel_proc()->thread_count();
-        g_kthread_kstack.store(0, std::memory_order_relaxed);
-        const proc::Tid tid = proc::kernel_proc()->spawn_kernel_thread(&kthread_self_exit_fn);
-        KTEST_EXPECT_NE(tid, proc::INVALID_TID);
+        proc::Thread* const kt = proc::kernel_proc()->create_kernel_thread(&kthread_self_exit_fn);
+        const Vaddr saved_kstack = kt->kstack().base();
+        KTEST_EXPECT_EQ(proc::kernel_proc()->thread_count(), kthreads_before + 1);
 
+        sched::enqueue(kt);
         g_kthread_ran.acquire();
-        const uint64_t saved_kstack_raw = g_kthread_kstack.load(std::memory_order_acquire);
-        KTEST_ASSERT(saved_kstack_raw != 0);
-        const Vaddr saved_kstack = vaddr(saved_kstack_raw);
 
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return proc::kernel_proc()->thread_count() == kthreads_before; }));

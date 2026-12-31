@@ -79,10 +79,10 @@ private:
     bool m_armed = false;
 };
 
-// Perform the one-way boot-to-idle handoff on the calling hart: create and
-// attach this hart's idle thread (running `idle_entry`) in `PID 0`, bind it as
-// this hart's fallback/current thread under `Process::m_lock -> scheduler
-// lock`, and switch onto its kernel context. Requires `proc::init()` to have
+// Perform the one-way boot-to-idle handoff on the calling hart: create this
+// hart's idle thread (running `idle_entry`) in `PID 0` via
+// `Process::create_kernel_thread()`, bind it as this hart's fallback/current
+// thread, and switch onto its kernel context. Requires `proc::init()` to have
 // run, local interrupts disabled, and no spinlock held. Never returns.
 [[noreturn]] void start_hart(void (*idle_entry)()) noexcept;
 
@@ -102,9 +102,7 @@ void finish_switch() noexcept;
 void might_sleep(std::source_location location = std::source_location::current()) noexcept;
 
 // Bind a newly created thread (`ThreadState::Created`, unbound) to the current
-// hart and append it to its ready queue in `ThreadState::Ready`. Called by
-// `proc::Process` while holding `Process::m_lock` so no observer ever sees an
-// unbound or `Created` thread.
+// hart and append it to its ready queue in `ThreadState::Ready`.
 void enqueue(proc::Thread* thread) noexcept;
 
 // Two-phase sleep preparation with interruptibility `mode` (defaults to

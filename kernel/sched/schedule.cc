@@ -390,12 +390,8 @@ void reschedule() noexcept {
     proc::Process* const kproc = proc::kernel_proc();
     SEELE_ASSERT(kproc != nullptr, "sched::start_hart() before proc::init()");
 
-    proc::Thread* const idle_thread =
-        kproc
-            ->attach_kernel_thread(
-                idle_entry,
-                [](proc::Thread& thread) noexcept { HartScheduler::local().bind_idle(thread); })
-            .thread;
+    proc::Thread* const idle_thread = kproc->create_kernel_thread(idle_entry);
+    HartScheduler::local().bind_idle(*idle_thread);
 
     // The boot context is disposable and never resumed (idle() frees the boot
     // stack pages immediately on entry).

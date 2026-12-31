@@ -20,12 +20,10 @@
 // - Every `Thread` holds a strong `ProcessHandle` (`RefPtr<Process>`) to its
 //   `Process`, keeping detached user processes (such as the initial shell)
 //   alive until their last thread is reaped in `Process::reap_thread()`.
-// - All threads (kernel, idle, and user) are created and bound/enqueued
-//   atomically under `Process::m_lock` via `sched::start_hart()` /
-//   `spawn_kernel_thread()` / `start()` / `spawn_user_thread()` (no unstarted
-//   `Created` or unbound threads sit in `m_threads`), preventing any reference
-//   cycle between `Process` and `Thread` and ensuring `sched::wake()` /
-//   `sched::interrupt()` never observe `UNBOUND_HART`.
+// - User threads are created and enqueued atomically via `start()` /
+//   `spawn_user_thread()` (no unstarted `Created` user threads sit in
+//   `m_threads`), preventing any reference cycle between `Process` and
+//   `Thread`.
 // - Every user thread calls `retire_current_thread()` in interrupts-enabled
 //   thread context before `sched::exit_current()`. When `m_active_threads`
 //   drops to zero, the retiring thread synchronously cleans up `m_fds`,
@@ -70,10 +68,6 @@
 #include "util/rbtree.h"
 #include "util/ref_ptr.h"
 #include "util/unique_ptr.h"
-
-namespace sched {
-[[noreturn]] void start_hart(void (*idle_entry)()) noexcept;
-}  // namespace sched
 
 namespace proc {
 
@@ -242,9 +236,13 @@ public:
         return s == ProcessState::Exiting || s == ProcessState::Exited;
     }
 
-    // Atomically create a kernel thread, attach it to `PID 0`, and enqueue it
-    // on the current hart under `m_lock`, returning its `Tid`. Requires
-    // `is_kernel()` and `vm::enable()`. Panics on resource exhaustion.
+    // Create a kernel thread in `PID 0` (`ThreadState::Created`, not enqueued).
+    // Intended for per-hart `idle` threads that are never placed on `ready`.
+    // Requires `is_kernel()` and `vm::enable()`. Panics on resource exhaustion.
+    [[nodiscard]] Thread* create_kernel_thread(void (*entry)()) noexcept;
+
+    // Create and immediately enqueue a kernel thread in `PID 0` on the current
+    // hart, returning its `Tid`. Requires `is_kernel()` and `vm::enable()`.
     [[nodiscard]] Tid spawn_kernel_thread(void (*entry)()) noexcept;
 
     // Atomically transition this user process `Created -> Alive`, enqueue its
@@ -336,15 +334,6 @@ private:
     friend class RefCounted<Process>;
     friend class ProcessManager;
     friend void reap_thread(Thread* dead) noexcept;
-    friend void sched::start_hart(void (*idle_entry)()) noexcept;
-
-    struct attached_kernel_thread {
-        Thread* thread = nullptr;
-        Tid tid = INVALID_TID;
-    };
-
-    [[nodiscard]] attached_kernel_thread
-        attach_kernel_thread(void (*entry)(), void (*bind_locked)(Thread&) noexcept) noexcept;
 
     Process(Pid pid,
             AddressSpace address_space,

@@ -224,42 +224,37 @@ size_t Process::thread_count() const noexcept {
     return m_threads.size();
 }
 
-Process::attached_kernel_thread
-    Process::attach_kernel_thread(void (*entry)(), void (*bind_locked)(Thread&) noexcept) noexcept {
-    SEELE_ASSERT(is_kernel(), "proc: attach_kernel_thread() requires kernel process (pid 0)");
-    SEELE_ASSERT(entry != nullptr, "proc: attach_kernel_thread() with null entry");
-    SEELE_ASSERT(bind_locked != nullptr, "proc: attach_kernel_thread() with null bind callback");
+Thread* Process::create_kernel_thread(void (*entry)()) noexcept {
+    SEELE_ASSERT(is_kernel(), "proc: create_kernel_thread() requires kernel process (pid 0)");
+    SEELE_ASSERT(entry != nullptr, "proc: create_kernel_thread() with null entry");
 
     UniquePtr<Thread> created{
         new Thread{ProcessHandle::retain(this), entry}
     };
-    const Tid tid = created->tid();
-    const Vaddr kstack_base = created->kstack().base();
-    const Vaddr kstack_top = created->kstack().top();
+    Thread* const raw = created.get();
 
-    Thread* raw = nullptr;
     size_t live_threads = 0;
     {
         LockGuard guard{m_lock};
-        raw = created.release();
-        m_threads.push_back(raw);
+        m_threads.push_back(created.release());
         live_threads = m_threads.size();
-        bind_locked(*raw);
     }
 
     LOG_DEBUG("proc: kernel thread tid {} (live={} in pid {}), kstack [{}, {})",
-              tid,
+              raw->tid(),
               live_threads,
               m_pid,
-              kstack_base,
-              kstack_top);
+              raw->kstack().base(),
+              raw->kstack().top());
 
-    return attached_kernel_thread{raw, tid};
+    return raw;
 }
 
 Tid Process::spawn_kernel_thread(void (*entry)()) noexcept {
-    return attach_kernel_thread(entry, [](Thread& thread) noexcept { sched::enqueue(&thread); })
-        .tid;
+    Thread* const created = create_kernel_thread(entry);
+    const Tid tid = created->tid();
+    sched::enqueue(created);
+    return tid;
 }
 
 Tid Process::start(Vaddr entry_pc, Vaddr user_sp, uint64_t arg) noexcept {

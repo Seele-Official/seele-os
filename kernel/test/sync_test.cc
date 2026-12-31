@@ -382,7 +382,6 @@ struct helper_wait_ctx {
     Latch* latch = nullptr;
     Latch* started = nullptr;
     Latch* done = nullptr;
-    std::atomic<proc::Thread*> thread{nullptr};
     std::atomic<bool> acquired{false};
     std::atomic<bool> returned{false};
     std::atomic<uint64_t>* cs_counter = nullptr;
@@ -392,7 +391,6 @@ helper_wait_ctx* g_helper_slot_a = nullptr;
 helper_wait_ctx* g_helper_slot_b = nullptr;
 
 void run_helper_ctx(helper_wait_ctx* ctx) noexcept {
-    ctx->thread.store(sched::current(), std::memory_order_release);
     ctx->started->count_down();
     bool ok = false;
     switch(ctx->kind) {
@@ -524,7 +522,7 @@ KTEST_CASE(sync, interrupt_modes_and_lock_guard) {
         static holder_ctx* s_holder_ctx = nullptr;
         s_holder_ctx = &hctx;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread([]() noexcept {
+        proc::Thread* const holder = proc::kernel_proc()->create_kernel_thread([]() noexcept {
             riscv::intr_on();
             s_holder_ctx->mtx->lock();
             s_holder_ctx->held->count_down();
@@ -532,6 +530,7 @@ KTEST_CASE(sync, interrupt_modes_and_lock_guard) {
             s_holder_ctx->mtx->unlock();
             s_holder_ctx->done->count_down();
         });
+        sched::enqueue(holder);
         held.wait();
 
         // Contended TRY_LOCK fails without blocking.
@@ -606,10 +605,9 @@ KTEST_CASE(sync, interrupt_modes_and_lock_guard) {
         ctx.done = &done;
         g_helper_slot_a = &ctx;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_a);
+        proc::Thread* const helper = proc::kernel_proc()->create_kernel_thread(&helper_entry_a);
+        sched::enqueue(helper);
         started.wait();
-        proc::Thread* const helper = ctx.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(helper != nullptr);
 
         const proc::ThreadState want_state = expected_blocked_state(mode);
         KTEST_ASSERT(wait_with_yield([&]() noexcept { return helper->state() == want_state; }));
@@ -704,17 +702,15 @@ KTEST_CASE(sync, handoff_interrupt_strategy_2b) {
         g_helper_slot_a = &c1;
         g_helper_slot_b = &c2;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_a);
+        proc::Thread* const t1 = proc::kernel_proc()->create_kernel_thread(&helper_entry_a);
+        sched::enqueue(t1);
         s1.wait();
-        proc::Thread* const t1 = c1.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t1 != nullptr);
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return t1->state() == proc::ThreadState::BlockedInterruptible; }));
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_b);
+        proc::Thread* const t2 = proc::kernel_proc()->create_kernel_thread(&helper_entry_b);
+        sched::enqueue(t2);
         s2.wait();
-        proc::Thread* const t2 = c2.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t2 != nullptr);
         KTEST_ASSERT(
             wait_with_yield([&]() noexcept { return t2->state() == proc::ThreadState::Blocked; }));
 
@@ -758,10 +754,9 @@ KTEST_CASE(sync, handoff_interrupt_strategy_2b) {
         c1.cs_counter = &cs_count;
         g_helper_slot_a = &c1;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_a);
+        proc::Thread* const t1 = proc::kernel_proc()->create_kernel_thread(&helper_entry_a);
+        sched::enqueue(t1);
         s1.wait();
-        proc::Thread* const t1 = c1.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t1 != nullptr);
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return t1->state() == proc::ThreadState::BlockedInterruptible; }));
 
@@ -810,17 +805,15 @@ KTEST_CASE(sync, handoff_interrupt_strategy_2b) {
         g_helper_slot_a = &c1;
         g_helper_slot_b = &c2;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_a);
+        proc::Thread* const t1 = proc::kernel_proc()->create_kernel_thread(&helper_entry_a);
+        sched::enqueue(t1);
         s1.wait();
-        proc::Thread* const t1 = c1.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t1 != nullptr);
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return t1->state() == proc::ThreadState::BlockedInterruptible; }));
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_b);
+        proc::Thread* const t2 = proc::kernel_proc()->create_kernel_thread(&helper_entry_b);
+        sched::enqueue(t2);
         s2.wait();
-        proc::Thread* const t2 = c2.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t2 != nullptr);
         KTEST_ASSERT(
             wait_with_yield([&]() noexcept { return t2->state() == proc::ThreadState::Blocked; }));
 
@@ -857,10 +850,9 @@ KTEST_CASE(sync, handoff_interrupt_strategy_2b) {
         c1.done = &d1;
         g_helper_slot_a = &c1;
 
-        (void)proc::kernel_proc()->spawn_kernel_thread(&helper_entry_a);
+        proc::Thread* const t1 = proc::kernel_proc()->create_kernel_thread(&helper_entry_a);
+        sched::enqueue(t1);
         s1.wait();
-        proc::Thread* const t1 = c1.thread.load(std::memory_order_acquire);
-        KTEST_ASSERT(t1 != nullptr);
         KTEST_ASSERT(wait_with_yield(
             [&]() noexcept { return t1->state() == proc::ThreadState::BlockedInterruptible; }));
 
