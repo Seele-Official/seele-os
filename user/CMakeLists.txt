@@ -9,6 +9,7 @@ find_program(SEELE_OBJCOPY NAMES riscv64-unknown-elf-objcopy REQUIRED)
 
 add_library(user_crt STATIC
     crt/start.S
+    crt/err.cc
     crt/io.cc
     crt/runtime.cc
     crt/syscall.cc
@@ -80,33 +81,42 @@ function(seele_add_user_executable target)
     )
 endfunction()
 
-seele_add_user_executable(user_shell
-    OUTPUT_NAME shell
+seele_add_user_executable(user_init
+    OUTPUT_NAME init
     SOURCES
-        shell/main.cc
+        init/main.cc
 )
 
-seele_add_user_executable(user_ps
-    OUTPUT_NAME ps
+seele_add_user_executable(user_sh
+    OUTPUT_NAME sh
     SOURCES
-        ps/main.cc
+        sh/main.cc
+)
+
+seele_add_user_executable(user_toolbox
+    OUTPUT_NAME toolbox
+    SOURCES
+        toolbox/main.cc
+        toolbox/applets_fs.cc
+        toolbox/applets_proc.cc
 )
 
 seele_add_user_executable(user_mtdemo
     OUTPUT_NAME mtdemo
     SOURCES
-        mtdemo/main.cc
+        tests/mtdemo/main.cc
 )
 
 seele_add_user_executable(user_spin
     OUTPUT_NAME spin
     SOURCES
-        spin/main.cc
+        tests/spin/main.cc
 )
 
 set(SEELE_USER_STRIPPED_TARGETS
-    user_shell_stripped
-    user_ps_stripped
+    user_init_stripped
+    user_sh_stripped
+    user_toolbox_stripped
     user_mtdemo_stripped
     user_spin_stripped
 )

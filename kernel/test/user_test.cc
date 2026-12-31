@@ -28,6 +28,7 @@
 #include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
+#include "util/format.h"
 #include "util/unique_ptr.h"
 
 namespace {
@@ -206,10 +207,11 @@ KTEST_CASE(user, fs_user_programs_load) {
     };
 
     constexpr program_case PROGRAMS[] = {
-        {"/bin/shell",  "shell" },
-        {"/bin/ps",     "ps"    },
-        {"/bin/mtdemo", "mtdemo"},
-        {"/bin/spin",   "spin"  },
+        {"/sbin/init",    "init"   },
+        {"/bin/sh",       "sh"     },
+        {"/bin/toolbox",  "toolbox"},
+        {"/tests/mtdemo", "mtdemo" },
+        {"/tests/spin",   "spin"   },
     };
 
     const size_t baseline_procs = proc::user_process_count();
@@ -294,11 +296,11 @@ KTEST_CASE(user, fs_user_programs_load) {
     //     and from a relative path using custom vfs_context, pre-built FdTable,
     //     and explicit process name override.
     {
-        auto file = ns->open("/bin/ps", fs::OpenMode::Read);
+        auto file = ns->open("/bin/toolbox", fs::OpenMode::Read);
         KTEST_ASSERT(file.has_value());
-        Result<proc::user_program> created = proc::create_user_program(**file, "custom_ps");
+        Result<proc::user_program> created = proc::create_user_program(**file, "custom_toolbox");
         KTEST_ASSERT(created.has_value());
-        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"custom_ps"});
+        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"custom_toolbox"});
         KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, created->entry));
     }
     {
@@ -309,12 +311,12 @@ KTEST_CASE(user, fs_user_programs_load) {
         KTEST_EXPECT_EQ((*stdio_fds)->count(), size_t{3});
 
         Result<proc::user_program> created =
-            proc::create_user_program("ps",
+            proc::create_user_program("toolbox",
                                       std::move(*stdio_fds),
                                       proc::vfs_context{ns, *bin_chan},
-                                      "rel_ps");
+                                      "rel_toolbox");
         KTEST_ASSERT(created.has_value());
-        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"rel_ps"});
+        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"rel_toolbox"});
         KTEST_EXPECT_EQ(created->process->cwd()->path(), std::string_view{"/bin"});
         KTEST_EXPECT_EQ(created->process->fds().count(), size_t{3});
         KTEST_EXPECT(created->process->fds().get<RefPtr<fs::OpenFile>>(uapi::STDIN_FD));
@@ -373,13 +375,13 @@ KTEST_CASE(user, fs_user_programs_load) {
 KTEST_CASE(user, fs_programs_run_and_kill) {
     const size_t baseline_procs = proc::user_process_count();
 
-    // 1. Spawn `/bin/ps` via spawn_user_program(path, argv, make_console_stdio_fds())
-    //    and verify clean exit.
+    // 1. Spawn `/bin/toolbox ps` via spawn_user_program(path, argv,
+    //    make_console_stdio_fds()) and verify clean exit.
     {
         auto stdio_fds = proc::make_console_stdio_fds();
         KTEST_ASSERT(stdio_fds.has_value());
-        const std::string_view argv[] = {"/bin/ps"};
-        auto ps = proc::spawn_user_program("/bin/ps", argv, std::move(*stdio_fds));
+        const std::string_view argv[] = {"/bin/toolbox", "ps"};
+        auto ps = proc::spawn_user_program("/bin/toolbox", argv, std::move(*stdio_fds));
         KTEST_ASSERT(ps.has_value());
         const proc::exit_status st = (*ps)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
@@ -391,14 +393,14 @@ KTEST_CASE(user, fs_programs_run_and_kill) {
     //     cleanup when setup_initial_stack rejects oversized argv.
     {
         RefPtr<fs::Namespace> ns = fs::root_namespace();
-        auto file = ns->open("/bin/ps", fs::OpenMode::Read);
+        auto file = ns->open("/bin/toolbox", fs::OpenMode::Read);
         KTEST_ASSERT(file.has_value());
         auto stdio_fds = proc::make_console_stdio_fds(ns);
         KTEST_ASSERT(stdio_fds.has_value());
-        const std::string_view argv[] = {"open_ps"};
-        auto ps = proc::spawn_user_program(**file, argv, "open_ps", std::move(*stdio_fds));
+        const std::string_view argv[] = {"open_toolbox", "ps"};
+        auto ps = proc::spawn_user_program(**file, argv, "open_toolbox", std::move(*stdio_fds));
         KTEST_ASSERT(ps.has_value());
-        KTEST_EXPECT_EQ((*ps)->name(), std::string_view{"open_ps"});
+        KTEST_EXPECT_EQ((*ps)->name(), std::string_view{"open_toolbox"});
         const proc::exit_status st = (*ps)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
         KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
@@ -409,15 +411,16 @@ KTEST_CASE(user, fs_programs_run_and_kill) {
         }
         auto fail_fds = proc::make_console_stdio_fds(ns);
         KTEST_ASSERT(fail_fds.has_value());
-        KTEST_EXPECT_EQ(proc::spawn_user_program("/bin/ps", too_many, std::move(*fail_fds)).error(),
-                        uapi::err::TOOBIG);
+        KTEST_EXPECT_EQ(
+            proc::spawn_user_program("/bin/toolbox", too_many, std::move(*fail_fds)).error(),
+            uapi::err::TOOBIG);
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
-    // 2. Run multi-threaded `/bin/mtdemo` with default empty argv (argc=0),
+    // 2. Run multi-threaded `/tests/mtdemo` with default empty argv (argc=0),
     //    exercising `thread_create`, `getpid`, `gettid`, `yield`, and `thread_exit`.
     {
-        auto mt = proc::spawn_user_program("/bin/mtdemo");
+        auto mt = proc::spawn_user_program("/tests/mtdemo");
         KTEST_ASSERT(mt.has_value());
         const proc::exit_status st = (*mt)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
@@ -425,9 +428,9 @@ KTEST_CASE(user, fs_programs_run_and_kill) {
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
-    // 3. Run `/bin/spin`, verify it appears in `snapshot_processes()`, then kill it.
+    // 3. Run `/tests/spin`, verify it appears in `snapshot_processes()`, then kill it.
     {
-        auto spin = proc::spawn_user_program("/bin/spin");
+        auto spin = proc::spawn_user_program("/tests/spin");
         KTEST_ASSERT(spin.has_value());
         const proc::Pid spin_pid = (*spin)->pid();
 
@@ -453,6 +456,303 @@ KTEST_CASE(user, fs_programs_run_and_kill) {
         KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+}
+
+KTEST_CASE(user, toolbox_applets) {
+    const size_t baseline_procs = proc::user_process_count();
+    RefPtr<fs::Namespace> ns = fs::root_namespace();
+
+    constexpr std::string_view OUT_PATH = "/tmp/tb_out";
+    constexpr std::string_view ERR_PATH = "/tmp/tb_err";
+    constexpr std::string_view ECHO_PATH = "/tmp/tb_echo";
+    constexpr std::string_view TB_DIR = "/tmp/tb_dir";
+    constexpr std::string_view TB_FILE = "/tmp/tb_dir/file";
+    constexpr std::string_view TB_RENAMED = "/tmp/tb_dir/renamed";
+
+    static constexpr std::string_view APPLETS[] = {
+        "help",
+        "echo",
+        "pwd",
+        "ls",
+        "cat",
+        "mkdir",
+        "rm",
+        "mv",
+        "stat",
+        "touch",
+        "kill",
+        "poweroff",
+        "ps",
+    };
+
+    struct text_buf {
+        char data[1024]{};
+        size_t size = 0;
+
+        [[nodiscard]] std::string_view view() const noexcept {
+            return std::string_view{data, size};
+        }
+    };
+
+    auto read_text = [&](std::string_view path, text_buf& out) -> bool {
+        out.size = 0;
+        auto file = ns->open(path, fs::OpenMode::Read);
+        if(!file.has_value()) {
+            return false;
+        }
+        const auto n =
+            (*file)->read(std::as_writable_bytes(std::span{out.data, sizeof(out.data) - 1}));
+        if(!n.has_value()) {
+            return false;
+        }
+        out.size = *n;
+        out.data[out.size] = '\0';
+        return true;
+    };
+
+    // Capture stdout/stderr to `/tmp` files while stdin reads `/dev/null`, so
+    // every invocation is isolated from the console and from earlier runs.
+    auto make_capture_fds = [&](std::string_view out_path,
+                                std::string_view err_path) -> Result<UniquePtr<proc::FdTable>> {
+        (void)ns->remove(out_path);
+        (void)ns->remove(err_path);
+        auto null_file = ns->open("/dev/null", fs::OpenMode::Read);
+        if(!null_file.has_value()) {
+            return std::unexpected(null_file.error());
+        }
+        auto out_file = ns->create(out_path, fs::OpenMode::Write, fs::Mode::DefaultFile);
+        if(!out_file.has_value()) {
+            return std::unexpected(out_file.error());
+        }
+        auto err_file = ns->create(err_path, fs::OpenMode::Write, fs::Mode::DefaultFile);
+        if(!err_file.has_value()) {
+            return std::unexpected(err_file.error());
+        }
+        UniquePtr<proc::FdTable> fds = make_unique<proc::FdTable>();
+        if(!fds->insert_at(uapi::STDIN_FD, RefPtr<fs::OpenFile>{*null_file}) ||
+           !fds->insert_at(uapi::STDOUT_FD, RefPtr<fs::OpenFile>{*out_file}) ||
+           !fds->insert_at(uapi::STDERR_FD, RefPtr<fs::OpenFile>{*err_file})) {
+            return std::unexpected(uapi::err::MFILE);
+        }
+        return fds;
+    };
+
+    auto run_toolbox = [&](std::span<const std::string_view> argv,
+                           std::string_view cwd_path,
+                           std::string_view out_path,
+                           std::string_view err_path,
+                           text_buf& out_text,
+                           text_buf& err_text) -> std::optional<proc::exit_status> {
+        auto fds = make_capture_fds(out_path, err_path);
+        if(!fds.has_value()) {
+            return std::nullopt;
+        }
+        proc::vfs_context vfs = proc::root_vfs();
+        if(!cwd_path.empty()) {
+            auto cwd = ns->walk(cwd_path);
+            if(!cwd.has_value()) {
+                return std::nullopt;
+            }
+            vfs = proc::vfs_context{ns, *cwd};
+        }
+        auto spawned = proc::spawn_user_program("/bin/toolbox", argv, std::move(*fds), vfs);
+        if(!spawned.has_value()) {
+            return std::nullopt;
+        }
+        const proc::exit_status st = (*spawned)->wait();
+        if(!read_text(out_path, out_text) || !read_text(err_path, err_text)) {
+            return std::nullopt;
+        }
+        return st;
+    };
+
+    auto run_toolbox_ok = [&](std::span<const std::string_view> argv,
+                              std::string_view cwd_path,
+                              std::string_view out_path,
+                              text_buf& out_text,
+                              text_buf& err_text) -> bool {
+        auto st = run_toolbox(argv, cwd_path, out_path, ERR_PATH, out_text, err_text);
+        if(!st.has_value()) {
+            return false;
+        }
+        KTEST_EXPECT_EQ(st->code, int64_t{0});
+        KTEST_EXPECT_EQ(st->fault_cause, uint64_t{0});
+        KTEST_EXPECT_EQ(err_text.size, size_t{0});
+        return true;
+    };
+
+    // Keep the 1 KiB capture buffers in static storage so this test's kernel
+    // stack frame stays comparable to the other spawn tests.
+    static text_buf out{};
+    static text_buf err{};
+
+    // 1. `toolbox` with no applet (argc=1) and explicit `help` both print the
+    //    full applet list and exit 0.
+    {
+        const std::string_view argv[] = {"/bin/toolbox"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        bool listed_all = true;
+        for(const std::string_view name: APPLETS) {
+            listed_all = listed_all && (out.view().find(name) != std::string_view::npos);
+        }
+        KTEST_EXPECT(listed_all);
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "help"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        bool listed_all = true;
+        for(const std::string_view name: APPLETS) {
+            listed_all = listed_all && (out.view().find(name) != std::string_view::npos);
+        }
+        KTEST_EXPECT(listed_all);
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "--help"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT(out.view().find("applets:") != std::string_view::npos);
+    }
+    {
+        // BusyBox-style argv[0] dispatch: the basename of argv[0] selects the
+        // applet even when the executable itself is `/bin/toolbox`.
+        const std::string_view argv[] = {"ps"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT(out.view().find("PID") != std::string_view::npos);
+    }
+
+    // 2. Unknown applet reports to stderr and exits 1.
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "no_such_applet"};
+        auto st = run_toolbox(argv, {}, OUT_PATH, ERR_PATH, out, err);
+        KTEST_ASSERT(st.has_value());
+        KTEST_EXPECT_EQ(st->code, int64_t{1});
+        KTEST_EXPECT_EQ(st->fault_cause, uint64_t{0});
+        KTEST_EXPECT(err.view().find("no_such_applet") != std::string_view::npos);
+        KTEST_EXPECT(err.view().find("not found") != std::string_view::npos);
+        KTEST_EXPECT_EQ(out.size, size_t{0});
+    }
+
+    // 3. File applets operate on the VFS and write their output to fd 1.
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "mkdir", TB_DIR};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        const auto dir_st = ns->stat(TB_DIR);
+        KTEST_ASSERT(dir_st.has_value());
+        KTEST_EXPECT(fs::is_dir(dir_st->id));
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "touch", TB_FILE};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        const auto file_st = ns->stat(TB_FILE);
+        KTEST_ASSERT(file_st.has_value());
+        KTEST_EXPECT(!fs::is_dir(file_st->id));
+        KTEST_EXPECT_EQ(file_st->length, uint64_t{0});
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "echo", "hello", "toolbox"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, ECHO_PATH, out, err));
+        KTEST_EXPECT_EQ(out.view(), std::string_view{"hello toolbox\n"});
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "mv", TB_FILE, TB_RENAMED};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT_EQ(ns->stat(TB_FILE).error(), uapi::err::NOENT);
+        const auto renamed_st = ns->stat(TB_RENAMED);
+        KTEST_ASSERT(renamed_st.has_value());
+        KTEST_EXPECT(!fs::is_dir(renamed_st->id));
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "stat", TB_RENAMED};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT(out.view().find(TB_RENAMED) != std::string_view::npos);
+        KTEST_EXPECT(out.view().find("renamed") != std::string_view::npos);
+        KTEST_EXPECT(out.view().find("file") != std::string_view::npos);
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "ls", TB_DIR};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT(out.view().find("renamed") != std::string_view::npos);
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "cat", ECHO_PATH};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT_EQ(out.view(), std::string_view{"hello toolbox\n"});
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "pwd"};
+        KTEST_ASSERT(run_toolbox_ok(argv, TB_DIR, OUT_PATH, out, err));
+        KTEST_EXPECT_EQ(out.view(), std::string_view{"/tmp/tb_dir\n"});
+    }
+
+    // 4. Applet usage and tool errors exit 1 with diagnostics on stderr.
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "cat"};
+        auto st = run_toolbox(argv, {}, OUT_PATH, ERR_PATH, out, err);
+        KTEST_ASSERT(st.has_value());
+        KTEST_EXPECT_EQ(st->code, int64_t{1});
+        KTEST_EXPECT_EQ(st->fault_cause, uint64_t{0});
+        KTEST_EXPECT(err.view().find("usage") != std::string_view::npos);
+        KTEST_EXPECT_EQ(out.size, size_t{0});
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "cat", "/tmp/tb_missing"};
+        auto st = run_toolbox(argv, {}, OUT_PATH, ERR_PATH, out, err);
+        KTEST_ASSERT(st.has_value());
+        KTEST_EXPECT_EQ(st->code, int64_t{1});
+        KTEST_EXPECT_EQ(st->fault_cause, uint64_t{0});
+        KTEST_EXPECT(err.view().find("/tmp/tb_missing") != std::string_view::npos);
+        KTEST_EXPECT_EQ(out.size, size_t{0});
+    }
+
+    // 5. `rm` removes the file applet artifacts.
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "rm", TB_RENAMED};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT_EQ(ns->stat(TB_RENAMED).error(), uapi::err::NOENT);
+    }
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "rm", TB_DIR};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT_EQ(ns->stat(TB_DIR).error(), uapi::err::NOENT);
+    }
+
+    // 6. Process applet `ps` lists live processes and exits 0.
+    {
+        const std::string_view argv[] = {"/bin/toolbox", "ps"};
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+        KTEST_EXPECT(out.view().find("PID") != std::string_view::npos);
+        KTEST_EXPECT(out.view().find("STATE") != std::string_view::npos);
+        KTEST_EXPECT(out.view().find("toolbox") != std::string_view::npos);
+    }
+
+    // 7. Process applet `kill <pid>` terminates a running `/tests/spin` with -9.
+    {
+        auto spin_res = proc::spawn_user_program("/tests/spin");
+        KTEST_ASSERT(spin_res.has_value());
+        proc::ProcessHandle spin = std::move(*spin_res);
+        const proc::Pid spin_pid = spin->pid();
+
+        char pid_buf[24]{};
+        const size_t pid_len = format_to(std::span<char>{pid_buf}, "{}", spin_pid);
+        KTEST_ASSERT(pid_len > 0 && pid_len < sizeof(pid_buf));
+
+        const std::string_view argv[] = {
+            "/bin/toolbox",
+            "kill",
+            std::string_view{pid_buf, pid_len},
+        };
+        KTEST_ASSERT(run_toolbox_ok(argv, {}, OUT_PATH, out, err));
+
+        const proc::exit_status spin_st = spin->wait();
+        KTEST_EXPECT_EQ(spin_st.code, int64_t{-9});
+        KTEST_EXPECT_EQ(spin_st.fault_cause, uint64_t{0});
+        spin.reset();
+    }
+
+    (void)ns->remove(OUT_PATH);
+    (void)ns->remove(ERR_PATH);
+    (void)ns->remove(ECHO_PATH);
+    KTEST_ASSERT(
+        wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
 }
 
 KTEST_CASE(user, fd_table_limits_and_cleanup) {
@@ -594,15 +894,15 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     memset(to_pointer<void>(vm::k::p2v(worker_stack_pa.get())), 0, riscv::PGSIZE);
 
     // Data page layout (relative to S1 = TEST_DATA_VA):
-    //   0..15   : "/bin/ps"
-    //   16..31  : "/bin/spin"
+    //   0..15   : "/bin/toolbox"
+    //   16..31  : "/tests/spin"
     //   32..47  : "/bin/nope"
     //   64..71  : uint64_t child_pid
     //   80..95  : uapi::wait_status status
     //   128..135: uint64_t worker_arg_seen (written by sibling thread)
     //   160..199: uapi::spawn_opts pid_opts (pid_out -> TEST_DATA_VA + OFF_PID)
     //   256..895: uapi::proc_info proc_buf[16]
-    constexpr int32_t OFF_PS = 0;
+    constexpr int32_t OFF_TOOLBOX = 0;
     constexpr int32_t OFF_SPIN = 16;
     constexpr int32_t OFF_NOPE = 32;
     constexpr int32_t OFF_PID = 64;
@@ -614,8 +914,8 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     constexpr Vaddr WORKER_STACK_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
     constexpr Vaddr WORKER_STACK_TOP_VA = WORKER_STACK_PAGE_VA + riscv::PGSIZE;
 
-    memcpy(data_dst + OFF_PS, "/bin/ps", 7);
-    memcpy(data_dst + OFF_SPIN, "/bin/spin", 9);
+    memcpy(data_dst + OFF_TOOLBOX, "/bin/toolbox", 12);
+    memcpy(data_dst + OFF_SPIN, "/tests/spin", 11);
     memcpy(data_dst + OFF_NOPE, "/bin/nope", 9);
     const uapi::spawn_opts pid_opts{
         .argv = {},
@@ -663,27 +963,28 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::NOENT), 104);
 
-    p.emit(rv_addi(A0, S1, OFF_PS));
+    p.emit(rv_addi(A0, S1, OFF_TOOLBOX));
     p.li_small(A1, 0);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 105);
 
     p.emit(rv_lui(A0, 0x10000));
-    p.li_small(A1, 7);
+    p.li_small(A1, 12);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 106);
 
-    p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 7);
+    p.emit(rv_addi(A0, S1, OFF_TOOLBOX));
+    p.li_small(A1, 12);
     p.emit(rv_lui(A2, 0x10000));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 107);
 
-    // 3. SPAWN "/bin/ps", bad status ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
-    p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 7);
+    // 3. SPAWN "/bin/toolbox" (default argv prints help, exit 0), bad status
+    //    ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
+    p.emit(rv_addi(A0, S1, OFF_TOOLBOX));
+    p.li_small(A1, 12);
     p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 108);
@@ -726,9 +1027,9 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     p.syscall(uapi::sys::CLOSE);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 117);
 
-    // 4. SPAWN "/bin/spin", close original fd, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
+    // 4. SPAWN "/tests/spin", close original fd, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
     p.emit(rv_addi(A0, S1, OFF_SPIN));
-    p.li_small(A1, 9);
+    p.li_small(A1, 11);
     p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 118);
@@ -843,11 +1144,11 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
         p.emit(rv_bne(T0, T1, back_off));
     }
 
-    // 8. Leave an extra waited "/bin/ps" fd AND self-fd `S5` unclosed, then
+    // 8. Leave an extra waited "/bin/toolbox" fd AND self-fd `S5` unclosed, then
     //    exit via per-thread EXIT() as the last thread (tests automatic fd
     //    table cleanup and default exit status 0).
-    p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 7);
+    p.emit(rv_addi(A0, S1, OFF_TOOLBOX));
+    p.li_small(A1, 12);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 137);
@@ -1115,9 +1416,9 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
-    // 3. A detached user process (handle released before running, matching
-    //    spawn_shell()) auto-reclaims both its thread and process object on
-    //    exit without leaving a zombie behind.
+    // 3. A detached user process (handle released before running, matching the
+    //    `/sbin/init` spawn path in kmain) auto-reclaims both its thread and
+    //    process object on exit without leaving a zombie behind.
     {
         const uint32_t prog[] = {
             rv_addi(A0, X0, 0),
@@ -1170,7 +1471,7 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
 KTEST_CASE(user, wait_interrupted_by_kill) {
     const size_t baseline_procs = proc::user_process_count();
 
-    auto spin_res = proc::spawn_user_program("/bin/spin");
+    auto spin_res = proc::spawn_user_program("/tests/spin");
     KTEST_ASSERT(spin_res.has_value());
     proc::ProcessHandle spin = std::move(*spin_res);
     const proc::Pid spin_pid = spin->pid();
@@ -1396,7 +1697,7 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         g_smp_kill_waiter_pid = proc::KERNEL_PID;
         g_smp_waiter_ready.store(false, std::memory_order_release);
 
-        auto spin_res = proc::spawn_user_program("/bin/spin");
+        auto spin_res = proc::spawn_user_program("/tests/spin");
         KTEST_ASSERT(spin_res.has_value());
         spin_holder = std::move(*spin_res);
         const proc::Pid spin_pid = spin_holder->pid();
@@ -1489,9 +1790,9 @@ KTEST_SMP_CASE(user, smp_concurrent_fs_spawn) {
     ktest::barrier();
 
     for(int round = 0; round < 3; ++round) {
-        auto ps = proc::spawn_user_program("/bin/ps");
-        KTEST_ASSERT(ps.has_value());
-        const proc::exit_status st = (*ps)->wait();
+        auto toolbox = proc::spawn_user_program("/bin/toolbox");
+        KTEST_ASSERT(toolbox.has_value());
+        const proc::exit_status st = (*toolbox)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
         KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
     }

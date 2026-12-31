@@ -57,7 +57,7 @@ static_assert(vm::k::STACK_GUARD_SIZE >= riscv::PGSIZE,
 static_assert(vm::k::STACK_GUARD_SIZE % riscv::PGSIZE == 0, "a stack gap must be page sized");
 static_assert(vm::k::STACK_SLOT_SIZE % riscv::PGSIZE == 0, "a stack slot must be page sized");
 static_assert(vm::k::STACK_MAX_THREADS >= 2,
-              "the kstack window must hold at least the idle and shell threads");
+              "the kstack window must hold at least the idle and userland threads");
 static_assert(vm::k::STACK_MAX_THREADS * vm::k::STACK_SLOT_SIZE <= vm::k::STACK_WINDOW_SIZE,
               "thread stacks must not exceed the planned kstack window");
 static_assert(vm::detail::vpn<2>(vm::k::STACK_BASE) == KSTACK_ROOT_INDEX,

@@ -9,15 +9,23 @@
             "fs": "fat32",
             "label": "SEELE_ROOT",
             "tree": {
+                "sbin": {
+                    "init": {
+                        "$src": "${buildDir}/user/init.stripped.elf",
+                        "$mode": "0755"
+                    }
+                },
                 "bin": {
-                    "shell": {
-                        "$src": "${buildDir}/user/shell.stripped.elf",
+                    "sh": {
+                        "$src": "${buildDir}/user/sh.stripped.elf",
                         "$mode": "0755"
                     },
-                    "ps": {
-                        "$src": "${buildDir}/user/ps.stripped.elf",
+                    "toolbox": {
+                        "$src": "${buildDir}/user/toolbox.stripped.elf",
                         "$mode": "0755"
-                    },
+                    }
+                },
+                "tests": {
                     "mtdemo": {
                         "$src": "${buildDir}/user/mtdemo.stripped.elf",
                         "$mode": "0755"

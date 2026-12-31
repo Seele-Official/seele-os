@@ -1,60 +1,116 @@
 # AGENTS.md
 
-`seele-os` is an experimental 64-bit RISC-V kernel based on C++26.
+`seele-os` is an experimental 64-bit RISC-V kernel based on C++26. This file holds agent operating rules, context routing, cross-cutting invariants, commands, and verification requirements.
 
 ## Operating Rules
 
-- **Git & scope discipline.** Inspect `git status` and relevant diffs before editing. Preserve pre-existing user changes and staged state; never auto-commit. Stay strictly in scope—do not opportunistically refactor or restyle unrelated files.
-- **Bound searches.** Search only `kernel/`, `user/`, `libs/`, `tests/`, `tools/`, `cmake/`, `docs/`, and root config files. Never scan `.pixi/`, `node_modules/`, `build/`, or `toolchain/` (managed dependencies, build outputs, or a separate repo).
-- **Test suite discipline.** Use the existing in-kernel KTest suite (`kernel/test/`, `pixi run test-kernel`), host-side GoogleTest + ASan/UBSan suite (`tests/`, `pixi run test-host`), and TS tooling tests (`tools/test/`, `pixi run test-tools`), all aggregated under `pixi run test`. Adding cases to these suites is encouraged; do not create a separate test harness or temporary automated boot scripts.
-- **Language conventions.** Code comments follow surrounding source (English). Project documentation (`README.md`, `docs/`) is written in Chinese while preserving code identifiers, paths, code blocks, and units verbatim. Keep source comments and docs in sync when behavior or cross-module contracts change.
-- **Documentation hygiene.** Do not patch existing doc bullets or table cells by appending `;` clauses or nested parentheses—rewrite, split into sub-items, or move per-module details into header comments. Keep bullets to one claim (1–2 sentences), table cells to short phrases/single sentences, each cross-module fact in one canonical place, and non-goals strictly negative (delete items once implemented). Update architecture docs only when changing dependency direction, boot order, global lock order, cross-module invariants, or non-goals; keep [docs/architecture.md](docs/architecture.md) as the global skeleton and put subsystem deep dives (> ~20 lines) under `docs/arch/`.
+- **Inspect before editing.** Check `git status` and relevant diffs before making changes.
+- **Preserve user state.** Keep pre-existing user changes and staged state intact, and never auto-commit.
+- **Stay in scope.** Do not opportunistically refactor or restyle unrelated files.
+- **Bound searches.** Search only `kernel/`, `user/`, `libs/`, `tests/`, `tools/`, `cmake/`, `docs/`, and root config files.
+- **Skip managed trees.** Never scan `.pixi/` or `node_modules/` (managed dependencies), `build/` (build outputs), or `toolchain/` (a separate repo).
+- **Reuse existing test suites.** Add cases to the suites listed under [Verification & Handoff](#verification--handoff) instead of creating a separate harness or temporary automated boot scripts.
+- **Comment language.** Code comments follow the surrounding source, which is English.
+- **Documentation language.** Project documentation (`README.md`, `docs/`) is written in Chinese, with code identifiers, paths, code blocks, and units kept verbatim.
+- **Keep comments and docs in sync.** Update both when behavior or cross-module contracts change.
+- **Documentation hygiene.** Follow the doc rules in [docs/conventions.md](docs/conventions.md). The most frequently violated ones are:
+    - Never patch an existing bullet or table cell with appended `;` clauses or nested parentheses. Rewrite it, split it into sub-items, or move per-module details into header comments.
+    - Keep each bullet to one claim (1–2 sentences) and each table cell to a short phrase or single sentence.
+    - Expand each cross-module fact in exactly one canonical place, and link to it elsewhere.
+    - Keep non-goal lists strictly negative, and delete items once implemented.
+    - Update architecture docs only when changing dependency direction, boot order, global lock order, cross-module invariants, or non-goals.
 
 ## Context Routing (Read Before Editing)
 
-Jump directly to the authoritative source headers and cross-module docs instead of scanning the repo blindly. Per-module API contracts, struct layouts, and config defaults live in source comments and [cmake/KernelConfig.cmake](cmake/KernelConfig.cmake). Use [README.md](README.md) for a high-level capability summary and [docs/conventions.md](docs/conventions.md) for naming, C++ Core Guidelines & freestanding rules, comments, and doc rules.
+Jump directly to the authoritative source headers and cross-module docs instead of scanning the repo blindly.
 
-| Task Area                         | Primary Source Paths                                                                                                                           | Cross-Module Doc                                   |
-| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| Boot & cross-module design        | `kernel/boot/` (`start.S`, `start.cc`, `stack.h`), `kmain.cc`, `arch/hart.*`, `linker.h`, `linker.ld`                                          | [docs/architecture.md](docs/architecture.md)       |
-| Memory, Sv39 VM & heap            | `kernel/mm/` (`addr.h`, `kalloc.*`, `vm.*`, `heap.*`)                                                                                          | [docs/arch/mm.md](docs/arch/mm.md)                 |
-| FDT, devices, drivers, I/O        | `libs/fdt/`, `libs/gpt/`, `libs/io/`, `libs/util/interface.h`, `kernel/platform/`, `dev/`, `drivers/`, `diag/console.*`, `diag/console_sink.h` | [docs/architecture.md](docs/architecture.md)       |
-| Threads, user processes & locks   | `kernel/proc/`, `kernel/sched/`, `arch/trap.*`, `arch/tvec.S`, `concurrency/`, `libs/uapi/`                                                    | [docs/arch/proc-sched.md](docs/arch/proc-sched.md) |
-| VFS, MemFs, DevFs & FatFs         | `libs/fs/` (`*.h`, `*.cc`, `fatfs/`), `kernel/fs/` (`vfs.*`, `backend/`)                                                                       | [docs/arch/fs.md](docs/arch/fs.md)                 |
-| Logging, panic, backtrace & tests | `kernel/diag/` (`console.*`, `panic.*`, `stacktrace.*`), `libs/util/format.*`, `kernel/test/`, `tests/`, `tools/test/`                         | [docs/build.md](docs/build.md)                     |
-| Runtime, ABI & build tools        | `libs/libc/`, `kernel/cxx/`, `user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                                                    | [docs/build.md](docs/build.md)                     |
+- **Per-module contracts.** API contracts and struct layouts live in source comments.
+- **Config defaults.** `SEELE_*` knobs and their defaults live in [cmake/KernelConfig.cmake](cmake/KernelConfig.cmake).
+- **Overview and conventions.** Use [README.md](README.md) for a capability summary and [docs/conventions.md](docs/conventions.md) for naming, C++ and TypeScript rules, comments, and doc rules.
+
+| Task Area                    | Primary Source Paths                                                                                                                | Cross-Module Doc                                   |
+| ---------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Boot & cross-module design   | `kernel/boot/`, `kernel/kmain.cc`, `kernel/arch/hart.*`, `kernel/linker.*`                                                          | [docs/architecture.md](docs/architecture.md)       |
+| Memory, Sv39 VM & heap       | `kernel/mm/`                                                                                                                        | [docs/arch/mm.md](docs/arch/mm.md)                 |
+| FDT, devices, drivers & I/O  | `libs/fdt/`, `libs/gpt/`, `libs/io/`, `libs/util/interface.h`, `kernel/platform/`, `kernel/dev/`, `kernel/drivers/`                 | [docs/architecture.md](docs/architecture.md)       |
+| Threads, processes & locks   | `kernel/proc/`, `kernel/sched/`, `kernel/concurrency/`, `kernel/syscall/`, `kernel/arch/trap.*`, `kernel/arch/tvec.S`, `libs/uapi/` | [docs/arch/proc-sched.md](docs/arch/proc-sched.md) |
+| VFS, MemFs, DevFs & FatFs    | `libs/fs/`, `kernel/fs/`                                                                                                            | [docs/arch/fs.md](docs/arch/fs.md)                 |
+| Logging, panic, backtrace    | `kernel/diag/`, `libs/util/format.*`                                                                                                | [docs/build.md](docs/build.md)                     |
+| Tests                        | `kernel/test/`, `tests/`, `tools/test/`                                                                                             | [docs/build.md](docs/build.md)                     |
+| Userland (init, sh, toolbox) | `user/init/`, `user/sh/`, `user/toolbox/`, `user/tests/`, `tools/disk.json`                                                         | [docs/arch/userland.md](docs/arch/userland.md)     |
+| Runtime, ABI & build tools   | `libs/libc/`, `kernel/cxx/`, `user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                                         | [docs/build.md](docs/build.md)                     |
 
 ## Hard Invariants & Gotchas
 
-Defer per-module contracts to header comments and cross-module design to the docs above, but never violate these cross-cutting boundaries:
+Per-module contracts live in header comments and cross-module design lives in the docs above. Never violate these cross-cutting boundaries:
 
-- **Freestanding ABI.** Authoritative rules live in [docs/build.md](docs/build.md). Compiled with `-fno-exceptions -fno-rtti -nostdlib -nostartfiles -static`. No host libc, libstdc++, libgcc, libatomic, compiler-rt, or `std::terminate` implementation. Kernel `abort()` lives in `kernel/cxx/abort.cc` so `libs/libc/` stays decoupled from `panic()`. Avoid non-trivial static destructors (`atexit`/`__cxa_atexit`) and new runtime/compiler-helper dependencies. Build knobs (`SEELE_*`, including `SEELE_UBSAN`) are defined in `cmake/KernelConfig.cmake` with no header fallback defaults.
-- **Address, memory & boot ordering.** Preserve `Paddr`/`Vaddr`/`phys_range` types and explicit ownership/lifetimes. Prefer static storage or driver arenas for permanent device objects over heap allocation. Shared kernel root PTEs freeze after `vm::k::init()`; the high-half heap is only valid after `vm::enable()`. Switching from boot context into `idle()` is one-way (boot stacks are freed there). DTB and the `platform`-owned `fdt::Tree` live for kernel lifetime; keep `libs/fdt/` and `platform/` strictly below `drivers/` (no reverse includes). Keep `libs/io/`, `libs/gpt/`, `libs/fdt/`, and `libs/fs/` free of kernel headers, and keep `tests/` depending only on `libs/`. `libs/fs/` gets its mutex backend via `SEELE_FS_MUTEX_TARGET` (`kernel_fs_mutex` in `kernel/fs/backend/` vs `fs_mutex_host` in `libs/fs/host/`).
-- **Hart model & hardware limits.** Kernel indexing (`cpus[]`, locks, boot stacks) uses dense `cpuid` stored in `tp` (coldboot hart = `cpuid 0`, arbitrary hardware `boot_hartid`), never sparse `hartid`. There is currently no cross-hart TLB shootdown and no floating-point register context save/restore: code that changes live mappings visible to other harts, or uses FP in kernel/user context, must address these first.
-- **Concurrency & output locking.** Never sleep, yield, or schedule while holding a spinlock. Verify concurrency contracts before changing shared state, interrupts, page tables, or secondary hart launch (`sbi::hart_start`). Kernel log output lock order is `console` -> `console::Sink` (UART); interactive `io::CharDevice` writes take `Mutex` -> device spinlock (releasing the spinlock before sleeping), UART IRQs take only the device spinlock, and panic switches to lockless polling.
+### Freestanding ABI
+
+Authoritative rules live in [docs/build.md](docs/build.md).
+
+- **Compile flags.** Code is built with `-fno-exceptions -fno-rtti -nostdlib -nostartfiles -static`.
+- **No host runtime.** There is no host libc, libstdc++, libgcc, libatomic, compiler-rt, or `std::terminate` implementation.
+- **No new runtime dependencies.** Avoid non-trivial static destructors (`atexit`/`__cxa_atexit`) and new runtime or compiler-helper dependencies.
+- **`abort()` placement.** Kernel `abort()` lives in `kernel/cxx/abort.cc` so `libs/libc/` stays decoupled from `panic()`.
+- **Build knobs.** `SEELE_*` knobs, including `SEELE_UBSAN`, are defined in `cmake/KernelConfig.cmake` with no header fallback defaults.
+
+### Memory, Lifetime & Boot Ordering
+
+- **Strong address types.** Preserve the `Paddr`/`Vaddr`/`phys_range` types and explicit ownership and lifetimes.
+- **Static device objects.** Prefer static storage or driver arenas over heap allocation for permanent device objects.
+- **Paging order.** Shared kernel root PTEs freeze after `vm::k::init()`, and the high-half heap is only valid after `vm::enable()`.
+- **One-way idle handoff.** Switching from boot context into `idle()` is one-way because boot stacks are freed there.
+- **FDT lifetime.** The DTB and the `platform`-owned `fdt::Tree` live for the kernel lifetime.
+
+### Dependency Direction
+
+- **FDT below drivers.** Keep `libs/fdt/` and `platform/` strictly below `drivers/`, with no reverse includes.
+- **Kernel-free libraries.** Keep `libs/io/`, `libs/gpt/`, `libs/fdt/`, and `libs/fs/` free of kernel headers.
+- **Host tests.** `tests/` depends only on `libs/`.
+- **FS mutex backend.** `libs/fs/` gets its mutex backend via `SEELE_FS_MUTEX_TARGET`: `kernel_fs_mutex` in `kernel/fs/backend/` for the kernel, `fs_mutex_host` in `libs/fs/host/` for host builds.
+
+### Harts & Hardware Limits
+
+- **Dense `cpuid`.** Kernel indexing (`PerHart<T>` shards, lock owners, boot stacks) uses the dense `cpuid` stored in `tp`, never the sparse hardware `hartid`.
+- **Coldboot hart.** The coldboot hart is `cpuid 0` and may have an arbitrary hardware `boot_hartid`.
+- **No TLB shootdown.** Code that changes live mappings visible to other harts must first add cross-hart TLB shootdown.
+- **No FP context.** Code that uses floating point in kernel or user context must first add FP register save/restore.
+
+### Concurrency & Output Locking
+
+- **No sleeping under spinlocks.** Never sleep, yield, or schedule while holding a spinlock.
+- **Check contracts first.** Verify concurrency contracts before changing shared state, interrupts, page tables, or secondary hart launch (`sbi::hart_start`).
+- **Log output.** Kernel log output takes `console` -> `console::Sink` (UART).
+- **Interactive output.** `io::CharDevice` writes take `Mutex` -> device spinlock, and release the spinlock before sleeping.
+- **UART IRQs.** UART interrupt handlers take only the device spinlock.
+- **Panic output.** Panic switches to lockless polling.
 
 ## Environment, Commands & Formatting (Pixi-First)
 
-All commands run from the repository root via Pixi ([pixi.toml](pixi.toml) is canonical), which defines three orthogonal environments: `default` (RV64GC OS cross-compilation), `host` (host C++ GoogleTest), and `tools` (Node/TS CLI, N-API build, QEMU, formatting). Do not invoke host-installed compilers, CMake, Ninja, `clang-format`, `pnpm`, or QEMU, hardcode `.pixi/envs/.../bin` paths, or install duplicate dependencies; prefer a Pixi task, otherwise use the direct tool fallback below.
+All commands run from the repository root via Pixi. [pixi.toml](pixi.toml) is canonical and defines three orthogonal environments: `default` (RV64GC OS cross-compilation), `host` (host C++ GoogleTest), and `tools` (Node/TS CLI, N-API build, QEMU, formatting).
 
-| Goal                         | Command                               | Notes                                                                                            |
-| ---------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Install default / all envs   | `pixi install` / `pixi install --all` | `default` covers OS cross-builds; `--all` adds `host` and `tools`                                |
-| Install Node/TS script deps  | `pixi run setup`                      | Runs `pnpm --dir tools install` (`tools` env)                                                    |
-| Configure CMake              | `pixi run configure`                  | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); skips if cache exists               |
-| Build OS targets             | `pixi run build`                      | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); runs `configure`                    |
-| Build user ELFs only         | `pixi run build-user`                 | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); builds `user_bins`                  |
-| Run all tests                | `pixi run test`                       | Runs `test-host` (`host`), `test-tools` (`tools`), and `test-kernel` (`tools`)                   |
-| Run host unit tests          | `pixi run test-host`                  | `[filter] [buildDir]` (default `* build/host-tests`); GoogleTest + ASan/UBSan (`host` env)       |
-| Type-check TS tooling        | `pixi run tsc`                        | Runs `tsc -p tools/tsconfig.json --noEmit` (`tools` env)                                         |
-| Build N-API fs addon         | `pixi run build-napi`                 | Builds `build/fs-napi/seele_fs_napi.node` (`tools` env)                                          |
-| Run TS tooling tests         | `pixi run test-tools`                 | Runs `node --test tools/test/*.test.ts` (`tools` env, runs `build-napi`)                         |
-| Run in-kernel KTest in QEMU  | `pixi run test-kernel`                | `[harts] [filter] [buildDir]` (default `4 all build/qemu-virt-test`); `tools` env, auto-builds   |
-| Run formatting & pre-commit  | `pixi run format`                     | Runs `pre-commit run --all-files` (`tools` env, tracked files)                                   |
-| Boot QEMU (1 hart / 4 harts) | `pixi run qemu` / `pixi run qemu 4`   | `[harts] [buildDir] [preset]` (default `1 build/qemu-virt qemu-virt`)                            |
-| Build user ELFs & pack disks | `pixi run disk`                       | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); writes `disk.img` and `scratch.img` |
-| Pack disks from built ELFs   | `pixi run pack-disk`                  | `[buildDir]` (default `build/qemu-virt`); skips OS build (`tools` env)                           |
-| Remove a build directory     | `pixi run clean [buildDir]`           | Runs `cmake -E rm -rf` (default `build`); never pass repo root or user dirs                      |
+- **No host tools.** Do not invoke host-installed compilers, CMake, Ninja, `clang-format`, `pnpm`, or QEMU.
+- **No hardcoded env paths.** Do not hardcode `.pixi/envs/.../bin` paths or install duplicate dependencies.
+- **Tasks first.** Prefer a Pixi task, otherwise use the direct tool fallback below.
+
+| Goal                         | Command                               | Arguments (defaults)                                          | Notes                             |
+| ---------------------------- | ------------------------------------- | ------------------------------------------------------------- | --------------------------------- |
+| Install default / all envs   | `pixi install` / `pixi install --all` | —                                                             | `--all` adds `host` and `tools`   |
+| Install Node/TS script deps  | `pixi run setup`                      | —                                                             | Runs `pnpm --dir tools install`   |
+| Configure CMake              | `pixi run configure`                  | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Skips if cache exists             |
+| Build OS targets             | `pixi run build`                      | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Runs `configure`                  |
+| Build user ELFs only         | `pixi run build-user`                 | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Builds `user_bins`                |
+| Run all tests                | `pixi run test`                       | —                                                             | Runs the three suites below       |
+| Run host unit tests          | `pixi run test-host`                  | `[filter] [buildDir]` (`* build/host-tests`)                  | GoogleTest + ASan/UBSan           |
+| Type-check TS tooling        | `pixi run tsc`                        | —                                                             | Uses `tools/tsconfig.json`        |
+| Build N-API fs addon         | `pixi run build-napi`                 | —                                                             | Writes `build/fs-napi/`           |
+| Run TS tooling tests         | `pixi run test-tools`                 | —                                                             | Runs `build-napi` first           |
+| Run in-kernel KTest in QEMU  | `pixi run test-kernel`                | `[harts] [filter] [buildDir]` (`4 all build/qemu-virt-test`)  | Auto-builds                       |
+| Run formatting & pre-commit  | `pixi run format`                     | —                                                             | Tracked files only                |
+| Boot QEMU                    | `pixi run qemu`                       | `[harts] [buildDir] [preset]` (`1 build/qemu-virt qemu-virt`) | Auto-builds                       |
+| Build user ELFs & pack disks | `pixi run disk`                       | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Writes disk images                |
+| Pack disks from built ELFs   | `pixi run pack-disk`                  | `[buildDir]` (`build/qemu-virt`)                              | Skips OS build                    |
+| Remove a build directory     | `pixi run clean`                      | `[buildDir]` (`build`)                                        | Never pass repo root or user dirs |
 
 - **Debug preset.** Use `qemu-virt-debug` directly for Debug builds:
 
@@ -62,33 +118,51 @@ All commands run from the repository root via Pixi ([pixi.toml](pixi.toml) is ca
     pixi run build build/qemu-virt-debug qemu-virt-debug
     ```
 
-- **Direct tool fallback.** Use `pixi run <tool> ...` (for `default` env tools like `cmake` and `riscv64-unknown-elf-*`) or `pixi run -e tools <tool> ...` (for `tools` env tools like `pre-commit`) only when no task covers the operation:
+- **Direct tool fallback.** Only when no task covers the operation, use `pixi run <tool> ...` for `default` env tools (such as `cmake` and `riscv64-unknown-elf-*`) or `pixi run -e tools <tool> ...` for `tools` env tools (such as `pre-commit`):
 
     ```bash
     pixi run cmake --preset qemu-virt -B build/custom -DSEELE_MAX_HARTS=8
     pixi run build build/custom
     ```
 
-- **Task side effects & dependencies.** `qemu` and `test-kernel` already run `build`/`pack-disk`; `disk` runs `build-user`/`pack-disk`; `test-host` configures and builds `build/host-tests`. `pack-disk`, `disk`, `qemu`, and `test-kernel` overwrite `<buildDir>/disk.img` and `<buildDir>/scratch.img`. `configure` skips when `CMakeCache.txt` exists, so passing a different preset to an already-configured directory is ignored.
-- **Toolchain boundary.** `toolchain/` is a separate repo (`seele-toolchain`). Do not edit `toolchain/`, upgrade dependencies, or rewrite lockfiles for normal kernel work. Diagnose environment issues via [docs/build.md](docs/build.md) and report missing prerequisites honestly.
+- **Task dependencies.** `qemu` and `test-kernel` already run `build` and `pack-disk`, `disk` runs `build-user` and `pack-disk`, and `test-host` configures and builds `build/host-tests`.
+- **Disk image overwrites.** `pack-disk`, `disk`, `qemu`, and `test-kernel` overwrite `<buildDir>/disk.img` and `<buildDir>/scratch.img`.
+- **Configure cache.** `configure` skips when `CMakeCache.txt` exists, so passing a different preset to an already-configured directory is ignored.
+- **Toolchain boundary.** `toolchain/` is a separate repo (`seele-toolchain`). Do not edit it, upgrade dependencies, or rewrite lockfiles for normal kernel work.
+- **Environment issues.** Diagnose them via [docs/build.md](docs/build.md) and report missing prerequisites honestly.
 - **Formatting & pre-commit.**
-    - Formatting goes through pre-commit only: `pixi run format` for tracked files, `pixi run -e tools pre-commit run --files <files>` for new untracked files (do not stage them just to make `--all-files` see them). Do not run `clang-format` on hand-picked files or invent formatting scripts.
-    - Hook coverage ([.pre-commit-config.yaml](.pre-commit-config.yaml)): general file hygiene, C/C++ (`clang-format` from the `tools` env), and Prettier (`.ts`, `.md`, `.json`, `.yaml`/`.yml`).
-    - Auto-fixing hooks exit non-zero after edits: inspect the diff and re-run until clean. Never bypass failing hooks. If a full run touches unrelated files, discard those unrelated formatting edits while preserving pre-existing user changes.
+    - Format only through pre-commit: `pixi run format` for tracked files, `pixi run -e tools pre-commit run --files <files>` for new untracked files.
+    - Do not stage untracked files just to make `--all-files` see them.
+    - Do not run `clang-format` on hand-picked files or invent formatting scripts.
+    - Hooks ([.pre-commit-config.yaml](.pre-commit-config.yaml)) cover general file hygiene, C/C++ via `clang-format`, and Prettier for `.ts`, `.md`, `.json`, `.yaml`, and `.yml`.
+    - Auto-fixing hooks exit non-zero after edits. Inspect the diff and re-run until clean, and never bypass failing hooks.
+    - If a full run touches unrelated files, discard those formatting edits while preserving pre-existing user changes.
 
 ## Verification & Handoff
 
-Never treat a clean build as proof of correctness. Match verification to what changed (all tools via `pixi run`):
+Never treat a clean build as proof of correctness. Match verification to what changed, and run all tools via `pixi run`.
 
-| Change Type                                            | Required Verification                                                                                                                                                                                       |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Kernel code                                            | `pixi run build` + `pixi run test` (or targeted `test-host`/`test-kernel`) + interactive QEMU shell check when shell/boot path is touched (if you cannot drive the serial console, report it as unverified) |
-| Host-testable logic / host tests                       | `pixi run test-host` (ASan/UBSan/LSan)                                                                                                                                                                      |
-| TS tooling / `tools/fs_napi/`                          | `pixi run tsc` + `pixi run test-tools`                                                                                                                                                                      |
-| ABI, `libs/libc/`, `kernel/cxx/`, `user/crt/`, runtime | Release & Debug builds + `pixi run riscv64-unknown-elf-nm -u build/qemu-virt/kernel.elf build/qemu-virt/user/*.elf` and `build/qemu-virt-debug/...` (expect no output) per [docs/build.md](docs/build.md)   |
-| Struct layout, page table, boot stack                  | Add/update layout & offset `static_assert`s + Debug build + `pixi run test-kernel` / QEMU run                                                                                                               |
-| Multi-hart / shared state / locks                      | `pixi run test-kernel` (4 harts) and/or multi-hart boot (`pixi run qemu 4`)                                                                                                                                 |
-| Docs-only                                              | Skip kernel rebuild; check referenced tasks/args against `pixi.toml`, paths & relative links exist + Prettier + `git diff --check`                                                                          |
+Test suites, all aggregated under `pixi run test`:
 
-- **QEMU shutdown hygiene.** Exit with the shell's `poweroff` command. `-serial stdio -monitor none` disables `Ctrl-A X`, and `Ctrl-C` in the shell only cancels the current input line; if `poweroff` is unavailable (e.g. the kernel hung), terminate only the specific QEMU process you launched; never bulk-kill unrelated QEMU instances.
-- **Final handoff.** Review the full diff and run `git diff --check`. Summarize what changed, which checks actually ran (including any failures), and what remains unverified—never claim checks you did not run.
+- **KTest.** In-kernel tests in `kernel/test/`, run with `pixi run test-kernel`.
+- **Host tests.** GoogleTest + ASan/UBSan tests in `tests/`, run with `pixi run test-host`.
+- **TS tooling tests.** Node tests in `tools/test/`, run with `pixi run test-tools`.
+
+| Change Type                                   | Required Verification                                          |
+| --------------------------------------------- | -------------------------------------------------------------- |
+| Kernel code                                   | `build` + `test` (or targeted `test-host` / `test-kernel`)     |
+| Shell or boot path                            | Additionally, an interactive QEMU shell check                  |
+| Host-testable logic / host tests              | `test-host` (ASan/UBSan/LSan)                                  |
+| TS tooling / `tools/fs_napi/`                 | `tsc` + `test-tools`                                           |
+| ABI, `libs/libc/`, `kernel/cxx/`, `user/crt/` | Release & Debug builds + `nm -u` check                         |
+| Struct layout, page table, boot stack         | Layout & offset `static_assert`s + Debug build + `test-kernel` |
+| Multi-hart / shared state / locks             | 4-hart `test-kernel` and/or `qemu 4`                           |
+| Docs-only                                     | Link, task & argument check + Prettier + `git diff --check`    |
+
+- **`nm -u` check.** Run `pixi run riscv64-unknown-elf-nm -u` on `kernel.elf` and `user/*.elf` in both `build/qemu-virt/` and `build/qemu-virt-debug/`, and expect no output. The full steps are in [docs/build.md](docs/build.md).
+- **Docs-only check.** Skip the kernel rebuild, check referenced tasks and arguments against `pixi.toml`, and confirm paths and relative links exist.
+- **Unverified console.** If you cannot drive the serial console, report the QEMU shell check as unverified.
+- **QEMU shutdown.** Exit with the shell's `poweroff` command. `-serial stdio -monitor none` disables `Ctrl-A X`, and `Ctrl-C` in the shell only cancels the current input line.
+- **Hung QEMU.** If `poweroff` is unavailable, terminate only the specific QEMU process you launched, and never bulk-kill unrelated QEMU instances.
+- **Final handoff.** Review the full diff and run `git diff --check`.
+- **Honest summary.** Summarize what changed, which checks actually ran (including failures), and what remains unverified. Never claim checks you did not run.

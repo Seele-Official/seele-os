@@ -26,6 +26,7 @@
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "sched/schedule.h"
+#include "util/unique_ptr.h"
 
 #ifndef SEELE_TESTS
 #error "SEELE_TESTS is not defined: build the kernel through CMake (see CMakeLists.txt)"
@@ -145,19 +146,28 @@ static void kernel_init() noexcept {
 #if SEELE_TESTS
     ktest::runner_entry();
 #else
-    // Spawn the initial user-mode shell from the root filesystem when an
-    // interactive character device is attached; an output-only early sink
-    // leaves this hart running idle silently. Dropping the returned handle runs
-    // the shell detached until its thread exits.
-    if(dev::active_char() != nullptr) {
-        auto stdio_fds = proc::make_console_stdio_fds();
-        SEELE_ASSERT(stdio_fds.has_value(),
-                     "proc: failed to prepare console stdio for /bin/shell (err={})",
-                     stdio_fds.error());
-        const std::string_view argv[] = {"/bin/shell"};
-        auto shell = proc::spawn_user_program("/bin/shell", argv, std::move(*stdio_fds));
-        SEELE_ASSERT(shell.has_value(), "proc: failed to spawn /bin/shell (err={})", shell.error());
+    // Start `/sbin/init` unconditionally. Init inherits console stdio when an
+    // interactive character device is attached and `make_console_stdio_fds()`
+    // succeeds; otherwise it starts with an empty FdTable and logs a warning.
+    // Init then spawns and supervises `/bin/sh`; dropping the returned handle
+    // runs it detached until exit.
+    UniquePtr<proc::FdTable> stdio_fds;
+    if(dev::active_char() == nullptr) {
+        LOG_WARN("proc: /sbin/init has no console device; starting with empty fds");
+        stdio_fds = make_unique<proc::FdTable>();
+    } else {
+        auto console_fds = proc::make_console_stdio_fds();
+        if(console_fds.has_value()) {
+            stdio_fds = std::move(*console_fds);
+        } else {
+            LOG_WARN("proc: /sbin/init console stdio failed (err={}); starting with empty fds",
+                     console_fds.error());
+            stdio_fds = make_unique<proc::FdTable>();
+        }
     }
+    const std::string_view argv[] = {"/sbin/init"};
+    auto init = proc::spawn_user_program("/sbin/init", argv, std::move(stdio_fds));
+    SEELE_ASSERT(init.has_value(), "proc: failed to spawn /sbin/init (err={})", init.error());
 #endif
 }
 

@@ -937,7 +937,7 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
     run_umode_prog("vfs_dup", false, [](ProgBuilder& p, DataPool& d) {
         const int32_t s_f1 = d.add_str("/dup_a.txt");
         const int32_t s_ephem = d.add_str("/dup_ephem.txt");
-        const int32_t s_ps = d.add_str("/bin/ps");
+        const int32_t s_toolbox = d.add_str("/bin/toolbox");
         const int32_t s_abcd = d.add_str("abcd");
         const int32_t s_ab = d.add_str("ab");
         const int32_t s_cd = d.add_str("cd");
@@ -1036,9 +1036,10 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
         p.syscall(uapi::sys::DUP2);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::BADF), 17);
 
-        // 4. dup / dup2 on ProcessHandle.
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        // 4. dup / dup2 on ProcessHandle. With the default argv (argc=1,
+        //    argv[0]="/bin/toolbox") toolbox prints its help and exits 0.
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.li32(A2, 0);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 18);
@@ -1095,7 +1096,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         KTEST_EXPECT_EQ(proc::setup_initial_stack(null_paddr(), std::span{&big_slice, 1}).error(),
                         uapi::err::TOOBIG);
 
-        auto prog = proc::create_user_program("/bin/ps");
+        auto prog = proc::create_user_program("/bin/toolbox");
         KTEST_ASSERT(prog.has_value());
         KTEST_EXPECT_EQ(proc::setup_initial_stack(*prog->process, too_many).error(),
                         uapi::err::TOOBIG);
@@ -1103,18 +1104,27 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
                         uapi::err::TOOBIG);
     }
 
-    // 2. U-mode sys_spawn tests: TOOBIG, BADF fd_map, ps stdout redirect + fd_map close,
-    //    and spin custom argv + stdout redirect.
+    // 2. U-mode sys_spawn tests: TOOBIG, BADF fd_map, toolbox ps stdout redirect + fd_map
+    //    close, and /tests/spin custom argv + stdout redirect.
     run_umode_prog("vfs_spawn", true, [](ProgBuilder& p, DataPool& d) {
-        const int32_t s_ps = d.add_str("/bin/ps");
-        const int32_t s_spin = d.add_str("/bin/spin");
+        const int32_t s_toolbox = d.add_str("/bin/toolbox");
+        const int32_t s_spin = d.add_str("/tests/spin");
         const int32_t s_ps_out = d.add_str("/ps_out.txt");
         const int32_t s_spin_out = d.add_str("/spin_out.txt");
         const int32_t s_arg0 = d.add_str("custom0");
         const int32_t s_arg1 = d.add_str("hello");
         const int32_t s_arg2 = d.add_str("world");
+        const int32_t s_ps_applet = d.add_str("ps");
         const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
         const int32_t buf_read = d.alloc_bytes(256, 8);
+
+        // Build argv[2] for `toolbox ps`.
+        const uapi::str_slice ps_argv[2] = {
+            {uapi::UserPtr<const char>{d.uva(s_toolbox)},   12},
+            {uapi::UserPtr<const char>{d.uva(s_ps_applet)}, 2 },
+        };
+        const int32_t off_ps_argv = d.alloc_bytes(sizeof(ps_argv), 8);
+        memcpy(d.base + off_ps_argv, ps_argv, sizeof(ps_argv));
 
         // Build argv[3] for spin.
         const uapi::str_slice spin_argv[3] = {
@@ -1156,25 +1166,26 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
             .pid_out = {},
         });
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.data_ptr(A2, off_opts_many);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::TOOBIG), 1);
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.data_ptr(A2, off_opts_big);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::TOOBIG), 2);
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.data_ptr(A2, off_opts_bad_fd);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::BADF), 3);
 
-        // Open /ps_out.txt (S2) and spawn "ps" with STDOUT redirected to S2 and STDERR closed (-1).
+        // Open /ps_out.txt (S2) and spawn "/bin/toolbox ps" with STDOUT redirected to S2
+        // and STDERR closed (-1).
         p.data_ptr(A0, s_ps_out);
         p.li32(A1, 11);
         p.li32(A2, static_cast<int32_t>(uapi::O_RDWR | uapi::O_CREAT | uapi::O_TRUNC));
@@ -1190,15 +1201,15 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         };
         memcpy(d.base + off_ps_map, ps_map, sizeof(ps_map));
         const int32_t off_ps_opts = d.add_struct(uapi::spawn_opts{
-            .argv = {},
-            .argc = 0,
+            .argv = uapi::UserPtr<const uapi::str_slice>{d.uva(off_ps_argv)},
+            .argc = 2,
             .fd_map = uapi::UserPtr<const uapi::spawn_fd_map>{d.uva(off_ps_map)},
             .fd_map_count = 2,
             .pid_out = {},
         });
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.data_ptr(A2, off_ps_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 5);
@@ -1212,7 +1223,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         p.syscall(uapi::sys::CLOSE);
         p.fail_if_ne(A0, 0, 7);
 
-        // Open /spin_out.txt (S4 = fd 4) and spawn "spin" with custom argv and fd_map.
+        // Open /spin_out.txt (S4 = fd 4) and spawn "/tests/spin" with custom argv and fd_map.
         p.data_ptr(A0, s_spin_out);
         p.li32(A1, 13);
         p.li32(A2, static_cast<int32_t>(uapi::O_RDWR | uapi::O_CREAT | uapi::O_TRUNC));
@@ -1236,7 +1247,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         });
 
         p.data_ptr(A0, s_spin);
-        p.li32(A1, 9);
+        p.li32(A1, 11);
         p.data_ptr(A2, off_spin_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 9);
@@ -1333,7 +1344,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
     const std::string_view ps_text = read_file_str("/ps_out.txt");
     KTEST_EXPECT(ps_text.find("PID") != std::string_view::npos);
     KTEST_EXPECT(ps_text.find("STATE") != std::string_view::npos);
-    KTEST_EXPECT(ps_text.find("ps") != std::string_view::npos);
+    KTEST_EXPECT(ps_text.find("toolbox") != std::string_view::npos);
 
     const std::string_view spin_text = read_file_str("/spin_out.txt");
     KTEST_EXPECT(spin_text.find("[spin] argv[0]=custom0") != std::string_view::npos);
@@ -1981,10 +1992,19 @@ KTEST_CASE(vfs, rename_open_truncate_zero_io_and_partial_write) {
 
 KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
     run_umode_prog("vfs_spawn_matrix", true, [](ProgBuilder& p, DataPool& d) {
-        const int32_t s_ps = d.add_str("/bin/ps");
+        const int32_t s_toolbox = d.add_str("/bin/toolbox");
         const int32_t s_swap = d.add_str("/swap_out.txt");
         const int32_t s_null = d.add_str("/dev/null");
+        const int32_t s_ps_applet = d.add_str("ps");
         const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
+
+        // Build argv[2] for `toolbox ps` (used by the fd-swap run below).
+        const uapi::str_slice ps_argv[2] = {
+            {uapi::UserPtr<const char>{d.uva(s_toolbox)},   12},
+            {uapi::UserPtr<const char>{d.uva(s_ps_applet)}, 2 },
+        };
+        const int32_t off_ps_argv = d.alloc_bytes(sizeof(ps_argv), 8);
+        memcpy(d.base + off_ps_argv, ps_argv, sizeof(ps_argv));
 
         const uapi::str_slice bad_slice{uapi::UserPtr<const char>{0x10000000ULL}, 4};
         const int32_t off_bad_slice = d.add_struct(bad_slice);
@@ -2037,8 +2057,8 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         });
 
         auto check_spawn_err = [&](int32_t opts_off, int64_t expected_err, int32_t code) {
-            p.data_ptr(A0, s_ps);
-            p.li32(A1, 7);
+            p.data_ptr(A0, s_toolbox);
+            p.li32(A1, 12);
             p.data_ptr(A2, opts_off);
             p.syscall(uapi::sys::SPAWN);
             p.fail_if_ne(A0, static_cast<int32_t>(expected_err), code);
@@ -2052,7 +2072,8 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         check_spawn_err(off_opts_oob_child, uapi::err::BADF, 6);
 
         // 2. fd_map swapping parent fds {0, 1}, {1, 0}:
-        //    Put /swap_out.txt on fd 0 and /dev/null on fd 1, then swap for child "ps".
+        //    Put /swap_out.txt on fd 0 and /dev/null on fd 1, then swap for child
+        //    "/bin/toolbox ps".
         p.data_ptr(A0, s_swap);
         p.li32(A1, 13);
         p.li32(A2, static_cast<int32_t>(uapi::O_RDWR | uapi::O_CREAT | uapi::O_TRUNC));
@@ -2092,15 +2113,15 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         };
         memcpy(d.base + off_swap_map, swap_map, sizeof(swap_map));
         const int32_t off_swap_opts = d.add_struct(uapi::spawn_opts{
-            .argv = {},
-            .argc = 0,
+            .argv = uapi::UserPtr<const uapi::str_slice>{d.uva(off_ps_argv)},
+            .argc = 2,
             .fd_map = uapi::UserPtr<const uapi::spawn_fd_map>{d.uva(off_swap_map)},
             .fd_map_count = 2,
             .pid_out = {},
         });
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.data_ptr(A2, off_swap_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 13);
@@ -2132,8 +2153,8 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         p.syscall(uapi::sys::PROC_LIST);
         p.mv(S3, A0);
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 7);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 12);
         p.li32(A2, 0);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::MFILE), 17);
@@ -2174,15 +2195,15 @@ KTEST_SMP_CASE(vfs, smp_spawn_publish_visibility) {
     ktest::barrier();
 
     if(self == 0) {
-        // Spawn a U-mode parent that spawns "/bin/spin" 8 times, kills, and waits.
+        // Spawn a U-mode parent that spawns "/tests/spin" 8 times, kills, and waits.
         run_umode_prog("smp_spawner", true, [](ProgBuilder& p, DataPool& d) {
-            const int32_t s_spin = d.add_str("/bin/spin");
+            const int32_t s_spin = d.add_str("/tests/spin");
             const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
             p.li32(S2, 8);
             const size_t loop_idx = p.count;
 
             p.data_ptr(A0, s_spin);
-            p.li32(A1, 9);
+            p.li32(A1, 11);
             p.li32(A2, 0);
             p.syscall(uapi::sys::SPAWN);
             p.fail_if_lt(A0, 0, 1);
@@ -2235,15 +2256,17 @@ KTEST_SMP_CASE(vfs, smp_spawn_publish_visibility) {
 KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
     RefPtr<fs::Namespace> ns = fs::root_namespace();
 
-    // 1. Verify root FatFs layout: /bin, /dev, /tmp and /bin/{shell,ps,mtdemo,spin}.
-    for(const std::string_view dir: {"/bin", "/dev", "/tmp"}) {
+    // 1. Verify root FatFs layout: /sbin, /bin, /dev, /tmp, /tests and the userland
+    //    executables placed under them.
+    for(const std::string_view dir: {"/sbin", "/bin", "/dev", "/tmp", "/tests"}) {
         const auto st = ns->stat(dir);
         KTEST_ASSERT(st.has_value());
         KTEST_EXPECT(fs::is_dir(st->id));
     }
 
-    for(const std::string_view bin: {"/bin/shell", "/bin/ps", "/bin/mtdemo", "/bin/spin"}) {
-        const auto st = ns->stat(bin);
+    for(const std::string_view path:
+        {"/sbin/init", "/bin/sh", "/bin/toolbox", "/tests/mtdemo", "/tests/spin"}) {
+        const auto st = ns->stat(path);
         KTEST_ASSERT(st.has_value());
         KTEST_EXPECT(!fs::is_dir(st->id));
         KTEST_EXPECT(st->length > 64);
@@ -2267,11 +2290,11 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
         KTEST_EXPECT(ns->remove("/tmp/mount_check.txt").has_value());
     }
 
-    // 3. Copy /bin/ps into /tmp/ps_copy and create /tmp/bad_elf for U-mode spawn checks.
+    // 3. Copy /bin/toolbox into /tmp/tb_copy and create /tmp/bad_elf for U-mode spawn checks.
     {
-        auto src = ns->open("/bin/ps", fs::OpenMode::Read);
+        auto src = ns->open("/bin/toolbox", fs::OpenMode::Read);
         KTEST_ASSERT(src.has_value());
-        auto dst = ns->create("/tmp/ps_copy", fs::OpenMode::Write, fs::Mode::DefaultFile);
+        auto dst = ns->create("/tmp/tb_copy", fs::OpenMode::Write, fs::Mode::DefaultFile);
         KTEST_ASSERT(dst.has_value());
         std::byte chunk[512]{};
         while(true) {
@@ -2293,11 +2316,11 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
         KTEST_ASSERT(w.has_value());
     }
 
-    // 4. U-mode spawn: relative path from /bin, /tmp/ps_copy, and ISDIR/NOEXEC error paths.
+    // 4. U-mode spawn: relative path from /bin, /tmp/tb_copy, and ISDIR/NOEXEC error paths.
     run_umode_prog("vfs_rootfs_spawn", true, [](ProgBuilder& p, DataPool& d) {
         const int32_t s_bin = d.add_str("/bin");
-        const int32_t s_ps = d.add_str("ps");
-        const int32_t s_copy = d.add_str("/tmp/ps_copy");
+        const int32_t s_toolbox = d.add_str("toolbox");
+        const int32_t s_copy = d.add_str("/tmp/tb_copy");
         const int32_t s_null = d.add_str("/dev/null");
         const int32_t s_bad = d.add_str("/tmp/bad_elf");
         const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
@@ -2323,14 +2346,15 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::NOEXEC), 3);
 
-        // chdir("/bin") then spawn("ps") (relative path on FatFs).
+        // chdir("/bin") then spawn("toolbox") (relative path on FatFs). The default argv
+        // yields argc=1, argv[0]="toolbox", so toolbox prints help and exits 0.
         p.data_ptr(A0, s_bin);
         p.li32(A1, 4);
         p.syscall(uapi::sys::CHDIR);
         p.fail_if_ne(A0, 0, 4);
 
-        p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.data_ptr(A0, s_toolbox);
+        p.li32(A1, 7);
         p.li32(A2, 0);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 5);
@@ -2347,7 +2371,7 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
         p.syscall(uapi::sys::CLOSE);
         p.fail_if_ne(A0, 0, 8);
 
-        // spawn("/tmp/ps_copy") (from MemFs).
+        // spawn("/tmp/tb_copy") (from MemFs).
         p.data_ptr(A0, s_copy);
         p.li32(A1, 12);
         p.li32(A2, 0);
@@ -2370,6 +2394,6 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
         p.syscall(uapi::sys::EXIT_GROUP);
     });
 
-    KTEST_EXPECT(ns->remove("/tmp/ps_copy").has_value());
+    KTEST_EXPECT(ns->remove("/tmp/tb_copy").has_value());
     KTEST_EXPECT(ns->remove("/tmp/bad_elf").has_value());
 }

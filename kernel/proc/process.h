@@ -18,7 +18,7 @@
 //   `ProcessManager` under `ProcessManager::m_lock -> Process::m_lock ->
 //   scheduler lock`.
 // - Every `Thread` holds a strong `ProcessHandle` (`RefPtr<Process>`) to its
-//   `Process`, keeping detached user processes (such as the initial shell)
+//   `Process`, keeping detached user processes (such as `/sbin/init`)
 //   alive until their last thread is reaped in `Process::reap_thread()`.
 // - User threads are created and enqueued atomically via `start()` /
 //   `spawn_user_thread()` (no unstarted `Created` user threads sit in

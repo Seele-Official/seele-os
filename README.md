@@ -22,18 +22,28 @@ pixi run qemu       # 构建内核与镜像并启动 QEMU
 串口输出启动日志后会出现：
 
 ```text
-seele-os shell: type 'help' for commands
+seele-os sh: type 'help' for toolbox applets (builtins: cd, exit)
 seele>
 ```
 
-更多运行与测试说明见 [构建、测试与调试](docs/build.md)。
+提示符为 `seele> `。可直接输入命令，例如：
+
+```text
+seele> help
+seele> ls /
+seele> /tests/mtdemo
+seele> poweroff
+```
+
+命令、toolbox 与测试程序说明见 [用户态与命令行](docs/arch/userland.md)，更多运行与测试说明见 [构建、测试与调试](docs/build.md)。
 
 ## 文档导航
 
-首次阅读建议按“构建 → 架构 → 开发约定”的顺序；各模块实现细节请参考源代码及其注释。
+首次阅读建议按“构建 → 架构 → 开发约定”的顺序，各模块实现细节以源码及其注释为准。
 
-| 文档                              | 涵盖内容                                                           |
-| --------------------------------- | ------------------------------------------------------------------ |
-| [构建、测试与调试](docs/build.md) | 环境准备、Debug 构建、测试套件、freestanding ABI 验证与符号化      |
-| [系统架构](docs/architecture.md)  | 模块分层、启动顺序、全局锁序与非目标（含 `docs/arch/` 子系统专题） |
-| [开发约定](docs/conventions.md)   | 命名、修饰符、所有权、错误处理、注释与提交检查                     |
+| 文档                                    | 涵盖内容                                                       |
+| --------------------------------------- | -------------------------------------------------------------- |
+| [构建、测试与调试](docs/build.md)       | 环境准备、Debug 构建、测试套件、freestanding ABI 验证与符号化  |
+| [系统架构](docs/architecture.md)        | 模块分层、启动顺序、全局锁序、非目标与 `docs/arch/` 子系统专题 |
+| [用户态与命令行](docs/arch/userland.md) | 用户态启动链、shell/toolbox 分工与 rootfs 布局                 |
+| [开发约定](docs/conventions.md)         | 命名、修饰符、所有权、错误处理、注释与提交检查                 |
