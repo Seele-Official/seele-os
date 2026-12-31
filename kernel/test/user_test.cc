@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <string.h>
 
@@ -20,13 +21,14 @@
 #include "platform/platform.h"
 #include "proc/elf_format.h"
 #include "proc/elf_loader.h"
+#include "proc/exec.h"
 #include "proc/fd_table.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
-#include "proc/user_programs.h"
 #include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
+#include "util/unique_ptr.h"
 
 namespace {
 
@@ -199,39 +201,187 @@ void kthread_self_exit_fn() noexcept {
     g_kthread_ran.release();
 }
 
-KTEST_CASE(user, embedded_user_programs_load) {
-    const std::span<const proc::user_program_entry> programs = proc::user_programs();
-    KTEST_ASSERT(programs.size() >= 4);
+KTEST_CASE(user, fs_user_programs_load) {
+    struct program_case {
+        std::string_view path;
+        std::string_view name;
+    };
 
-    for(const proc::user_program_entry& entry: programs) {
-        KTEST_ASSERT(entry.image.size() > sizeof(elf::elf64_ehdr));
+    constexpr program_case PROGRAMS[] = {
+        {"/bin/shell",  "shell" },
+        {"/bin/ps",     "ps"    },
+        {"/bin/mtdemo", "mtdemo"},
+        {"/bin/spin",   "spin"  },
+    };
 
-        const std::optional<elf::loaded_user_image> loaded = elf::load_user_elf(entry.image);
+    const size_t baseline_procs = proc::user_process_count();
+    RefPtr<fs::Namespace> ns = fs::root_namespace();
+
+    // 1. Pure ELF loader maps PT_LOAD segments (W^X) without mapping the user stack.
+    for(const program_case& prog: PROGRAMS) {
+        auto file = ns->open(prog.path, fs::OpenMode::Read);
+        KTEST_ASSERT(file.has_value());
+
+        const Result<elf::loaded_elf> loaded = elf::load_user_elf(**file);
         KTEST_ASSERT(loaded.has_value());
         const Paddr pt = loaded->pagetable.get();
         KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, loaded->entry));
-        KTEST_EXPECT_EQ(loaded->user_sp, vm::u::STACK_TOP);
-
-        // Entry page must be executable and readable from U-mode, never writable (W^X).
         KTEST_EXPECT(vm::u::translate(pt, loaded->entry, riscv::PTE_R | riscv::PTE_X).has_value());
         KTEST_EXPECT(!vm::u::translate(pt, loaded->entry, riscv::PTE_W).has_value());
-
-        // User stack must be RW/NX with unmapped guard pages both below and above.
-        const Vaddr top_stack_byte = vm::u::STACK_TOP - 8;
-        KTEST_EXPECT(vm::u::translate(pt, top_stack_byte, riscv::PTE_R | riscv::PTE_W).has_value());
-        KTEST_EXPECT(!vm::u::translate(pt, top_stack_byte, riscv::PTE_X).has_value());
-        KTEST_EXPECT(
-            !vm::u::translate(pt, vm::u::STACK_BASE - riscv::PGSIZE, riscv::PTE_R).has_value());
-        KTEST_EXPECT(!vm::u::translate(pt, vm::u::STACK_TOP, riscv::PTE_R).has_value());
+        KTEST_EXPECT(!vm::u::translate(pt, vm::u::STACK_TOP - 8, riscv::PTE_R).has_value());
     }
+
+    // 2. create_user_program maps the zeroed guarded RW/NX user stack with an
+    //    empty FdTable (default INITIAL_USER_SP encodes {argc=0, nullptr}),
+    //    setup_initial_stack writes SysV argc/argv frames onto that stack, and
+    //    dropping an unstarted ProcessHandle cleanly reclaims it in on_zero_refs().
+    for(const program_case& prog: PROGRAMS) {
+        {
+            Result<proc::user_program> created = proc::create_user_program(prog.path);
+            KTEST_ASSERT(created.has_value());
+            KTEST_EXPECT_EQ(created->process->state(), proc::ProcessState::Created);
+            KTEST_EXPECT_EQ(created->process->name(), prog.name);
+            KTEST_EXPECT_EQ(created->process->fds().count(), size_t{0});
+
+            const Paddr pt = created->process->pagetable();
+            KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, created->entry));
+            KTEST_EXPECT(
+                vm::u::translate(pt, created->entry, riscv::PTE_R | riscv::PTE_X).has_value());
+            KTEST_EXPECT(!vm::u::translate(pt, created->entry, riscv::PTE_W).has_value());
+
+            const Vaddr top_stack_byte = vm::u::STACK_TOP - 8;
+            KTEST_EXPECT(
+                vm::u::translate(pt, top_stack_byte, riscv::PTE_R | riscv::PTE_W).has_value());
+            KTEST_EXPECT(!vm::u::translate(pt, top_stack_byte, riscv::PTE_X).has_value());
+            KTEST_EXPECT(
+                !vm::u::translate(pt, vm::u::STACK_BASE - riscv::PGSIZE, riscv::PTE_R).has_value());
+            KTEST_EXPECT(!vm::u::translate(pt, vm::u::STACK_TOP, riscv::PTE_R).has_value());
+
+            uint64_t empty_frame[2]{1, 1};
+            KTEST_ASSERT(
+                vm::copy_from_user(pt, empty_frame, proc::INITIAL_USER_SP, sizeof(empty_frame)));
+            KTEST_EXPECT_EQ(empty_frame[0], uint64_t{0});
+            KTEST_EXPECT_EQ(empty_frame[1], uint64_t{0});
+
+            const std::string_view custom_argv[] = {prog.path, "--flag"};
+            const Result<Vaddr> custom_sp =
+                proc::setup_initial_stack(*created->process, custom_argv);
+            KTEST_ASSERT(custom_sp.has_value());
+            KTEST_EXPECT_EQ(to_uint64(*custom_sp) % 16, uint64_t{0});
+            KTEST_EXPECT(*custom_sp < proc::INITIAL_USER_SP);
+
+            uint64_t table[4]{};
+            KTEST_ASSERT(vm::copy_from_user(pt, table, *custom_sp, sizeof(table)));
+            KTEST_EXPECT_EQ(table[0], uint64_t{2});
+            KTEST_EXPECT_EQ(table[3], uint64_t{0});
+
+            char arg1_buf[8]{};
+            KTEST_ASSERT(vm::copy_from_user(pt, arg1_buf, vaddr(table[2]), 7));
+            const std::string_view arg1{arg1_buf, 6};
+            KTEST_EXPECT_EQ(arg1, std::string_view{"--flag"});
+            KTEST_EXPECT_EQ(arg1_buf[6], '\0');
+
+            // Resetting argv back to empty returns INITIAL_USER_SP and writes argc == 0.
+            const Result<Vaddr> reset_sp = proc::setup_initial_stack(*created->process, {});
+            KTEST_ASSERT(reset_sp.has_value());
+            KTEST_EXPECT_EQ(*reset_sp, proc::INITIAL_USER_SP);
+            KTEST_ASSERT(vm::copy_from_user(pt, empty_frame, *reset_sp, sizeof(empty_frame)));
+            KTEST_EXPECT_EQ(empty_frame[0], uint64_t{0});
+            KTEST_EXPECT_EQ(empty_frame[1], uint64_t{0});
+        }
+        KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+    }
+
+    // 2b. Creating directly from an open fs::OpenFile with explicit process name,
+    //     and from a relative path using custom vfs_context, pre-built FdTable,
+    //     and explicit process name override.
+    {
+        auto file = ns->open("/bin/ps", fs::OpenMode::Read);
+        KTEST_ASSERT(file.has_value());
+        Result<proc::user_program> created = proc::create_user_program(**file, "custom_ps");
+        KTEST_ASSERT(created.has_value());
+        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"custom_ps"});
+        KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, created->entry));
+    }
+    {
+        auto bin_chan = ns->walk("/bin");
+        KTEST_ASSERT(bin_chan.has_value());
+        auto stdio_fds = proc::make_console_stdio_fds(ns);
+        KTEST_ASSERT(stdio_fds.has_value());
+        KTEST_EXPECT_EQ((*stdio_fds)->count(), size_t{3});
+
+        Result<proc::user_program> created =
+            proc::create_user_program("ps",
+                                      std::move(*stdio_fds),
+                                      proc::vfs_context{ns, *bin_chan},
+                                      "rel_ps");
+        KTEST_ASSERT(created.has_value());
+        KTEST_EXPECT_EQ(created->process->name(), std::string_view{"rel_ps"});
+        KTEST_EXPECT_EQ(created->process->cwd()->path(), std::string_view{"/bin"});
+        KTEST_EXPECT_EQ(created->process->fds().count(), size_t{3});
+        KTEST_EXPECT(created->process->fds().get<RefPtr<fs::OpenFile>>(uapi::STDIN_FD));
+        KTEST_EXPECT(created->process->fds().get<RefPtr<fs::OpenFile>>(uapi::STDOUT_FD));
+        KTEST_EXPECT(created->process->fds().get<RefPtr<fs::OpenFile>>(uapi::STDERR_FD));
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 2c. Dropping a non-empty pre-built FdTable on a create_user_program error
+    //     path automatically releases its descriptors via ~FdTable().
+    {
+        constexpr const char* EPHEM_PATH = "/tmp/fd_drop_on_exec_err";
+        auto ephem = ns->create(EPHEM_PATH,
+                                fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
+                                fs::Mode::DefaultFile);
+        KTEST_ASSERT(ephem.has_value());
+        UniquePtr<proc::FdTable> fds = make_unique<proc::FdTable>();
+        KTEST_ASSERT(fds->insert(std::move(*ephem)).has_value());
+        KTEST_EXPECT(ns->stat(EPHEM_PATH).has_value());
+
+        KTEST_EXPECT_EQ(proc::create_user_program("/bin/no_such_prog", std::move(fds)).error(),
+                        uapi::err::NOENT);
+        KTEST_EXPECT_EQ(ns->stat(EPHEM_PATH).error(), uapi::err::NOENT);
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 3. Error paths: empty path -> INVAL, directory -> ISDIR, stream -> NOEXEC, non-ELF -> NOEXEC.
+    KTEST_EXPECT_EQ(proc::create_user_program("").error(), uapi::err::INVAL);
+    {
+        auto dir_file = ns->open("/bin", fs::OpenMode::Read);
+        KTEST_ASSERT(dir_file.has_value());
+        KTEST_EXPECT_EQ(elf::load_user_elf(**dir_file).error(), uapi::err::ISDIR);
+        KTEST_EXPECT_EQ(proc::create_user_program("/bin").error(), uapi::err::ISDIR);
+    }
+    {
+        auto null_file = ns->open("/dev/null", fs::OpenMode::Read);
+        KTEST_ASSERT(null_file.has_value());
+        KTEST_EXPECT_EQ(elf::load_user_elf(**null_file).error(), uapi::err::NOEXEC);
+        KTEST_EXPECT_EQ(proc::create_user_program("/dev/null").error(), uapi::err::NOEXEC);
+    }
+    {
+        constexpr const char* BAD_ELF_PATH = "/tmp/not_an_elf";
+        auto bad_file = ns->create(BAD_ELF_PATH,
+                                   fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
+                                   fs::Mode::DefaultFile);
+        KTEST_ASSERT(bad_file.has_value());
+        const char junk[] = "not an elf image";
+        const auto written = (*bad_file)->write(std::as_bytes(std::span{junk, sizeof(junk) - 1}));
+        KTEST_ASSERT(written.has_value());
+        KTEST_EXPECT_EQ(elf::load_user_elf(**bad_file).error(), uapi::err::NOEXEC);
+        KTEST_EXPECT_EQ(proc::create_user_program(BAD_ELF_PATH).error(), uapi::err::NOEXEC);
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 }
 
-KTEST_CASE(user, embedded_programs_run_and_kill) {
+KTEST_CASE(user, fs_programs_run_and_kill) {
     const size_t baseline_procs = proc::user_process_count();
 
-    // 1. Run `ps` and verify clean exit.
+    // 1. Spawn `/bin/ps` via spawn_user_program(path, argv, make_console_stdio_fds())
+    //    and verify clean exit.
     {
-        auto ps = proc::spawn_user_program("ps");
+        auto stdio_fds = proc::make_console_stdio_fds();
+        KTEST_ASSERT(stdio_fds.has_value());
+        const std::string_view argv[] = {"/bin/ps"};
+        auto ps = proc::spawn_user_program("/bin/ps", argv, std::move(*stdio_fds));
         KTEST_ASSERT(ps.has_value());
         const proc::exit_status st = (*ps)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
@@ -239,10 +389,37 @@ KTEST_CASE(user, embedded_programs_run_and_kill) {
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
-    // 2. Run multi-threaded `mtdemo` exercising `thread_create`, `getpid`,
-    //    `gettid`, `yield`, and per-thread `thread_exit`.
+    // 1b. Spawn via OpenFile& overload with custom name, and verify error
+    //     cleanup when setup_initial_stack rejects oversized argv.
     {
-        auto mt = proc::spawn_user_program("mtdemo");
+        RefPtr<fs::Namespace> ns = fs::root_namespace();
+        auto file = ns->open("/bin/ps", fs::OpenMode::Read);
+        KTEST_ASSERT(file.has_value());
+        auto stdio_fds = proc::make_console_stdio_fds(ns);
+        KTEST_ASSERT(stdio_fds.has_value());
+        const std::string_view argv[] = {"open_ps"};
+        auto ps = proc::spawn_user_program(**file, argv, "open_ps", std::move(*stdio_fds));
+        KTEST_ASSERT(ps.has_value());
+        KTEST_EXPECT_EQ((*ps)->name(), std::string_view{"open_ps"});
+        const proc::exit_status st = (*ps)->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{0});
+        KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+
+        std::string_view too_many[uapi::MAX_ARGC + 1]{};
+        for(auto& sv: too_many) {
+            sv = "a";
+        }
+        auto fail_fds = proc::make_console_stdio_fds(ns);
+        KTEST_ASSERT(fail_fds.has_value());
+        KTEST_EXPECT_EQ(proc::spawn_user_program("/bin/ps", too_many, std::move(*fail_fds)).error(),
+                        uapi::err::TOOBIG);
+    }
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
+
+    // 2. Run multi-threaded `/bin/mtdemo` with default empty argv (argc=0),
+    //    exercising `thread_create`, `getpid`, `gettid`, `yield`, and `thread_exit`.
+    {
+        auto mt = proc::spawn_user_program("/bin/mtdemo");
         KTEST_ASSERT(mt.has_value());
         const proc::exit_status st = (*mt)->wait();
         KTEST_EXPECT_EQ(st.code, int64_t{0});
@@ -250,9 +427,9 @@ KTEST_CASE(user, embedded_programs_run_and_kill) {
     }
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
-    // 3. Run `spin`, verify it appears in `snapshot_processes()`, then kill it.
+    // 3. Run `/bin/spin`, verify it appears in `snapshot_processes()`, then kill it.
     {
-        auto spin = proc::spawn_user_program("spin");
+        auto spin = proc::spawn_user_program("/bin/spin");
         KTEST_ASSERT(spin.has_value());
         const proc::Pid spin_pid = (*spin)->pid();
 
@@ -363,6 +540,32 @@ KTEST_CASE(user, fd_table_limits_and_cleanup) {
         KTEST_EXPECT_EQ(table.dup(3).error(), uapi::err::BADF);
         KTEST_EXPECT_EQ(table.dup2(3, 4).error(), uapi::err::BADF);
 
+        // FdTable::clone() snapshots default 0/1/2 + fd_map overrides/closes,
+        // and rejects invalid descriptors or closed parent fds.
+        {
+            const uapi::spawn_fd_map map[] = {
+                {.child_fd = 2, .parent_fd = uapi::INVALID_FD},
+                {.child_fd = 5, .parent_fd = 0               },
+            };
+            auto cloned = table.clone(map);
+            KTEST_ASSERT(cloned.has_value());
+            KTEST_EXPECT_EQ((*cloned)->count(), size_t{3});
+            KTEST_EXPECT((*cloned)->get<RefPtr<fs::OpenFile>>(0).get() == devnull->get());
+            KTEST_EXPECT((*cloned)->get<RefPtr<fs::OpenFile>>(1).get() == devnull->get());
+            KTEST_EXPECT(!(*cloned)->get_any(2).has_value());
+            KTEST_EXPECT((*cloned)->get<RefPtr<fs::OpenFile>>(5).get() == devnull->get());
+            // Leaving `*cloned` non-empty at scope exit exercises ~FdTable() auto-clear.
+
+            const uapi::spawn_fd_map closed_parent[] = {
+                {.child_fd = 1, .parent_fd = 3},
+            };
+            KTEST_EXPECT_EQ(table.clone(closed_parent).error(), uapi::err::BADF);
+            const uapi::spawn_fd_map bad_child[] = {
+                {.child_fd = -1, .parent_fd = 0},
+            };
+            KTEST_EXPECT_EQ(table.clone(bad_child).error(), uapi::err::BADF);
+        }
+
         table.clear();
         KTEST_EXPECT_EQ(table.count(), size_t{0});
     }
@@ -393,9 +596,9 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     memset(to_pointer<void>(vm::k::p2v(worker_stack_pa.get())), 0, riscv::PGSIZE);
 
     // Data page layout (relative to S1 = TEST_DATA_VA):
-    //   0..15   : "ps"
-    //   16..31  : "spin"
-    //   32..47  : "nope"
+    //   0..15   : "/bin/ps"
+    //   16..31  : "/bin/spin"
+    //   32..47  : "/bin/nope"
     //   64..71  : uint64_t child_pid
     //   80..95  : uapi::wait_status status
     //   128..135: uint64_t worker_arg_seen (written by sibling thread)
@@ -413,9 +616,9 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     constexpr Vaddr WORKER_STACK_PAGE_VA = vm::u::STACK_TOP - 3 * riscv::PGSIZE;
     constexpr Vaddr WORKER_STACK_TOP_VA = WORKER_STACK_PAGE_VA + riscv::PGSIZE;
 
-    memcpy(data_dst + OFF_PS, "ps", 2);
-    memcpy(data_dst + OFF_SPIN, "spin", 4);
-    memcpy(data_dst + OFF_NOPE, "nope", 4);
+    memcpy(data_dst + OFF_PS, "/bin/ps", 7);
+    memcpy(data_dst + OFF_SPIN, "/bin/spin", 9);
+    memcpy(data_dst + OFF_NOPE, "/bin/nope", 9);
     const uapi::spawn_opts pid_opts{
         .argv = {},
         .argc = 0,
@@ -457,7 +660,7 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
 
     // 2. SPAWN error paths: unknown program, empty name, bad name ptr, bad pid_out ptr
     p.emit(rv_addi(A0, S1, OFF_NOPE));
-    p.li_small(A1, 4);
+    p.li_small(A1, 9);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::NOENT), 104);
@@ -469,20 +672,20 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::INVAL), 105);
 
     p.emit(rv_lui(A0, 0x10000));
-    p.li_small(A1, 2);
+    p.li_small(A1, 7);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 106);
 
     p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 2);
+    p.li_small(A1, 7);
     p.emit(rv_lui(A2, 0x10000));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::FAULT), 107);
 
-    // 3. SPAWN "ps", bad status ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
+    // 3. SPAWN "/bin/ps", bad status ptr -> FAULT, valid WAIT (twice -> idempotent), CLOSE (twice)
     p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 2);
+    p.li_small(A1, 7);
     p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 108);
@@ -525,9 +728,9 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
     p.syscall(uapi::sys::CLOSE);
     p.fail_unless_eq(A0, static_cast<int32_t>(uapi::err::BADF), 117);
 
-    // 4. SPAWN "spin", close original fd, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
+    // 4. SPAWN "/bin/spin", close original fd, OPEN_PROCESS(spin_pid), KILL(-9), WAIT, CLOSE
     p.emit(rv_addi(A0, S1, OFF_SPIN));
-    p.li_small(A1, 4);
+    p.li_small(A1, 9);
     p.emit(rv_addi(A2, S1, OFF_SPAWN_OPTS));
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 118);
@@ -642,11 +845,11 @@ KTEST_CASE(user, fd_process_and_thread_syscalls) {
         p.emit(rv_bne(T0, T1, back_off));
     }
 
-    // 8. Leave an extra waited "ps" fd AND self-fd `S5` unclosed, then
+    // 8. Leave an extra waited "/bin/ps" fd AND self-fd `S5` unclosed, then
     //    exit via per-thread EXIT() as the last thread (tests automatic fd
     //    table cleanup and default exit status 0).
     p.emit(rv_addi(A0, S1, OFF_PS));
-    p.li_small(A1, 2);
+    p.li_small(A1, 7);
     p.li_small(A2, 0);
     p.syscall(uapi::sys::SPAWN);
     p.fail_unless_ge(A0, 0, 137);
@@ -793,8 +996,9 @@ KTEST_CASE(user, umode_syscalls_and_exit) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::Process::create(std::move(pt));
-    KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
+    auto stdio_fds = proc::make_console_stdio_fds();
+    KTEST_ASSERT(stdio_fds.has_value());
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "", std::move(*stdio_fds));
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
     (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
@@ -970,9 +1174,10 @@ KTEST_CASE(user, process_reclamation_and_detached_exit) {
 KTEST_CASE(user, wait_interrupted_by_kill) {
     const size_t baseline_procs = proc::user_process_count();
 
-    auto spin = proc::spawn_user_program("spin");
-    KTEST_ASSERT(spin.has_value());
-    const proc::Pid spin_pid = (*spin)->pid();
+    auto spin_res = proc::spawn_user_program("/bin/spin");
+    KTEST_ASSERT(spin_res.has_value());
+    proc::ProcessHandle spin = std::move(*spin_res);
+    const proc::Pid spin_pid = spin->pid();
 
     vm::UniquePageTable pt = vm::create_process_pagetable();
     KTEST_ASSERT(static_cast<bool>(pt));
@@ -1028,11 +1233,11 @@ KTEST_CASE(user, wait_interrupted_by_kill) {
     waiter.reset();
 
     // Killing the waiter must leave the target `spin` alive until explicitly killed.
-    KTEST_EXPECT_EQ((*spin)->state(), proc::ProcessState::Alive);
-    (*spin)->terminate(-9);
-    const proc::exit_status sst = (*spin)->wait();
+    KTEST_EXPECT_EQ(spin->state(), proc::ProcessState::Alive);
+    spin->terminate(-9);
+    const proc::exit_status sst = spin->wait();
     KTEST_EXPECT_EQ(sst.code, int64_t{-9});
-    spin->reset();
+    spin.reset();
 
     KTEST_ASSERT(
         wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline_procs; }));
@@ -1074,8 +1279,10 @@ KTEST_CASE(user, read_interrupted_by_kill) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle reader = proc::Process::create(std::move(pt), "reader");
-    KTEST_ASSERT(proc::attach_console_stdio(*reader).has_value());
+    auto stdio_fds = proc::make_console_stdio_fds();
+    KTEST_ASSERT(stdio_fds.has_value());
+    proc::ProcessHandle reader =
+        proc::Process::create(std::move(pt), "reader", std::move(*stdio_fds));
     const proc::Tid tid = reader->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     KTEST_ASSERT(wait_with_yield([&]() noexcept {
@@ -1148,8 +1355,10 @@ KTEST_CASE(user, multithread_exit_group_wakes_blocked_read) {
         vm::u::map(pt.get(), STACK2_PAGE_VA, std::move(stack2_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "mt_read_exit");
-    KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
+    auto stdio_fds = proc::make_console_stdio_fds();
+    KTEST_ASSERT(stdio_fds.has_value());
+    proc::ProcessHandle uproc =
+        proc::Process::create(std::move(pt), "mt_read_exit", std::move(*stdio_fds));
     const proc::Tid t1 = uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     KTEST_ASSERT(wait_with_yield([&]() noexcept {
@@ -1191,9 +1400,9 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
         g_smp_kill_waiter_pid = proc::KERNEL_PID;
         g_smp_waiter_ready.store(false, std::memory_order_release);
 
-        auto spin = proc::spawn_user_program("spin");
-        KTEST_ASSERT(spin.has_value());
-        spin_holder = std::move(*spin);
+        auto spin_res = proc::spawn_user_program("/bin/spin");
+        KTEST_ASSERT(spin_res.has_value());
+        spin_holder = std::move(*spin_res);
         const proc::Pid spin_pid = spin_holder->pid();
 
         vm::UniquePageTable pt = vm::create_process_pagetable();
@@ -1272,6 +1481,30 @@ KTEST_SMP_CASE(user, smp_cross_hart_kill_blocked_wait) {
             wait_with_yield([&]() noexcept { return proc::user_process_count() == baseline; }));
     }
 
+    ktest::barrier();
+}
+
+size_t g_smp_fs_spawn_baseline = 0;
+
+KTEST_SMP_CASE(user, smp_concurrent_fs_spawn) {
+    if(cpuid() == 0) {
+        g_smp_fs_spawn_baseline = proc::user_process_count();
+    }
+    ktest::barrier();
+
+    for(int round = 0; round < 3; ++round) {
+        auto ps = proc::spawn_user_program("/bin/ps");
+        KTEST_ASSERT(ps.has_value());
+        const proc::exit_status st = (*ps)->wait();
+        KTEST_EXPECT_EQ(st.code, int64_t{0});
+        KTEST_EXPECT_EQ(st.fault_cause, uint64_t{0});
+    }
+
+    ktest::barrier();
+    if(cpuid() == 0) {
+        KTEST_ASSERT(wait_with_yield(
+            [&]() noexcept { return proc::user_process_count() == g_smp_fs_spawn_baseline; }));
+    }
     ktest::barrier();
 }
 

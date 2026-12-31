@@ -44,24 +44,31 @@ void AddressSpace::reset() noexcept {
     m_owned.reset();
 }
 
+vfs_context root_vfs() noexcept {
+    return make_vfs(fs::root_namespace());
+}
+
+vfs_context make_vfs(RefPtr<fs::Namespace> ns) noexcept {
+    SEELE_ASSERT(static_cast<bool>(ns), "proc: make_vfs() requires a non-null Namespace");
+    RefPtr<fs::Chan> root = ns->root();
+    SEELE_ASSERT(static_cast<bool>(root), "proc: make_vfs() namespace has null root");
+    return vfs_context{std::move(ns), std::move(root)};
+}
+
 ProcessHandle Process::create(vm::UniquePageTable pagetable,
                               std::string_view name,
-                              RefPtr<fs::Namespace> ns,
-                              RefPtr<fs::Chan> cwd,
-                              UniquePtr<FdTable> fds) noexcept {
-    if(!ns) {
-        ns = fs::root_namespace();
-    }
-    if(!cwd && ns) {
-        cwd = ns->root();
-    }
+                              UniquePtr<FdTable> fds,
+                              vfs_context vfs) noexcept {
+    SEELE_ASSERT(static_cast<bool>(fds), "proc: Process::create() requires a non-null FdTable");
+    SEELE_ASSERT(static_cast<bool>(vfs.ns) && static_cast<bool>(vfs.cwd),
+                 "proc: Process::create() requires non-null VFS ns and cwd");
 
     const Paddr root_pa = pagetable.get();
     AddressSpace space = AddressSpace::own_user(std::move(pagetable));
     const Pid pid = detail::alloc_pid();
 
     Process* const created =
-        new Process{pid, std::move(space), name, std::move(ns), std::move(cwd), std::move(fds)};
+        new Process{pid, std::move(space), name, std::move(fds), std::move(vfs)};
 
     LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
              pid,
@@ -75,17 +82,13 @@ ProcessHandle Process::create(vm::UniquePageTable pagetable,
 Process::Process(Pid pid,
                  AddressSpace address_space,
                  std::string_view name,
-                 RefPtr<fs::Namespace> ns,
-                 RefPtr<fs::Chan> cwd,
-                 UniquePtr<FdTable> fds) noexcept :
+                 UniquePtr<FdTable> fds,
+                 vfs_context vfs) noexcept :
     m_pid(pid), m_address_space(std::move(address_space)),
-    m_ns(pid != KERNEL_PID ? std::move(ns) : RefPtr<fs::Namespace>{}),
-    m_cwd(pid != KERNEL_PID ? std::move(cwd) : RefPtr<fs::Chan>{}),
+    m_ns(pid != KERNEL_PID ? std::move(vfs.ns) : RefPtr<fs::Namespace>{}),
+    m_cwd(pid != KERNEL_PID ? std::move(vfs.cwd) : RefPtr<fs::Chan>{}),
     m_state(pid == KERNEL_PID ? ProcessState::Alive : ProcessState::Created),
-    m_fds(pid != KERNEL_PID ? (fds ? std::move(fds) : make_unique<FdTable>())
-                            : UniquePtr<FdTable>{}) {
-    SEELE_ASSERT(pid != KERNEL_PID || !fds,
-                 "proc: kernel process (pid 0) must not receive an FdTable");
+    m_fds(pid != KERNEL_PID ? std::move(fds) : UniquePtr<FdTable>{}) {
     const size_t copy_len =
         (name.size() < uapi::PROC_NAME_MAX - 1) ? name.size() : (uapi::PROC_NAME_MAX - 1);
     if(copy_len > 0) {
@@ -122,11 +125,24 @@ void Process::cleanup_vfs_and_fds() noexcept {
 
 void Process::on_zero_refs() noexcept {
     SEELE_ASSERT(!is_kernel(), "proc: kernel process ref_count reached zero");
-    SEELE_ASSERT(m_state == ProcessState::Exited,
-                 "proc: destroying process pid {} in state {} (missing start() or terminate()?)",
-                 m_pid,
-                 static_cast<uint32_t>(m_state));
     SEELE_ASSERT(!m_manager_node.is_linked(), "proc: destroying still-registered process");
+
+    if(m_state == ProcessState::Created) {
+        SEELE_ASSERT(m_threads.empty() && m_active_threads == 0,
+                     "proc: unstarted process pid {} has attached/active threads",
+                     m_pid);
+        SEELE_ASSERT(Spinlock::held_depth() == 0 && riscv::is_intr_on(),
+                     "proc: destroying unstarted pid {} in non-sleepable context",
+                     m_pid);
+        m_address_space.reset();
+        cleanup_vfs_and_fds();
+    } else {
+        SEELE_ASSERT(m_state == ProcessState::Exited,
+                     "proc: destroying process pid {} in state {}",
+                     m_pid,
+                     static_cast<uint32_t>(m_state));
+    }
+
     SEELE_ASSERT((!m_fds || m_fds->count() == 0) && !m_ns && !m_cwd,
                  "proc: destroying process pid {} with unreleased fds/VFS context",
                  m_pid);
@@ -144,7 +160,7 @@ RefPtr<fs::Chan> Process::cwd() const noexcept {
     return m_cwd;
 }
 
-Process::vfs_context Process::vfs() const noexcept {
+vfs_context Process::vfs() const noexcept {
     LockGuard guard{m_lock};
     return vfs_context{m_ns, m_cwd};
 }
@@ -159,6 +175,26 @@ void Process::set_cwd(RefPtr<fs::Chan> next) noexcept {
             m_cwd = std::move(next);
         } else {
             dropped = std::move(next);
+        }
+    }
+}
+
+void Process::set_vfs(vfs_context next) noexcept {
+    SEELE_ASSERT(!is_kernel(), "proc: cannot set VFS context on kernel process (pid 0)");
+    SEELE_ASSERT(static_cast<bool>(next.ns) && static_cast<bool>(next.cwd),
+                 "proc: set_vfs() requires non-null VFS ns and cwd");
+    RefPtr<fs::Namespace> dropped_ns{};
+    RefPtr<fs::Chan> dropped_cwd{};
+    {
+        LockGuard guard{m_lock};
+        if(m_state == ProcessState::Created || m_state == ProcessState::Alive) {
+            dropped_ns = std::move(m_ns);
+            dropped_cwd = std::move(m_cwd);
+            m_ns = std::move(next.ns);
+            m_cwd = std::move(next.cwd);
+        } else {
+            dropped_ns = std::move(next.ns);
+            dropped_cwd = std::move(next.cwd);
         }
     }
 }

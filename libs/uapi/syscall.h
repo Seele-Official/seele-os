@@ -253,6 +253,7 @@ inline constexpr int64_t SRCH = -3;          // ESRCH: no such process
 inline constexpr int64_t INTR = -4;          // EINTR: interrupted system call
 inline constexpr int64_t IO = -5;            // EIO: I/O error
 inline constexpr int64_t TOOBIG = -7;        // E2BIG: argument list or bytes exceed limit
+inline constexpr int64_t NOEXEC = -8;        // ENOEXEC: exec format error
 inline constexpr int64_t BADF = -9;          // EBADF: invalid file descriptor
 inline constexpr int64_t NOMEM = -12;        // ENOMEM: out of memory
 inline constexpr int64_t ACCES = -13;        // EACCES: permission denied

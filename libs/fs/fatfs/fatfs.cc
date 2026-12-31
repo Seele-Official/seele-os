@@ -365,7 +365,6 @@ Result<qid>
             (void)f_chmod(full_path.c_str(), AM_RDO, AM_RDO);
         }
     } else {
-        SEELE_TRY_VOID(require(!has_other_open_locked(&fid, child, false, !writable), BUSY));
         const BYTE flags = FA_CREATE_NEW | FA_WRITE | (can_read(mode) ? FA_READ : 0);
         UniquePtr<FileState> state{SEELE_TRY(open_fil(full_path.c_str(), flags))};
         const auto sync_res = check_fr(f_sync(&state->fil));

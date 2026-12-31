@@ -1,6 +1,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
+#include <utility>
 #include <string.h>
 
 #include "linker.h"
@@ -20,9 +22,9 @@
 #include "mm/vm.h"
 #include "platform/device.h"
 #include "platform/platform.h"
+#include "proc/exec.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
-#include "proc/user_programs.h"
 #include "sched/schedule.h"
 
 #ifndef SEELE_TESTS
@@ -143,15 +145,18 @@ static void kernel_init() noexcept {
 #if SEELE_TESTS
     ktest::runner_entry();
 #else
-    // Spawn the embedded user-mode shell process when an interactive
-    // character device is attached; an output-only early sink leaves this
-    // hart running idle silently. Dropping the returned handle runs the
-    // shell detached until its thread exits.
+    // Spawn the initial user-mode shell from the root filesystem when an
+    // interactive character device is attached; an output-only early sink
+    // leaves this hart running idle silently. Dropping the returned handle runs
+    // the shell detached until its thread exits.
     if(dev::active_char() != nullptr) {
-        auto shell = proc::spawn_user_program("shell");
-        if(!shell.has_value()) {
-            SEELE_PANIC("proc: failed to spawn embedded user shell (err={})", shell.error());
-        }
+        auto stdio_fds = proc::make_console_stdio_fds();
+        SEELE_ASSERT(stdio_fds.has_value(),
+                     "proc: failed to prepare console stdio for /bin/shell (err={})",
+                     stdio_fds.error());
+        const std::string_view argv[] = {"/bin/shell"};
+        auto shell = proc::spawn_user_program("/bin/shell", argv, std::move(*stdio_fds));
+        SEELE_ASSERT(shell.has_value(), "proc: failed to spawn /bin/shell (err={})", shell.error());
     }
 #endif
 }

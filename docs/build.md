@@ -25,11 +25,11 @@ pixi install
 
 ```bash
 pixi run build                                     # 配置并构建 build/qemu-virt/kernel.elf（Release）
-pixi run build-user                                # 仅构建用户态 stripped ELF（user_embeds）
+pixi run build-user                                # 仅构建用户态 stripped ELF（user_bins）
 pixi run qemu                                      # 构建并启动 QEMU（1 hart，build/qemu-virt/）
 pixi run qemu 4                                    # 4 hart 启动
 pixi run qemu 1 build/custom qemu-virt-debug       # 指定构建目录与 preset
-pixi run disk                                      # 构建 user_embeds 并生成 disk.img 与 scratch.img
+pixi run disk                                      # 构建 user_bins 并生成 disk.img 与 scratch.img
 pixi run pack-disk                                 # 跳过 OS 构建，直接从已有 ELF 打包镜像
 pixi run test                                      # 汇总执行 test-host、test-tools 与 test-kernel
 pixi run test-host                                 # 宿主机 GoogleTest + ASan/UBSan（build/host-tests/）
@@ -46,7 +46,7 @@ pixi run clean [buildDir]                          # 递归删除构建目录（
 
 - **构建根目录与 preset**：所有构建产物统一落在 `build/` 下，三个独立 CMake 工程分别通过 [CMakePresets.json](../CMakePresets.json)、[tests/CMakePresets.json](../tests/CMakePresets.json) 与 [tools/fs_napi/CMakePresets.json](../tools/fs_napi/CMakePresets.json) 管理。
 - **参数与缓存**：`configure`、`build`、`build-user` 与 `disk` 接受 `[buildDir] [preset]`（默认 `build/qemu-virt`、`qemu-virt`）。`configure` 在已存在 `CMakeCache.txt` 时跳过重配，因此对已配置目录传入不同 preset 会被静默忽略，修改缓存变量须换用新目录或显式调用 `pixi run cmake`。
-- **磁盘副作用**：`disk` 仅构建 `user_embeds` 并生成 `<buildDir>/disk.img`（由 [tools/disk.json](../tools/disk.json) 生成的 64 MiB GPT + FAT32 镜像）与 `<buildDir>/scratch.img`（1 MiB 原始测试盘，LBA 0 带标记）。`qemu` 仅挂载 `disk.img`（`blk0`），`test-kernel` 额外挂载 `scratch.img`（`blk1`），`disk`、`pack-disk`、`qemu` 与 `test-kernel` 均会覆盖这两个镜像。
+- **磁盘副作用**：`disk` 仅构建 `user_bins` 并生成 `<buildDir>/disk.img`（由 [tools/disk.json](../tools/disk.json) 生成的 64 MiB GPT + FAT32 镜像）与 `<buildDir>/scratch.img`（1 MiB 原始测试盘，LBA 0 带标记）。`qemu` 仅挂载 `disk.img`（`blk0`），`test-kernel` 额外挂载 `scratch.img`（`blk1`），`disk`、`pack-disk`、`qemu` 与 `test-kernel` 均会覆盖这两个镜像。
 - **QEMU 运行与退出**：[tools/lib/qemu.ts](../tools/lib/qemu.ts) 以 `virt`、128 MiB RAM、`-bios default`（可通过 `SEELE_BIOS` 覆盖）、`-serial stdio -monitor none` 启动（可通过 `SEELE_QEMU` 覆盖）。shell 中执行 `poweroff` 可正常关机，若内核卡死请在另一终端确认本次 `qemu-system-riscv64` PID 后执行 `kill -TERM <PID>`。
 
 ### Debug 构建与参数覆写
@@ -81,7 +81,7 @@ pixi run build build/custom
 - **运行时归属**：
     - 共享 C 字符串库（`-fno-builtin`）：[libs/libc/](../libs/libc/) 提供单目标静态库 `libc`，内核与用户态 `user_crt` 共用。
     - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc`、`abort.cc` 与 freestanding UBSan 桩 `ubsan.cc`（仅 `SEELE_UBSAN=ON` 时编译），`abort()`、UBSan 命中与分配失败统一转入 `panic`。
-    - 用户态 CRT 与 `#embed` 流水线：[user/CMakeLists.txt](../user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像，由 [user_programs.cc](../kernel/proc/user_programs.cc) 通过 C++26 `#embed` 嵌入内核 `.rodata`。
+    - 用户态 CRT 与磁盘打包流水线：[user/CMakeLists.txt](../user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像（目标 `user_bins`，标记 `ALL`），由 [tools/disk.json](../tools/disk.json) 打包进 `disk.img` 的 `/bin/` 供内核启动与 `spawn` 流式加载。
     - C 字符串接口使用仓库自带 `<string.h>` 而非 `<cstring>`。
 
 ### 新增运行时依赖验证流程

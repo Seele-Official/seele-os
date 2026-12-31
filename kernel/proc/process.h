@@ -18,7 +18,7 @@
 //   `ProcessManager` under `ProcessManager::m_lock -> Process::m_lock ->
 //   scheduler lock`.
 // - Every `Thread` holds a strong `ProcessHandle` (`RefPtr<Process>`) to its
-//   `Process`, keeping detached user processes (such as the embedded shell)
+//   `Process`, keeping detached user processes (such as the initial shell)
 //   alive until their last thread is reaped in `Process::reap_thread()`.
 // - All threads (kernel, idle, and user) are created and bound/enqueued
 //   atomically under `Process::m_lock` via `sched::start_hart()` /
@@ -33,11 +33,14 @@
 //   possibly in `idle`) never invokes sleepable `FsMutex::lock()`.
 // - When `reap_thread()` transitions a started process to `Exited`, it
 //   unregisters the process from `ProcessManager` and drops the table's strong
-//   reference before signaling `m_exited`. Pre-start cancellation calls
-//   `terminate()` to transition `Created -> Exited` directly.
-// - `Process::on_zero_refs()` asserts `m_state == ProcessState::Exited` so
-//   dropping an unstarted `Created` process without `start()` or `terminate()`
-//   fails loudly.
+//   reference before signaling `m_exited`. Pre-start cancellation can either
+//   call `terminate()` (`Created -> Exited`, waking any waiter) or simply drop
+//   the final `ProcessHandle` of an unregistered `Created` process in
+//   interrupts-enabled, lock-free context.
+// - `Process::on_zero_refs()` reclaims an unregistered `Created` process
+//   directly (freeing its address space, fds, and VFS refs), and asserts
+//   `m_state == ProcessState::Exited` for any started process so `Alive` or
+//   `Exiting` processes can never be destroyed prematurely.
 //
 // Lock order: `ProcessManager::m_lock` -> `Process::m_lock` -> per-hart scheduler lock.
 // `FdTable::m_lock` is a strict leaf lock (never nests with other locks or
@@ -151,22 +154,37 @@ private:
     Paddr m_borrowed = null_paddr();
 };
 
+// Snapshot or initial configuration of a user process's mount namespace and
+// working directory.
+struct vfs_context {
+    RefPtr<fs::Namespace> ns{};
+    RefPtr<fs::Chan> cwd{};
+};
+
+// Return the default root VFS context `{fs::root_namespace(), root->root()}`.
+// Precondition: `fs::init()` has completed.
+[[nodiscard]] vfs_context root_vfs() noexcept;
+
+// Build a VFS context rooted at `ns` (`{ns, ns->root()}`).
+// Precondition: `ns` and `ns->root()` are non-null.
+[[nodiscard]] vfs_context make_vfs(RefPtr<fs::Namespace> ns) noexcept;
+
 // One process: PID, Sv39 address space, owned thread list, synchronized exit
 // state, and one-shot exit completion latch.
 class Process : public RefCounted<Process> {
 public:
     // Allocate a new unregistered user process in `ProcessState::Created`
     // around private root `pagetable` (from `vm::create_process_pagetable()`),
-    // assigning the next monotonic PID (`>= 1`), recording `name`, attaching VFS
-    // `ns`/`cwd` (defaulting `ns` to `fs::root_namespace()` and `cwd` to
-    // `ns->root()`) and optional pre-populated `fds` (defaulting to an empty
-    // `FdTable`). Callers must subsequently call either `start()` or
-    // `terminate()` before dropping the final handle. Panics on heap OOM.
+    // assigning the next monotonic PID (`>= 1`), recording `name`, taking
+    // ownership of `fds` (defaulting to a fresh empty `FdTable`), and attaching
+    // `vfs` (defaulting to `root_vfs()`). Preconditions: `pagetable`, `fds`,
+    // `vfs.ns`, and `vfs.cwd` are all non-null. Dropping the final handle
+    // before `start()` automatically reclaims all resources (must drop with
+    // interrupts enabled and no spinlock held). Panics on heap OOM.
     [[nodiscard]] static ProcessHandle create(vm::UniquePageTable pagetable,
                                               std::string_view name = "",
-                                              RefPtr<fs::Namespace> ns = {},
-                                              RefPtr<fs::Chan> cwd = {},
-                                              UniquePtr<FdTable> fds = {}) noexcept;
+                                              UniquePtr<FdTable> fds = make_unique<FdTable>(),
+                                              vfs_context vfs = root_vfs()) noexcept;
 
     ~Process() noexcept;
 
@@ -197,12 +215,6 @@ public:
         return *m_fds;
     }
 
-    // Snapshot of a user process's mount namespace and working directory.
-    struct vfs_context {
-        RefPtr<fs::Namespace> ns{};
-        RefPtr<fs::Chan> cwd{};
-    };
-
     [[nodiscard]] RefPtr<fs::Namespace> ns() const noexcept;
     [[nodiscard]] RefPtr<fs::Chan> cwd() const noexcept;
     [[nodiscard]] vfs_context vfs() const noexcept;
@@ -210,6 +222,11 @@ public:
     // Replace `m_cwd` if `Created` or `Alive` (dropping the replaced reference
     // outside `m_lock`).
     void set_cwd(RefPtr<fs::Chan> next) noexcept;
+
+    // Atomically replace `m_ns` and `m_cwd` if `Created` or `Alive` (dropping
+    // the replaced references outside `m_lock`). Precondition: `next.ns` and
+    // `next.cwd` are non-null.
+    void set_vfs(vfs_context next) noexcept;
 
     [[nodiscard]] Paddr pagetable() const noexcept;
 
@@ -332,9 +349,8 @@ private:
     Process(Pid pid,
             AddressSpace address_space,
             std::string_view name,
-            RefPtr<fs::Namespace> ns,
-            RefPtr<fs::Chan> cwd,
-            UniquePtr<FdTable> fds = {}) noexcept;
+            UniquePtr<FdTable> fds,
+            vfs_context vfs) noexcept;
 
     void on_zero_refs() noexcept;
     void cleanup_vfs_and_fds() noexcept;

@@ -71,7 +71,7 @@ extern "C" int64_t sys_open(uapi::UserPtr<const char> path,
     fs::PathBuf path_buf{};
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -127,7 +127,7 @@ extern "C" int64_t sys_mkdir(uapi::UserPtr<const char> path,
     fs::PathBuf path_buf{};
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -152,7 +152,7 @@ extern "C" int64_t sys_stat(uapi::UserPtr<const char> path,
         return uapi::err::FAULT;
     }
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -250,7 +250,7 @@ extern "C" int64_t sys_remove(uapi::UserPtr<const char> path, size_t path_len) n
     fs::PathBuf path_buf{};
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -270,7 +270,7 @@ extern "C" int64_t sys_rename(uapi::UserPtr<const char> old_path,
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, old_path, old_len, old_buf));
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, new_path, new_len, new_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -307,7 +307,7 @@ extern "C" int64_t sys_truncate(uapi::UserPtr<const char> path,
     fs::PathBuf path_buf{};
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
@@ -336,7 +336,7 @@ extern "C" int64_t sys_chdir(uapi::UserPtr<const char> path, size_t path_len) no
     fs::PathBuf path_buf{};
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
 
-    const proc::Process::vfs_context ctx = current_proc.vfs();
+    const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }

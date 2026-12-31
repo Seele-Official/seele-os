@@ -106,6 +106,41 @@ struct image_info {
     }
 };
 
+// Incremental validator for ELF64 RISC-V executables. Call `begin()` with the
+// ELF header, feed each program header via `add_phdr()`, and call `finish()` to
+// finalize `image_info`.
+class Validator {
+public:
+    [[nodiscard]] Error
+        begin(const elf64_ehdr& ehdr, uint64_t file_size, Vaddr min_va, Vaddr max_va) noexcept;
+
+    [[nodiscard]] Error add_phdr(const elf64_phdr& phdr) noexcept;
+
+    [[nodiscard]] Error finish(image_info& out) const noexcept;
+
+    [[nodiscard]] uint64_t phoff() const noexcept {
+        return m_phoff;
+    }
+
+    [[nodiscard]] uint16_t phentsize() const noexcept {
+        return m_phentsize;
+    }
+
+    [[nodiscard]] uint16_t phnum() const noexcept {
+        return m_phnum;
+    }
+
+private:
+    uint64_t m_file_size = 0;
+    Vaddr m_min_va{};
+    Vaddr m_max_va{};
+    uint64_t m_phoff = 0;
+    uint16_t m_phentsize = 0;
+    uint16_t m_phnum = 0;
+    image_info m_info{};
+    bool m_entry_in_exec_segment = false;
+};
+
 // Parse and validate an ELF64 RISC-V executable against allowed virtual range
 // `[min_va, max_va)` (both must be page aligned with `min_va < max_va`).
 // On `Error::Ok`, `out` receives the entry point and validated PT_LOAD list.

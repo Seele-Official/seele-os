@@ -645,6 +645,8 @@ TEST(FatFsTest, NativeFatBusyConflictRulesAndConcurrentReaders) {
         EXPECT_EQ(read_all(**r2), "hello-fat");
 
         EXPECT_EQ((*ns)->open("/sub/note.txt", OpenMode::Write).error(), uapi::err::BUSY);
+        EXPECT_EQ((*ns)->create("/sub/note.txt", OpenMode::ReadWrite, Mode::DefaultFile).error(),
+                  uapi::err::EXIST);
         EXPECT_EQ((*ns)->open("/SUB/NOTE.TXT", OpenMode::ReadWrite).error(), uapi::err::BUSY);
         EXPECT_EQ((*ns)->open("/sub/note.txt", OpenMode::Read | OpenMode::Trunc).error(),
                   uapi::err::BUSY);
@@ -672,6 +674,8 @@ TEST(FatFsTest, NativeFatBusyConflictRulesAndConcurrentReaders) {
         auto w = (*ns)->open("/sub/note.txt", OpenMode::ReadWrite);
         ASSERT_TRUE(w.has_value());
         EXPECT_EQ((*ns)->open("/sub/note.txt", OpenMode::Read).error(), uapi::err::BUSY);
+        EXPECT_EQ((*ns)->create("/sub/note.txt", OpenMode::ReadWrite, Mode::DefaultFile).error(),
+                  uapi::err::EXIST);
         EXPECT_EQ((*ns)->open("/SUB/NOTE.TXT", OpenMode::Write).error(), uapi::err::BUSY);
         EXPECT_EQ((*ns)->remove("/sub/note.txt").error(), uapi::err::BUSY);
         EXPECT_EQ((*ns)->wstat("/sub/note.txt", stat_update{.length = 3}).error(), uapi::err::BUSY);

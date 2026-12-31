@@ -1,6 +1,6 @@
 // Interactive user-mode shell for seele-os.
 //
-// Runs in U-mode as a standalone ELF64 executable embedded into the kernel and
+// Runs in U-mode as a standalone ELF64 executable loaded from /bin/shell and
 // communicates exclusively through seele-os syscalls.
 
 #include <cstddef>
@@ -12,6 +12,7 @@
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
 #include "util/ascii.h"
+#include "util/path.h"
 
 namespace {
 
@@ -55,6 +56,7 @@ template <std::size_t N>
         case uapi::err::INTR: return "interrupted";
         case uapi::err::IO: return "I/O error";
         case uapi::err::TOOBIG: return "argument list too long";
+        case uapi::err::NOEXEC: return "exec format error";
         case uapi::err::BADF: return "bad file descriptor";
         case uapi::err::NOMEM: return "out of memory";
         case uapi::err::ACCES: return "access denied";
@@ -217,7 +219,7 @@ void print_help() noexcept {
     user::println("  kill <pid>        terminate user process <pid>");
     user::println("  poweroff          shut down the system");
     user::println("");
-    user::println("programs (support arguments, '> <file>', and trailing '&'):");
+    user::println("programs in /bin or explicit path (support args, '> <file>', trailing '&'):");
     user::println("  ps                list live processes");
     user::println("  mtdemo            multi-threaded user demo");
     user::println("  spin [args...]    background loop (try 'spin &' then 'kill <pid>')");
@@ -542,6 +544,18 @@ void run_builtin(const parsed_command& cmd) noexcept {
 void run_program(const parsed_command& cmd) noexcept {
     const std::string_view name = cmd.args[0];
 
+    BasicPath<uapi::PATH_MAX> resolved_path{};
+    std::string_view spawn_path = name;
+    if(name.find('/') == std::string_view::npos && name != "." && name != "..") {
+        const auto joined = BasicPath<uapi::PATH_MAX>{"/bin"}.join_child(name, uapi::NAME_MAX);
+        if(!joined.has_value()) {
+            user::eprintln("shell: {}: invalid program name", name);
+            return;
+        }
+        resolved_path = *joined;
+        spawn_path = resolved_path.view();
+    }
+
     uapi::str_slice argv_slices[uapi::MAX_ARGC]{};
     for(std::size_t i = 0; i < cmd.argc; ++i) {
         argv_slices[i] = uapi::str_slice{
@@ -579,7 +593,7 @@ void run_program(const parsed_command& cmd) noexcept {
         .pid_out = &child_pid,
     };
 
-    auto proc_fd = user::sys::spawn(name, &opts);
+    auto proc_fd = user::sys::spawn(spawn_path, &opts);
     out_fd.reset();
 
     if(!proc_fd.has_value()) {

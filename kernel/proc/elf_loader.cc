@@ -1,21 +1,28 @@
 #include "proc/elf_loader.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
+#include <expected>
 #include <span>
 #include <utility>
 #include <string.h>
 
 #include "arch/riscv.h"
 #include "diag/console.h"
+#include "fs/open_file.h"
+#include "fs/types.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "proc/elf_format.h"
+#include "uapi/syscall.h"
+#include "util/result.h"
 
 namespace elf {
 namespace {
+
+constexpr size_t PHDR_BATCH_COUNT = 16;
 
 [[nodiscard]] uint64_t segment_pte_perm(uint32_t flags) noexcept {
     uint64_t perm = 0;
@@ -31,15 +38,85 @@ namespace {
     return perm;
 }
 
+[[nodiscard]] Result<void> pread_exact(fs::OpenFile& file,
+                                       uint64_t offset,
+                                       std::span<std::byte> out) noexcept {
+    size_t done = 0;
+    while(done < out.size()) {
+        const size_t n = SEELE_TRY(file.pread(offset + done, out.subspan(done)));
+        if(n == 0) {
+            return std::unexpected(uapi::err::NOEXEC);
+        }
+        done += n;
+    }
+    return {};
+}
+
+[[nodiscard]] Result<image_info> read_and_validate_headers(fs::OpenFile& file) noexcept {
+    if(fs::is_dir(file.qid_info())) {
+        return std::unexpected(uapi::err::ISDIR);
+    }
+    if(fs::is_stream(file.qid_info())) {
+        return std::unexpected(uapi::err::NOEXEC);
+    }
+
+    const fs::stat_info st = SEELE_TRY(file.stat());
+    if(st.length < sizeof(elf64_ehdr)) {
+        return std::unexpected(uapi::err::NOEXEC);
+    }
+
+    elf64_ehdr ehdr{};
+    SEELE_TRY_VOID(pread_exact(file, 0, std::as_writable_bytes(std::span{&ehdr, 1})));
+
+    Validator validator{};
+    if(const Error err = validator.begin(ehdr, st.length, vm::u::BASE, vm::u::LOAD_LIMIT);
+       err != Error::Ok) {
+        LOG_ERR("elf: failed to validate user image header: {}", err);
+        return std::unexpected(uapi::err::NOEXEC);
+    }
+
+    const uint64_t phoff = validator.phoff();
+    const uint16_t phentsize = validator.phentsize();
+    const uint16_t phnum = validator.phnum();
+
+    if(phentsize == sizeof(elf64_phdr)) {
+        elf64_phdr batch[PHDR_BATCH_COUNT]{};
+        for(uint16_t i = 0; i < phnum;) {
+            const size_t count = std::min<size_t>(phnum - i, PHDR_BATCH_COUNT);
+            const uint64_t off = phoff + static_cast<uint64_t>(i) * sizeof(elf64_phdr);
+            SEELE_TRY_VOID(pread_exact(file, off, std::as_writable_bytes(std::span{batch, count})));
+            for(size_t j = 0; j < count; ++j) {
+                if(const Error err = validator.add_phdr(batch[j]); err != Error::Ok) {
+                    LOG_ERR("elf: failed to validate user program header: {}", err);
+                    return std::unexpected(uapi::err::NOEXEC);
+                }
+            }
+            i = static_cast<uint16_t>(i + count);
+        }
+    } else {
+        for(uint16_t i = 0; i < phnum; ++i) {
+            const uint64_t off = phoff + static_cast<uint64_t>(i) * phentsize;
+            elf64_phdr phdr{};
+            SEELE_TRY_VOID(pread_exact(file, off, std::as_writable_bytes(std::span{&phdr, 1})));
+            if(const Error err = validator.add_phdr(phdr); err != Error::Ok) {
+                LOG_ERR("elf: failed to validate user program header: {}", err);
+                return std::unexpected(uapi::err::NOEXEC);
+            }
+        }
+    }
+
+    image_info info{};
+    if(const Error err = validator.finish(info); err != Error::Ok) {
+        LOG_ERR("elf: failed to validate user image: {}", err);
+        return std::unexpected(uapi::err::NOEXEC);
+    }
+    return info;
+}
+
 }  // namespace
 
-std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image) noexcept {
-    image_info info{};
-    const Error err = validate(image, vm::u::BASE, vm::u::LOAD_LIMIT, info);
-    if(err != Error::Ok) {
-        LOG_ERR("elf: failed to validate user image: {}", err);
-        return std::nullopt;
-    }
+Result<loaded_elf> load_user_elf(fs::OpenFile& file) noexcept {
+    const image_info info = SEELE_TRY(read_and_validate_headers(file));
 
     vm::UniquePageTable user_pt = vm::create_process_pagetable();
 
@@ -51,7 +128,7 @@ std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image)
             phymem::UniquePage page = phymem::alloc();
             if(!page) {
                 LOG_ERR("elf: out of memory allocating user segment page");
-                return std::nullopt;
+                return std::unexpected(uapi::err::NOMEM);
             }
 
             auto* const dst = to_pointer<std::byte>(vm::k::p2v(page.get()));
@@ -63,37 +140,24 @@ std::optional<loaded_user_image> load_user_elf(std::span<const std::byte> image)
             if(copy_begin < copy_end) {
                 const uint64_t dst_off = copy_begin - page_va;
                 const uint64_t src_off = seg.offset + (copy_begin - seg.va);
-                memcpy(dst + dst_off, image.data() + src_off, copy_end - copy_begin);
+                const size_t copy_len = copy_end - copy_begin;
+                SEELE_TRY_VOID(
+                    pread_exact(file, src_off, std::span<std::byte>{dst + dst_off, copy_len}));
             }
 
             if(!vm::u::map(user_pt.get(), page_va, std::move(page), perm)) {
                 LOG_ERR("elf: out of memory mapping user segment page");
-                return std::nullopt;
+                return std::unexpected(uapi::err::NOMEM);
             }
-        }
-    }
-
-    // Allocate and map the initial user stack with an unmapped guard page below.
-    for(Vaddr page_va = vm::u::STACK_BASE; page_va < vm::u::STACK_TOP; page_va += riscv::PGSIZE) {
-        phymem::UniquePage page = phymem::alloc();
-        if(!page) {
-            LOG_ERR("elf: out of memory allocating user stack page");
-            return std::nullopt;
-        }
-        memset(to_pointer<void>(vm::k::p2v(page.get())), 0, riscv::PGSIZE);
-        if(!vm::u::map(user_pt.get(), page_va, std::move(page), riscv::PTE_R | riscv::PTE_W)) {
-            LOG_ERR("elf: out of memory mapping user stack page");
-            return std::nullopt;
         }
     }
 
     // Make freshly copied user instruction pages visible to instruction fetch.
     riscv::fence_i();
 
-    return loaded_user_image{
+    return loaded_elf{
         .pagetable = std::move(user_pt),
         .entry = info.entry,
-        .user_sp = vm::u::STACK_TOP,
     };
 }
 

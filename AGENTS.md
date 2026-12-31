@@ -43,7 +43,7 @@ All commands run from the repository root via Pixi ([pixi.toml](pixi.toml) is ca
 | Install Node/TS script deps  | `pixi run setup`                      | Runs `pnpm --dir tools install` (`tools` env)                                                    |
 | Configure CMake              | `pixi run configure`                  | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); skips if cache exists               |
 | Build OS targets             | `pixi run build`                      | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); runs `configure`                    |
-| Build user ELFs only         | `pixi run build-user`                 | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); builds `user_embeds`                |
+| Build user ELFs only         | `pixi run build-user`                 | `[buildDir] [preset]` (default `build/qemu-virt qemu-virt`); builds `user_bins`                  |
 | Run all tests                | `pixi run test`                       | Runs `test-host` (`host`), `test-tools` (`tools`), and `test-kernel` (`tools`)                   |
 | Run host unit tests          | `pixi run test-host`                  | `[filter] [buildDir]` (default `* build/host-tests`); GoogleTest + ASan/UBSan (`host` env)       |
 | Type-check TS tooling        | `pixi run tsc`                        | Runs `tsc -p tools/tsconfig.json --noEmit` (`tools` env)                                         |

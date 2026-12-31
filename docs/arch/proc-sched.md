@@ -1,6 +1,6 @@
 # 进程、调度与用户态边界
 
-本文记录多 hart 调度、两阶段睡眠握手、进程生命周期与退出清理、统一 `FdTable` 及 `spawn` 与系统调用边界。接口契约见 [schedule.h](../../kernel/sched/schedule.h)、[wait_queue.h](../../kernel/concurrency/wait_queue.h)、[process.h](../../kernel/proc/process.h)、[fd_table.h](../../kernel/proc/fd_table.h)、[user_programs.h](../../kernel/proc/user_programs.h)、[dispatch.h](../../kernel/syscall/dispatch.h) 与 [syscall_table.h](../../libs/uapi/syscall_table.h)。
+本文记录多 hart 调度、两阶段睡眠握手、进程生命周期与退出清理、统一 `FdTable` 及 `spawn` 与系统调用边界。接口契约见 [schedule.h](../../kernel/sched/schedule.h)、[wait_queue.h](../../kernel/concurrency/wait_queue.h)、[process.h](../../kernel/proc/process.h)、[fd_table.h](../../kernel/proc/fd_table.h)、[elf_loader.h](../../kernel/proc/elf_loader.h)、[exec.h](../../kernel/proc/exec.h)、[dispatch.h](../../kernel/syscall/dispatch.h) 与 [syscall_table.h](../../libs/uapi/syscall_table.h)。
 
 ## 多 hart 调度与阻塞握手
 
@@ -17,16 +17,18 @@
 - **开中断同步退出清理**：所有用户线程退出路径必须在关中断调用 `sched::exit_current()` 之前，于开中断线程上下文执行 `Process::retire_current_thread()`。当最后一个活跃线程退出（或 0 线程 `terminate()`）时，在锁外同步清空 `FdTable` 并释放 `cwd` 与 `Namespace`。
 - **关中断回收边界**：上述同步清理保证随后在关中断或 `idle` 上下文执行的 `reap_thread()` 与 `on_zero_refs()` 永不触发可睡眠的 `FsMutex::lock()`。
 - **切出后即时回收**：线程退出时挂入调度器待回收槽。切换到目标线程栈后，由 `sched::finish_switch()` 立即调用 `proc::reap_thread()` 回收内核栈槽、线程对象与最后一个线程对应的用户地址空间。
-- **强表生命周期与 `Exited` 摘表**：`Process::create()` 创建未注册的 `Created` 进程；`Process::start()` 在 `ProcessManager → Process → 调度器` 锁序下原子切入 `Alive`、入队主线程并由 `ProcessManager` 持有强引用。`reap_thread()` 在进程进入 `Exited` 时摘表并在锁外释放该强引用；`on_zero_refs()` 断言 `m_state == ProcessState::Exited`，拦截漏调 `start()` 或 `terminate()` 的泄漏。
+- **强表生命周期与 `Exited` 摘表**：`Process::create()` 创建未注册的 `Created` 进程，`Process::start()` 在 `ProcessManager → Process → 调度器` 锁序下原子切入 `Alive`、入队主线程并由 `ProcessManager` 持有强引用。`reap_thread()` 在进程进入 `Exited` 时摘表并在锁外释放该强引用，随后 `on_zero_refs()` 断言已启动进程处于 `Exited`。
+- **未启动进程自动回收**：未调用 `start()` 的 `Created` 进程尚未入表且无线程，在开中断、无自旋锁上下文释放最后一份 `ProcessHandle` 时由 `on_zero_refs()` 直接回收地址空间、fd 与 VFS 引用。
 
 ## 用户态边界、FdTable 与 spawn
 
 - **反射生成系统调用分发**：`trap::usertrap()` 经 [dispatch.h](../../kernel/syscall/dispatch.h) 分发系统调用。分发表与用户态桩由 C++26 反射遍历 `uapi::abi` 注解声明自动生成，系统调用列表见 [syscall_table.h](../../libs/uapi/syscall_table.h)。
 - **统一 0 基 `FdTable`**：每进程 `FdTable` 统一容纳 `fs::OpenFile` 与 `ProcessHandle`，`dup` 与 `dup2` 对两类对象通用。`FdTable` 锁为严格叶锁，绝不在锁内嵌套其他锁或释放对象引用。
-- **`spawn` 资源准备与原子发布**：`sys_spawn()` 经 `uapi::spawn_opts` 接收 `argv`（使用单页暂存，不占用内核栈）与 `fd_map`。在完成参数校验、父进程 fd 快照、ELF 加载、初始栈构建及 `FdTable` 填充后，经 `Process::create()` 创建未注册子进程，在父进程 fd 插入与 `pid_out` 写回均成功后调用 `Process::start()` 原子入表并启动主线程。
+- **创建前配置与两段式/一步式启动**：`Process::create()` 与 [exec.h](../../kernel/proc/exec.h) 的 `proc::create_user_program()` 在创建时直接接收调用方预构建（或默认）的 `FdTable` 与 `proc::vfs_context`，返回未启动的 `Created` 进程，中途丢弃 `ProcessHandle` 时由 `Process::on_zero_refs()` 自动回收。一步加载并启动的调用方使用 `proc::spawn_user_program()`，其在 `create_user_program()` 之上完成初始用户栈设置并调用 `Process::start()`。
+- **`spawn` 资源准备与原子发布**：`sys_spawn()` 校验 `uapi::spawn_opts` 并单页暂存 `argv`，先经 `FdTable::clone()` 构建子进程 `FdTable`，再依次调用 `create_user_program()` 与 `setup_initial_stack()`。完成父进程 fd 插入与 `pid_out` 写回后调用 `Process::start()` 原子入表并启动主线程。
 - **`fd_map` 叠加语义**：子进程先继承父进程 fd `0/1/2`，再按 `fd_map` 覆写或关闭指定描述符。
-- **初始用户栈布局**：[user_programs.h](../../kernel/proc/user_programs.h) 按 RISC-V SysV 约定写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。
-- **内置用户程序与初始 stdio**：内置用户 ELF64 经 `#embed` 嵌入内核。初始用户进程由内核打开 `/dev/console` 挂接为 fd `0/1/2`。
+- **初始用户栈布局**：`setup_initial_stack()` 按 RISC-V SysV 约定在已映射用户栈顶写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。未调用 `setup_initial_stack()` 时，可直接传入 `INITIAL_USER_SP` 使用空参数帧 `argc = 0`。
+- **VFS 流式加载与初始 shell**：用户 ELF64 由 [elf_loader.h](../../kernel/proc/elf_loader.h) 直接从 `fs::OpenFile` 按 `PT_LOAD` 段流式校验并读入用户物理页。`kernel_init` 通过 `proc::make_console_stdio_fds()` 与 `proc::spawn_user_program("/bin/shell", ...)` 启动初始用户进程。
 
 ## 锁序
 

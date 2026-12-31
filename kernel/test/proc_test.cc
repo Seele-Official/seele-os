@@ -28,6 +28,7 @@
 #include "uapi/syscall_table.h"
 #include "util/enum.h"
 #include "util/format.h"
+#include "util/unique_ptr.h"
 
 namespace {
 
@@ -582,6 +583,20 @@ KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
         p_def->set_cwd(*sub_chan);
         KTEST_EXPECT_EQ(p_def->cwd()->path(), std::string_view{"/proc_vfs_test"});
 
+        RefPtr<fs::Namespace> alt_ns = root_ns->clone();
+        const proc::vfs_context root_ctx = proc::root_vfs();
+        KTEST_EXPECT_EQ(root_ctx.ns.get(), root_ns.get());
+        KTEST_EXPECT_EQ(root_ctx.cwd->path(), std::string_view{"/"});
+        const proc::vfs_context alt_ctx = proc::make_vfs(alt_ns);
+        KTEST_EXPECT_EQ(alt_ctx.ns.get(), alt_ns.get());
+        KTEST_EXPECT_EQ(alt_ctx.cwd->path(), std::string_view{"/"});
+
+        p_def->set_vfs(proc::vfs_context{alt_ns, *sub_chan});
+        KTEST_EXPECT_EQ(p_def->ns().get(), alt_ns.get());
+        KTEST_EXPECT_EQ(p_def->cwd()->path(), std::string_view{"/proc_vfs_test"});
+        p_def->set_vfs(proc::vfs_context{root_ns, *sub_chan});
+        KTEST_EXPECT_EQ(p_def->ns().get(), root_ns.get());
+
         auto ephem = root_ns->create("/proc_vfs_test/ephem0",
                                      fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
                                      fs::Mode::DefaultFile);
@@ -595,29 +610,53 @@ KTEST_CASE(proc, vfs_context_inheritance_and_cleanup) {
         KTEST_EXPECT(!p_def->cwd());
         KTEST_EXPECT_EQ(root_ns->stat("/proc_vfs_test/ephem0").error(), uapi::err::NOENT);
 
-        // set_cwd() after Exited must remain a no-op.
+        // set_cwd() and set_vfs() after Exited must remain no-ops.
         p_def->set_cwd(*sub_chan);
+        KTEST_EXPECT(!p_def->cwd());
+        p_def->set_vfs(proc::vfs_context{alt_ns, *sub_chan});
+        KTEST_EXPECT(!p_def->ns());
         KTEST_EXPECT(!p_def->cwd());
     }
 
-    // 2. Explicit ns/cwd inheritance & last-thread retirement synchronous cleanup.
+    // 1b. Dropping an unstarted Created ProcessHandle without start() or
+    //     terminate() reclaims its address space, fds, and VFS refs automatically.
+    {
+        proc::ProcessHandle p_drop =
+            proc::Process::create(vm::create_process_pagetable(), "vfs_drop");
+        KTEST_EXPECT_EQ(p_drop->state(), proc::ProcessState::Created);
+        auto ephem = root_ns->create("/proc_vfs_test/ephem_drop",
+                                     fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
+                                     fs::Mode::DefaultFile);
+        KTEST_ASSERT(ephem.has_value());
+        KTEST_ASSERT(p_drop->fds().insert(std::move(*ephem)).has_value());
+        KTEST_EXPECT(root_ns->stat("/proc_vfs_test/ephem_drop").has_value());
+    }
+    KTEST_EXPECT_EQ(root_ns->stat("/proc_vfs_test/ephem_drop").error(), uapi::err::NOENT);
+    KTEST_EXPECT_EQ(proc::user_process_count(), baseline_user);
+
+    // 2. Explicit pre-built FdTable + ns/cwd inheritance & last-thread
+    //    retirement synchronous cleanup.
     {
         RefPtr<fs::Namespace> cloned_ns = root_ns->clone();
         vm::UniquePageTable pt = make_multithread_pagetable(11, 1);
         KTEST_ASSERT(static_cast<bool>(pt));
 
-        proc::ProcessHandle child =
-            proc::Process::create(std::move(pt), "vfs_inh", cloned_ns, *sub_chan);
-        KTEST_EXPECT_EQ(child->ns().get(), cloned_ns.get());
-        KTEST_ASSERT(static_cast<bool>(child->cwd()));
-        KTEST_EXPECT_EQ(child->cwd()->path(), std::string_view{"/proc_vfs_test"});
-
         auto ephem = cloned_ns->create("/proc_vfs_test/ephem1",
                                        fs::OpenMode::ReadWrite | fs::OpenMode::RemoveOnClose,
                                        fs::Mode::DefaultFile);
         KTEST_ASSERT(ephem.has_value());
-        KTEST_ASSERT(child->fds().insert(std::move(*ephem)).has_value());
+        UniquePtr<proc::FdTable> child_fds = make_unique<proc::FdTable>();
+        KTEST_ASSERT(child_fds->insert(std::move(*ephem)).has_value());
         KTEST_EXPECT(root_ns->stat("/proc_vfs_test/ephem1").has_value());
+
+        proc::ProcessHandle child = proc::Process::create(std::move(pt),
+                                                          "vfs_inh",
+                                                          std::move(child_fds),
+                                                          proc::vfs_context{cloned_ns, *sub_chan});
+        KTEST_EXPECT_EQ(child->ns().get(), cloned_ns.get());
+        KTEST_ASSERT(static_cast<bool>(child->cwd()));
+        KTEST_EXPECT_EQ(child->cwd()->path(), std::string_view{"/proc_vfs_test"});
+        KTEST_EXPECT_EQ(child->fds().count(), size_t{1});
 
         (void)child->start(EXIT_CODE_VA, thread_stack_top(0));
 

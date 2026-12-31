@@ -9,17 +9,15 @@
 #include "arch/riscv.h"
 #include "concurrency/intr_guard.h"
 #include "diag/console.h"
-#include "fs/open_file.h"
 #include "fs/types.h"
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
-#include "proc/elf_loader.h"
+#include "proc/exec.h"
 #include "proc/fd_table.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "proc/thread.h"
-#include "proc/user_programs.h"
 #include "sched/schedule.h"
 #include "syscall/uaccess.h"
 #include "uapi/syscall.h"
@@ -27,12 +25,10 @@
 #include "util/ref_ptr.h"
 #include "util/result.h"
 #include "util/unique_ptr.h"
-#include "util/unique_resource.h"
 
 namespace {
 
 constexpr size_t PROC_LIST_MAX = 64;
-constexpr size_t MAX_FD_MAP = 64;
 
 }  // namespace
 
@@ -79,7 +75,8 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
     SEELE_TRY_VOID_ERRNO(syscall::copy_user_path(pt, path, path_len, path_buf));
     const std::string_view path_sv = path_buf.view();
 
-    if(!proc::find_user_program(path_sv).has_value()) {
+    proc::vfs_context parent_vfs = current_proc.vfs();
+    if(!parent_vfs.ns || !parent_vfs.cwd) {
         return uapi::err::NOENT;
     }
 
@@ -99,7 +96,7 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
         if(parsed_opts.argc > 0 && !parsed_opts.argv) {
             return uapi::err::FAULT;
         }
-        if(parsed_opts.fd_map_count > MAX_FD_MAP) {
+        if(parsed_opts.fd_map_count > proc::MAX_FD_MAP) {
             return uapi::err::INVAL;
         }
         if(parsed_opts.fd_map_count > 0 && !parsed_opts.fd_map) {
@@ -108,10 +105,11 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
     }
 
     // Stage argv strings in a dedicated 4 KiB page rather than on the 16 KiB
-    // kernel stack.
+    // kernel stack. Default `argv` to `{path_sv}` when `argc == 0`.
     phymem::UniquePage arg_page{};
     std::array<std::string_view, uapi::MAX_ARGC> argv_views{};
-    std::span<const std::string_view> argv_span{};
+    const std::string_view default_argv[1]{path_sv};
+    std::span<const std::string_view> argv_span{default_argv};
 
     if(has_opts && parsed_opts.argc > 0) {
         uapi::str_slice slices[uapi::MAX_ARGC]{};
@@ -152,14 +150,10 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
             offset += s.len + 1;
         }
         argv_span = std::span<const std::string_view>{argv_views.data(), parsed_opts.argc};
-    } else {
-        argv_views[0] = path_sv;
-        argv_span = std::span<const std::string_view>{argv_views.data(), 1};
     }
 
-    // Copy fd_map and snapshot all parent fds upfront so concurrent closes
-    // on other threads cannot cause TOCTOU errors mid-spawn.
-    uapi::spawn_fd_map fd_map_buf[MAX_FD_MAP]{};
+    // Copy fd_map from user space before creating the child process.
+    uapi::spawn_fd_map fd_map_buf[proc::MAX_FD_MAP]{};
     size_t fd_map_count = 0;
     if(has_opts && parsed_opts.fd_map_count > 0) {
         fd_map_count = parsed_opts.fd_map_count;
@@ -171,89 +165,40 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
         }
     }
 
-    std::array<std::optional<proc::FdObject>, 3> default_fds{};
-    for(uapi::Fd fd = 0; fd < 3; ++fd) {
-        default_fds[static_cast<size_t>(fd)] = current_proc.fds().get_any(fd);
-    }
+    // Clone the child's inherited FdTable first so invalid `fd_map` entries
+    // fail fast before opening or loading the executable.
+    UniquePtr<proc::FdTable> child_fds = SEELE_TRY_ERRNO(
+        current_proc.fds().clone(std::span<const uapi::spawn_fd_map>{fd_map_buf, fd_map_count}));
+    proc::user_program child = SEELE_TRY_ERRNO(
+        proc::create_user_program(path_sv, std::move(child_fds), std::move(parent_vfs)));
+    const Vaddr user_sp = SEELE_TRY_ERRNO(proc::setup_initial_stack(*child.process, argv_span));
 
-    std::array<std::optional<proc::FdObject>, MAX_FD_MAP> mapped_objs{};
-    for(size_t i = 0; i < fd_map_count; ++i) {
-        const uapi::spawn_fd_map& entry = fd_map_buf[i];
-        if(!syscall::is_valid_fd(entry.child_fd)) {
-            return uapi::err::BADF;
-        }
-        if(entry.parent_fd != uapi::INVALID_FD) {
-            if(!syscall::is_valid_fd(entry.parent_fd)) {
-                return uapi::err::BADF;
-            }
-            mapped_objs[i] = current_proc.fds().get_any(entry.parent_fd);
-            if(!mapped_objs[i].has_value()) {
-                return uapi::err::BADF;
-            }
-        }
-    }
-
-    elf::loaded_user_image loaded = SEELE_TRY_ERRNO(proc::load_user_program(path_sv, argv_span));
-
-    // Populate the child's standalone fd table before creating the process.
-    // Every fd was already validated above, so insertion cannot fail before
-    // ownership transfers into `Process::create()`.
-    UniquePtr<proc::FdTable> child_fds = make_unique<proc::FdTable>();
-    for(uapi::Fd fd = 0; fd < 3; ++fd) {
-        auto& obj = default_fds[static_cast<size_t>(fd)];
-        if(obj.has_value()) {
-            const bool inserted = child_fds->insert_at(fd, std::move(*obj));
-            SEELE_ASSERT(inserted, "sys_spawn: default fd {} out of range", fd);
-        }
-    }
-    for(size_t i = 0; i < fd_map_count; ++i) {
-        const uapi::spawn_fd_map& entry = fd_map_buf[i];
-        if(entry.parent_fd == uapi::INVALID_FD) {
-            (void)child_fds->close(entry.child_fd);
-        } else {
-            const bool inserted = child_fds->insert_at(entry.child_fd, std::move(*mapped_objs[i]));
-            SEELE_ASSERT(inserted, "sys_spawn: mapped fd {} out of range", entry.child_fd);
-        }
-    }
-
-    proc::Process::vfs_context parent_vfs = current_proc.vfs();
-    proc::ProcessHandle child = proc::Process::create(std::move(loaded.pagetable),
-                                                      path_sv,
-                                                      std::move(parent_vfs.ns),
-                                                      std::move(parent_vfs.cwd),
-                                                      std::move(child_fds));
-
-    const uint64_t child_pid = child->pid();
-    proc::ProcessHandle child_ref = child;
-    const std::optional<uapi::Fd> child_fd = current_proc.fds().insert(std::move(child_ref));
+    const uint64_t child_pid = child.process->pid();
+    const std::optional<uapi::Fd> child_fd =
+        current_proc.fds().insert(proc::ProcessHandle{child.process});
     if(!child_fd.has_value()) {
-        child->terminate(-1);
         return uapi::err::MFILE;
     }
-
-    auto fd_guard = make_unique_resource<NO_SENTINEL>(*child_fd, [&](uapi::Fd fd) noexcept {
-        (void)current_proc.fds().close(fd);
-    });
 
     if(has_opts && parsed_opts.pid_out) {
         if(!vm::copy_to_user(pt,
                              syscall::user_vaddr(parsed_opts.pid_out),
                              &child_pid,
                              sizeof(child_pid))) {
-            child->terminate(-1);
+            (void)current_proc.fds().close(*child_fd);
+            child.process->terminate(-1);
             return uapi::err::FAULT;
         }
     }
 
-    const proc::Tid tid = child->start(loaded.entry, loaded.user_sp);
+    const proc::Tid tid = child.process->start(child.entry, user_sp);
     LOG_DEBUG("syscall: pid {} spawned '{}' pid {} tid {} as fd {}",
               current_proc.pid(),
-              child->name(),
+              child.process->name(),
               child_pid,
               tid,
-              fd_guard.get());
-
-    return static_cast<int64_t>(fd_guard.release());
+              *child_fd);
+    return static_cast<int64_t>(*child_fd);
 }
 
 extern "C" int64_t sys_open_process(uint64_t pid) noexcept {

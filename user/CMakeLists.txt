@@ -25,8 +25,8 @@ target_link_libraries(user_crt
 )
 
 # Define a freestanding user-space executable linked against user_crt,
-# plus a matching `<target>_embed` custom target that strips debug/symbol
-# sections into `<buildDir>/user/<output>.stripped.elf` for kernel #embed use.
+# plus a matching `<target>_stripped` custom target that strips debug/symbol
+# sections into `<buildDir>/user/<output>.stripped.elf` for disk image packing.
 function(seele_add_user_executable target)
     cmake_parse_arguments(ARG "" "OUTPUT_NAME" "SOURCES" ${ARGN})
     if(NOT ARG_OUTPUT_NAME)
@@ -61,22 +61,22 @@ function(seele_add_user_executable target)
         user_crt
     )
 
-    set(embed_path "${SEELE_USER_OUTPUT_DIR}/${ARG_OUTPUT_NAME}.stripped.elf")
-    # Strip debug/symbol sections for #embed while keeping the full unstripped
-    # <buildDir>/user/<output>.elf alongside it for debugging and symbolization.
+    set(stripped_path "${SEELE_USER_OUTPUT_DIR}/${ARG_OUTPUT_NAME}.stripped.elf")
+    # Strip debug/symbol sections for disk image packing while keeping the full
+    # unstripped <buildDir>/user/<output>.elf alongside it for debugging.
     add_custom_command(
-        OUTPUT "${embed_path}"
-        COMMAND "${SEELE_OBJCOPY}" --strip-all "$<TARGET_FILE:${target}>" "${embed_path}"
+        OUTPUT "${stripped_path}"
+        COMMAND "${SEELE_OBJCOPY}" --strip-all "$<TARGET_FILE:${target}>" "${stripped_path}"
         DEPENDS ${target}
-        COMMENT "Stripping user ${ARG_OUTPUT_NAME} ELF for #embed"
+        COMMENT "Stripping user ${ARG_OUTPUT_NAME} ELF for disk image"
         VERBATIM
     )
-    add_custom_target(${target}_embed
-        DEPENDS "${embed_path}"
+    add_custom_target(${target}_stripped
+        DEPENDS "${stripped_path}"
     )
-    set_target_properties(${target}_embed PROPERTIES
-        SEELE_EMBED_DIR "${SEELE_USER_OUTPUT_DIR}"
-        SEELE_EMBED_FILE "${embed_path}"
+    set_target_properties(${target}_stripped PROPERTIES
+        SEELE_USER_STRIPPED_DIR "${SEELE_USER_OUTPUT_DIR}"
+        SEELE_USER_STRIPPED_FILE "${stripped_path}"
     )
 endfunction()
 
@@ -104,22 +104,24 @@ seele_add_user_executable(user_spin
         spin/main.cc
 )
 
-set(SEELE_USER_EMBED_TARGETS
-    user_shell_embed
-    user_ps_embed
-    user_mtdemo_embed
-    user_spin_embed
+set(SEELE_USER_STRIPPED_TARGETS
+    user_shell_stripped
+    user_ps_stripped
+    user_mtdemo_stripped
+    user_spin_stripped
 )
-set(SEELE_USER_EMBED_FILES)
-foreach(embed_target IN LISTS SEELE_USER_EMBED_TARGETS)
-    get_target_property(embed_file ${embed_target} SEELE_EMBED_FILE)
-    list(APPEND SEELE_USER_EMBED_FILES "${embed_file}")
+set(SEELE_USER_STRIPPED_FILES)
+foreach(stripped_target IN LISTS SEELE_USER_STRIPPED_TARGETS)
+    get_target_property(stripped_file ${stripped_target} SEELE_USER_STRIPPED_FILE)
+    list(APPEND SEELE_USER_STRIPPED_FILES "${stripped_file}")
 endforeach()
 
-add_custom_target(user_embeds
-    DEPENDS ${SEELE_USER_EMBED_TARGETS}
+# Marked ALL so default `cmake --build` still generates stripped ELFs for
+# disk.img even though `kernel` no longer embeds or depends on them.
+add_custom_target(user_bins ALL
+    DEPENDS ${SEELE_USER_STRIPPED_TARGETS}
 )
-set_target_properties(user_embeds PROPERTIES
-    SEELE_EMBED_DIR "${SEELE_USER_OUTPUT_DIR}"
-    SEELE_EMBED_FILES "${SEELE_USER_EMBED_FILES}"
+set_target_properties(user_bins PROPERTIES
+    SEELE_USER_STRIPPED_DIR "${SEELE_USER_OUTPUT_DIR}"
+    SEELE_USER_STRIPPED_FILES "${SEELE_USER_STRIPPED_FILES}"
 )

@@ -20,12 +20,13 @@
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "platform/platform.h"
+#include "proc/exec.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
-#include "proc/user_programs.h"
 #include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
+#include "util/unique_ptr.h"
 
 namespace {
 
@@ -321,10 +322,15 @@ void run_umode_prog(std::string_view proc_name, bool with_stdio, Fn&& build_fn) 
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), proc_name);
+    UniquePtr<proc::FdTable> fds{};
     if(with_stdio) {
-        KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
+        auto stdio_fds = proc::make_console_stdio_fds();
+        KTEST_ASSERT(stdio_fds.has_value());
+        fds = std::move(*stdio_fds);
+    } else {
+        fds = make_unique<proc::FdTable>();
     }
+    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), proc_name, std::move(fds));
 
     (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
@@ -680,7 +686,12 @@ KTEST_CASE(vfs, file_and_dir_syscalls) {
         p.syscall(uapi::sys::RENAME);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::XDEV), 55);
 
-        // 8. readdir on /vtest (entries sorted: "b.txt", "sub")
+        // 8. readdir on /vtest: accept either sorted (MemFs) or creation order (FatFs).
+        const int32_t s_btxt = d.add_str("b.txt");
+        const int32_t s_subname = d.add_str("sub");
+        constexpr int32_t ENTRY_NAME_OFF = 40;
+        constexpr int32_t ENTRY_SIZE = static_cast<int32_t>(sizeof(uapi::dir_entry));
+
         p.data_ptr(A0, s_dir);
         p.li32(A1, 6);
         p.li32(A2, static_cast<int32_t>(uapi::O_RDONLY));
@@ -694,11 +705,26 @@ KTEST_CASE(vfs, file_and_dir_syscalls) {
         p.li32(A2, 4);
         p.syscall(uapi::sys::READDIR);
         p.fail_if_ne(A0, 2, 57);
-        p.expect_mem_eq(buf_dir + 40, d.add_str("b.txt"), 6, 58);
-        p.expect_mem_eq(buf_dir + static_cast<int32_t>(sizeof(uapi::dir_entry)) + 40,
-                        d.add_str("sub"),
-                        4,
-                        59);
+
+        p.data_ptr(T0, buf_dir + ENTRY_NAME_OFF);
+        p.emit(rv_lbu(T1, T0, 0));
+        p.li32(T2, 'b');
+        const size_t order_bne = p.count;
+        p.emit(0);  // bne T1, T2, order_sub_first
+        p.expect_mem_eq(buf_dir + ENTRY_NAME_OFF, s_btxt, 6, 58);
+        p.expect_mem_eq(buf_dir + ENTRY_SIZE + ENTRY_NAME_OFF, s_subname, 4, 59);
+        const size_t order_done_jal = p.count;
+        p.emit(0);  // jal X0, order_done
+
+        const size_t order_sub_first_idx = p.count;
+        p.buf[order_bne] =
+            rv_bne(T1, T2, static_cast<int32_t>((order_sub_first_idx - order_bne) * 4));
+        p.expect_mem_eq(buf_dir + ENTRY_NAME_OFF, s_subname, 4, 58);
+        p.expect_mem_eq(buf_dir + ENTRY_SIZE + ENTRY_NAME_OFF, s_btxt, 6, 59);
+
+        const size_t order_done_idx = p.count;
+        p.buf[order_done_jal] =
+            rv_jal(X0, static_cast<int32_t>((order_done_idx - order_done_jal) * 4));
 
         p.mv(A0, S2);
         p.syscall(uapi::sys::CLOSE);
@@ -911,7 +937,7 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
     run_umode_prog("vfs_dup", false, [](ProgBuilder& p, DataPool& d) {
         const int32_t s_f1 = d.add_str("/dup_a.txt");
         const int32_t s_ephem = d.add_str("/dup_ephem.txt");
-        const int32_t s_ps = d.add_str("ps");
+        const int32_t s_ps = d.add_str("/bin/ps");
         const int32_t s_abcd = d.add_str("abcd");
         const int32_t s_ab = d.add_str("ab");
         const int32_t s_cd = d.add_str("cd");
@@ -1012,7 +1038,7 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
 
         // 4. dup / dup2 on ProcessHandle.
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.li32(A2, 0);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 18);
@@ -1054,35 +1080,34 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
 }
 
 KTEST_CASE(vfs, spawn_argv_and_fd_map) {
-    // 1. Direct setup_initial_user_stack boundary tests (TOOBIG on argc and byte limits).
+    // 1. Direct setup_initial_stack boundary tests (TOOBIG on argc and byte limits).
     {
-        vm::UniquePageTable pt = vm::create_process_pagetable();
-        phymem::UniquePage stack_pa = phymem::alloc();
-        KTEST_ASSERT(static_cast<bool>(pt) && static_cast<bool>(stack_pa));
-        KTEST_ASSERT(vm::u::map(pt.get(),
-                                TEST_STACK_PAGE_VA,
-                                std::move(stack_pa),
-                                riscv::PTE_R | riscv::PTE_W));
-
         std::string_view too_many[uapi::MAX_ARGC + 1]{};
         for(auto& sv: too_many) {
             sv = "a";
         }
-        KTEST_EXPECT_EQ(proc::setup_initial_user_stack(pt.get(), too_many).error(),
+        KTEST_EXPECT_EQ(proc::setup_initial_stack(null_paddr(), too_many).error(),
                         uapi::err::TOOBIG);
 
         char big_arg[uapi::MAX_ARG_BYTES]{};
         memset(big_arg, 'x', sizeof(big_arg));
         const std::string_view big_slice{big_arg, sizeof(big_arg)};
-        KTEST_EXPECT_EQ(proc::setup_initial_user_stack(pt.get(), std::span{&big_slice, 1}).error(),
+        KTEST_EXPECT_EQ(proc::setup_initial_stack(null_paddr(), std::span{&big_slice, 1}).error(),
+                        uapi::err::TOOBIG);
+
+        auto prog = proc::create_user_program("/bin/ps");
+        KTEST_ASSERT(prog.has_value());
+        KTEST_EXPECT_EQ(proc::setup_initial_stack(*prog->process, too_many).error(),
+                        uapi::err::TOOBIG);
+        KTEST_EXPECT_EQ(proc::setup_initial_stack(*prog->process, std::span{&big_slice, 1}).error(),
                         uapi::err::TOOBIG);
     }
 
     // 2. U-mode sys_spawn tests: TOOBIG, BADF fd_map, ps stdout redirect + fd_map close,
     //    and spin custom argv + stdout redirect.
     run_umode_prog("vfs_spawn", true, [](ProgBuilder& p, DataPool& d) {
-        const int32_t s_ps = d.add_str("ps");
-        const int32_t s_spin = d.add_str("spin");
+        const int32_t s_ps = d.add_str("/bin/ps");
+        const int32_t s_spin = d.add_str("/bin/spin");
         const int32_t s_ps_out = d.add_str("/ps_out.txt");
         const int32_t s_spin_out = d.add_str("/spin_out.txt");
         const int32_t s_arg0 = d.add_str("custom0");
@@ -1132,19 +1157,19 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         });
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.data_ptr(A2, off_opts_many);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::TOOBIG), 1);
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.data_ptr(A2, off_opts_big);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::TOOBIG), 2);
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.data_ptr(A2, off_opts_bad_fd);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::BADF), 3);
@@ -1173,7 +1198,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         });
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.data_ptr(A2, off_ps_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 5);
@@ -1211,7 +1236,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
         });
 
         p.data_ptr(A0, s_spin);
-        p.li32(A1, 4);
+        p.li32(A1, 9);
         p.data_ptr(A2, off_spin_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 9);
@@ -1466,8 +1491,10 @@ KTEST_SMP_CASE(vfs, smp_concurrent_vfs_and_exit_cleanup) {
         vm::u::map(pt.get(), TEST_STACK_PAGE_VA, std::move(stack_pa), riscv::PTE_R | riscv::PTE_W));
     riscv::fence_i();
 
-    proc::ProcessHandle uproc = proc::Process::create(std::move(pt), "smp_vfs");
-    KTEST_ASSERT(proc::attach_console_stdio(*uproc).has_value());
+    auto stdio_fds = proc::make_console_stdio_fds();
+    KTEST_ASSERT(stdio_fds.has_value());
+    proc::ProcessHandle uproc =
+        proc::Process::create(std::move(pt), "smp_vfs", std::move(*stdio_fds));
     (void)uproc->start(TEST_CODE_VA, vm::u::STACK_TOP);
 
     const proc::exit_status st = uproc->wait();
@@ -1954,7 +1981,7 @@ KTEST_CASE(vfs, rename_open_truncate_zero_io_and_partial_write) {
 
 KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
     run_umode_prog("vfs_spawn_matrix", true, [](ProgBuilder& p, DataPool& d) {
-        const int32_t s_ps = d.add_str("ps");
+        const int32_t s_ps = d.add_str("/bin/ps");
         const int32_t s_swap = d.add_str("/swap_out.txt");
         const int32_t s_null = d.add_str("/dev/null");
         const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
@@ -2011,7 +2038,7 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
 
         auto check_spawn_err = [&](int32_t opts_off, int64_t expected_err, int32_t code) {
             p.data_ptr(A0, s_ps);
-            p.li32(A1, 2);
+            p.li32(A1, 7);
             p.data_ptr(A2, opts_off);
             p.syscall(uapi::sys::SPAWN);
             p.fail_if_ne(A0, static_cast<int32_t>(expected_err), code);
@@ -2073,7 +2100,7 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         });
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.data_ptr(A2, off_swap_opts);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_lt(A0, 0, 13);
@@ -2106,7 +2133,7 @@ KTEST_CASE(vfs, spawn_error_and_swap_matrix) {
         p.mv(S3, A0);
 
         p.data_ptr(A0, s_ps);
-        p.li32(A1, 2);
+        p.li32(A1, 7);
         p.li32(A2, 0);
         p.syscall(uapi::sys::SPAWN);
         p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::MFILE), 17);
@@ -2147,15 +2174,15 @@ KTEST_SMP_CASE(vfs, smp_spawn_publish_visibility) {
     ktest::barrier();
 
     if(self == 0) {
-        // Spawn a U-mode parent that spawns "spin" 8 times, kills, and waits.
+        // Spawn a U-mode parent that spawns "/bin/spin" 8 times, kills, and waits.
         run_umode_prog("smp_spawner", true, [](ProgBuilder& p, DataPool& d) {
-            const int32_t s_spin = d.add_str("spin");
+            const int32_t s_spin = d.add_str("/bin/spin");
             const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
             p.li32(S2, 8);
             const size_t loop_idx = p.count;
 
             p.data_ptr(A0, s_spin);
-            p.li32(A1, 4);
+            p.li32(A1, 9);
             p.li32(A2, 0);
             p.syscall(uapi::sys::SPAWN);
             p.fail_if_lt(A0, 0, 1);
@@ -2203,4 +2230,146 @@ KTEST_SMP_CASE(vfs, smp_spawn_publish_visibility) {
             [&]() noexcept { return proc::user_process_count() == g_smp_spawn_baseline; }));
     }
     ktest::barrier();
+}
+
+KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
+    RefPtr<fs::Namespace> ns = fs::root_namespace();
+
+    // 1. Verify root FatFs layout: /bin, /dev, /tmp and /bin/{shell,ps,mtdemo,spin}.
+    for(const std::string_view dir: {"/bin", "/dev", "/tmp"}) {
+        const auto st = ns->stat(dir);
+        KTEST_ASSERT(st.has_value());
+        KTEST_EXPECT(fs::is_dir(st->id));
+    }
+
+    for(const std::string_view bin: {"/bin/shell", "/bin/ps", "/bin/mtdemo", "/bin/spin"}) {
+        const auto st = ns->stat(bin);
+        KTEST_ASSERT(st.has_value());
+        KTEST_EXPECT(!fs::is_dir(st->id));
+        KTEST_EXPECT(st->length > 64);
+    }
+
+    // 2. Verify /tmp (MemFs) supports read/write/remove independently of / (FatFs).
+    {
+        auto f = ns->create("/tmp/mount_check.txt", fs::OpenMode::ReadWrite, fs::Mode::DefaultFile);
+        KTEST_ASSERT(f.has_value());
+        const char msg[] = "tmp-memfs-ok";
+        const auto w = (*f)->write(std::as_bytes(std::span{msg, sizeof(msg) - 1}));
+        KTEST_ASSERT(w.has_value());
+        KTEST_EXPECT_EQ(*w, sizeof(msg) - 1);
+        KTEST_ASSERT((*f)->seek(0, fs::SeekWhence::Set).has_value());
+        char buf[32]{};
+        const auto r = (*f)->read(std::as_writable_bytes(std::span{buf, sizeof(buf)}));
+        KTEST_ASSERT(r.has_value());
+        KTEST_EXPECT_EQ(*r, sizeof(msg) - 1);
+        KTEST_EXPECT_EQ(memcmp(buf, msg, sizeof(msg) - 1), 0);
+        f->reset();
+        KTEST_EXPECT(ns->remove("/tmp/mount_check.txt").has_value());
+    }
+
+    // 3. Copy /bin/ps into /tmp/ps_copy and create /tmp/bad_elf for U-mode spawn checks.
+    {
+        auto src = ns->open("/bin/ps", fs::OpenMode::Read);
+        KTEST_ASSERT(src.has_value());
+        auto dst = ns->create("/tmp/ps_copy", fs::OpenMode::Write, fs::Mode::DefaultFile);
+        KTEST_ASSERT(dst.has_value());
+        std::byte chunk[512]{};
+        while(true) {
+            const auto n = (*src)->read(chunk);
+            KTEST_ASSERT(n.has_value());
+            if(*n == 0) {
+                break;
+            }
+            const auto w = (*dst)->write(std::span<const std::byte>{chunk, *n});
+            KTEST_ASSERT(w.has_value());
+            KTEST_EXPECT_EQ(*w, *n);
+        }
+    }
+    {
+        auto bad = ns->create("/tmp/bad_elf", fs::OpenMode::Write, fs::Mode::DefaultFile);
+        KTEST_ASSERT(bad.has_value());
+        const char junk[] = "not an elf executable";
+        const auto w = (*bad)->write(std::as_bytes(std::span{junk, sizeof(junk) - 1}));
+        KTEST_ASSERT(w.has_value());
+    }
+
+    // 4. U-mode spawn: relative path from /bin, /tmp/ps_copy, and ISDIR/NOEXEC error paths.
+    run_umode_prog("vfs_rootfs_spawn", true, [](ProgBuilder& p, DataPool& d) {
+        const int32_t s_bin = d.add_str("/bin");
+        const int32_t s_ps = d.add_str("ps");
+        const int32_t s_copy = d.add_str("/tmp/ps_copy");
+        const int32_t s_null = d.add_str("/dev/null");
+        const int32_t s_bad = d.add_str("/tmp/bad_elf");
+        const int32_t buf_wait = d.alloc_bytes(sizeof(uapi::wait_status), 8);
+
+        // spawn("/bin") -> ISDIR
+        p.data_ptr(A0, s_bin);
+        p.li32(A1, 4);
+        p.li32(A2, 0);
+        p.syscall(uapi::sys::SPAWN);
+        p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::ISDIR), 1);
+
+        // spawn("/dev/null") -> NOEXEC
+        p.data_ptr(A0, s_null);
+        p.li32(A1, 9);
+        p.li32(A2, 0);
+        p.syscall(uapi::sys::SPAWN);
+        p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::NOEXEC), 2);
+
+        // spawn("/tmp/bad_elf") -> NOEXEC
+        p.data_ptr(A0, s_bad);
+        p.li32(A1, 12);
+        p.li32(A2, 0);
+        p.syscall(uapi::sys::SPAWN);
+        p.fail_if_ne(A0, static_cast<int32_t>(uapi::err::NOEXEC), 3);
+
+        // chdir("/bin") then spawn("ps") (relative path on FatFs).
+        p.data_ptr(A0, s_bin);
+        p.li32(A1, 4);
+        p.syscall(uapi::sys::CHDIR);
+        p.fail_if_ne(A0, 0, 4);
+
+        p.data_ptr(A0, s_ps);
+        p.li32(A1, 2);
+        p.li32(A2, 0);
+        p.syscall(uapi::sys::SPAWN);
+        p.fail_if_lt(A0, 0, 5);
+        p.mv(S2, A0);
+
+        p.mv(A0, S2);
+        p.data_ptr(A1, buf_wait);
+        p.syscall(uapi::sys::WAIT);
+        p.fail_if_ne(A0, 0, 6);
+        p.data_ptr(T0, buf_wait);
+        p.emit(rv_ld(T1, T0, 0));
+        p.fail_if_ne(T1, 0, 7);
+        p.mv(A0, S2);
+        p.syscall(uapi::sys::CLOSE);
+        p.fail_if_ne(A0, 0, 8);
+
+        // spawn("/tmp/ps_copy") (from MemFs).
+        p.data_ptr(A0, s_copy);
+        p.li32(A1, 12);
+        p.li32(A2, 0);
+        p.syscall(uapi::sys::SPAWN);
+        p.fail_if_lt(A0, 0, 9);
+        p.mv(S2, A0);
+
+        p.mv(A0, S2);
+        p.data_ptr(A1, buf_wait);
+        p.syscall(uapi::sys::WAIT);
+        p.fail_if_ne(A0, 0, 10);
+        p.data_ptr(T0, buf_wait);
+        p.emit(rv_ld(T1, T0, 0));
+        p.fail_if_ne(T1, 0, 11);
+        p.mv(A0, S2);
+        p.syscall(uapi::sys::CLOSE);
+        p.fail_if_ne(A0, 0, 12);
+
+        p.li32(A0, 0);
+        p.syscall(uapi::sys::EXIT_GROUP);
+    });
+
+    KTEST_EXPECT(ns->remove("/tmp/ps_copy").has_value());
+    KTEST_EXPECT(ns->remove("/tmp/bad_elf").has_value());
 }

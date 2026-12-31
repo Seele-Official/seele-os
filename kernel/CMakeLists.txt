@@ -49,11 +49,11 @@ add_executable(kernel
     mm/vm.cc
     proc/elf_format.cc
     proc/elf_loader.cc
+    proc/exec.cc
     proc/fd_table.cc
     proc/process.cc
     proc/process_manager.cc
     proc/thread.cc
-    proc/user_programs.cc
     sched/switch.S
     sched/schedule.cc
     syscall/dispatch.cc
@@ -139,13 +139,4 @@ target_link_libraries(kernel PRIVATE
     gpt
     fdt
     fs
-)
-
-get_target_property(SEELE_USER_EMBED_DIR user_embeds SEELE_EMBED_DIR)
-get_target_property(SEELE_USER_EMBED_FILES user_embeds SEELE_EMBED_FILES)
-
-add_dependencies(kernel user_embeds)
-set_source_files_properties(proc/user_programs.cc PROPERTIES
-    COMPILE_OPTIONS "--embed-dir=${SEELE_USER_EMBED_DIR}"
-    OBJECT_DEPENDS "${SEELE_USER_EMBED_FILES}"
 )

@@ -1,22 +1,33 @@
 #include "proc/fd_table.h"
 
+#include <array>
 #include <cstddef>
 #include <expected>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 
+#include "arch/riscv.h"
 #include "diag/panic.h"
 #include "fs/open_file.h"
 #include "proc/process.h"
+#include "uapi/syscall.h"
 #include "util/lock_guard.h"
+#include "util/unique_ptr.h"
 
 namespace proc {
 
 FdTable::FdTable() noexcept = default;
 
 FdTable::~FdTable() noexcept {
-    SEELE_ASSERT(m_count == 0, "proc: destroying FdTable with {} live fd(s)", m_count);
+    if(m_count > 0) {
+        SEELE_ASSERT(
+            Spinlock::held_depth() == 0 && riscv::is_intr_on(),
+            "proc: destroying non-empty FdTable with {} live fd(s) in non-sleepable " "context",
+            m_count);
+        clear();
+    }
 }
 
 std::optional<uapi::Fd> FdTable::insert(FdObject&& object) noexcept {
@@ -114,6 +125,75 @@ Result<uapi::Fd> FdTable::dup2(uapi::Fd oldfd, uapi::Fd newfd) noexcept {
         m_slots[new_idx] = m_slots[old_idx];
     }
     return newfd;
+}
+
+Result<UniquePtr<FdTable>>
+    FdTable::clone(std::span<const uapi::spawn_fd_map> fd_map) const noexcept {
+    static_assert(MAX_FDS >= 3);
+
+    if(fd_map.size() > MAX_FD_MAP) {
+        return std::unexpected(uapi::err::INVAL);
+    }
+    for(const uapi::spawn_fd_map& entry: fd_map) {
+        if(!is_valid_fd(entry.child_fd)) {
+            return std::unexpected(uapi::err::BADF);
+        }
+        if(entry.parent_fd != uapi::INVALID_FD && !is_valid_fd(entry.parent_fd)) {
+            return std::unexpected(uapi::err::BADF);
+        }
+    }
+
+    // Declared outside `m_lock` so any error path drops retained references
+    // strictly after releasing the leaf spinlock.
+    std::array<std::optional<FdObject>, 3> default_fds{};
+    std::array<std::optional<FdObject>, MAX_FD_MAP> mapped_objs{};
+    bool bad_parent = false;
+    {
+        LockGuard guard{m_lock};
+        for(size_t fd = 0; fd < default_fds.size(); ++fd) {
+            if(!std::holds_alternative<std::monostate>(m_slots[fd])) {
+                default_fds[fd] = m_slots[fd];
+            }
+        }
+        for(size_t i = 0; i < fd_map.size(); ++i) {
+            const uapi::spawn_fd_map& entry = fd_map[i];
+            if(entry.parent_fd == uapi::INVALID_FD) {
+                continue;
+            }
+            const size_t parent_idx = static_cast<size_t>(entry.parent_fd);
+            if(std::holds_alternative<std::monostate>(m_slots[parent_idx])) {
+                bad_parent = true;
+                break;
+            }
+            mapped_objs[i] = m_slots[parent_idx];
+        }
+    }
+    if(bad_parent) {
+        return std::unexpected(uapi::err::BADF);
+    }
+
+    // Allocate and populate the child table after releasing `this->m_lock` so
+    // two `FdTable` leaf locks are never nested.
+    UniquePtr<FdTable> dst = make_unique<FdTable>();
+    for(uapi::Fd fd = 0; fd < 3; ++fd) {
+        auto& obj = default_fds[static_cast<size_t>(fd)];
+        if(obj.has_value()) {
+            SEELE_ASSERT(dst->insert_at(fd, std::move(*obj)),
+                         "proc: default fd {} out of range",
+                         fd);
+        }
+    }
+    for(size_t i = 0; i < fd_map.size(); ++i) {
+        const uapi::spawn_fd_map& entry = fd_map[i];
+        if(entry.parent_fd == uapi::INVALID_FD) {
+            (void)dst->close(entry.child_fd);
+        } else {
+            SEELE_ASSERT(dst->insert_at(entry.child_fd, std::move(*mapped_objs[i])),
+                         "proc: mapped fd {} out of range",
+                         entry.child_fd);
+        }
+    }
+    return dst;
 }
 
 bool FdTable::close(uapi::Fd fd) noexcept {

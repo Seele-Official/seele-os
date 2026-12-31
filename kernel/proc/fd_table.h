@@ -15,10 +15,16 @@
 // - `Process` clears its `FdTable` in interrupts-enabled context when the
 //   last active thread retires (or on 0-thread `terminate()`), and again in
 //   `on_zero_refs()`, breaking any cross-process or self-referential cycles.
+// - `~FdTable()` safely calls `clear()` when non-empty in interrupts-enabled,
+//   lock-free context (supporting RAII cleanup of pre-built tables on error
+//   paths) and asserts against non-sleepable destruction; `Process::on_zero_refs()`
+//   additionally asserts `m_fds->count() == 0` so exited-process reclamation
+//   with `SIE == 0` never drops descriptors.
 
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <variant>
 
 #include "concurrency/spinlock.h"
@@ -27,6 +33,7 @@
 #include "util/lock_guard.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
+#include "util/unique_ptr.h"
 
 namespace fs {
 class OpenFile;
@@ -38,6 +45,7 @@ class Process;
 
 inline constexpr uapi::Fd INVALID_FD = uapi::INVALID_FD;
 inline constexpr size_t MAX_FDS = 32;
+inline constexpr size_t MAX_FD_MAP = 64;
 
 // Extensible sum type for fd-managed kernel objects.
 using FdObject = std::variant<std::monostate, RefPtr<Process>, RefPtr<fs::OpenFile>>;
@@ -96,6 +104,15 @@ public:
     // `oldfd` is empty. If `oldfd == newfd`, succeeds as a no-op; otherwise
     // drops any displaced object at `newfd` outside `m_lock`.
     [[nodiscard]] Result<uapi::Fd> dup2(uapi::Fd oldfd, uapi::Fd newfd) noexcept;
+
+    // Snapshot open default fds (`0/1/2`) and every `parent_fd` referenced by
+    // `fd_map` atomically under a single `m_lock` pass, then construct a new
+    // `FdTable` with those entries and `fd_map` overrides/closes applied.
+    // Returns `INVAL` if `fd_map.size() > MAX_FD_MAP`, or `BADF` if any
+    // `child_fd`/`parent_fd` is out of range or a referenced `parent_fd` is
+    // closed.
+    [[nodiscard]] Result<UniquePtr<FdTable>>
+        clone(std::span<const uapi::spawn_fd_map> fd_map = {}) const noexcept;
 
     // Close `fd` and drop its kernel object reference outside `m_lock`.
     // Returns false if `fd` is out of range or already empty.
