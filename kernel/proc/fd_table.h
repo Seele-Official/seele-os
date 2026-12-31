@@ -13,8 +13,9 @@
 //   slots into a local `FdObject` under `m_lock` and let the reference drop
 //   only after releasing `m_lock`.
 // - `Process` clears its `FdTable` in interrupts-enabled context when the
-//   last active thread retires (or on 0-thread `terminate()`), and again in
-//   `on_zero_refs()`, breaking any cross-process or self-referential cycles.
+//   last active thread retires (or on 0-thread `terminate()`), and
+//   `on_zero_refs()` clears it for a never-started `Created` process, breaking
+//   any cross-process or self-referential cycles.
 // - `~FdTable()` safely calls `clear()` when non-empty in interrupts-enabled,
 //   lock-free context (supporting RAII cleanup of pre-built tables on error
 //   paths) and asserts against non-sleepable destruction; `Process::on_zero_refs()`

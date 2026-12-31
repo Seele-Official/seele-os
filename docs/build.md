@@ -12,7 +12,7 @@
 pixi install --all   # 一次性安装 default / host / tools
 ```
 
-仅需 OS 交叉编译时可运行 `pixi install`。远程工具链 channel 发布新版本时，仅刷新交叉工具链包并核对 `pixi.lock`：
+仅需 OS 交叉编译时可运行 `pixi install`。远程工具链 channel 发布新版本时，需同步更新 [pixi.toml](../pixi.toml) 中 `riscv64-unknown-elf-gcc` 与 `riscv64-unknown-elf-libstdcxx` 的精确版本约束，再刷新对应包并核对 `pixi.lock`：
 
 ```bash
 pixi update riscv64-unknown-elf-gcc riscv64-unknown-elf-libstdcxx
@@ -58,7 +58,7 @@ pixi run build build/qemu-virt-debug qemu-virt-debug
 pixi run qemu 1 build/qemu-virt-debug qemu-virt-debug
 ```
 
-内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数全部由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）。建议使用独立目录避免污染默认构建：
+内核容量、栈尺寸与日志编译过滤级别（`SEELE_LOG_LEVEL`）等 `SEELE_*` 参数由 [cmake/KernelConfig.cmake](../cmake/KernelConfig.cmake) 定义、校验并经 `-D` 同步注入 C++ 与汇编（头文件不设回退默认值）。建议使用独立目录避免污染默认构建：
 
 ```bash
 pixi run cmake --preset qemu-virt -B build/custom -DSEELE_MAX_HARTS=8 -DSEELE_BOOT_STACK_SIZE=32768 -DSEELE_LOG_LEVEL=DEBUG
@@ -70,17 +70,17 @@ pixi run build build/custom
 - **宿主机单测（`test-host`）**：运行在 `host` 环境，使用 `gxx_linux-64`（GCC 16），无 Node.js 依赖。该工程以 `host-tests` preset 构建至 `build/host-tests/`，开启 `-freflection`、GoogleTest 与 `-fsanitize=address,undefined -fno-sanitize-recover=all`，仅测试 [libs/](../libs/) 下的共享库代码，不引入 `kernel/` 头文件。
     - 通过定义 `SEELE_HOST=1`，[assert.h](../libs/util/assert.h) 将断言失败输出到 `stderr` 并调用 `std::abort()` 以支持 `EXPECT_DEATH`。
     - `libs/fs/` 默认注入 `fs_mutex_host`（[mutex_backend.h](../libs/fs/host/fs/mutex_backend.h)），将 `FsMutex` 切换为 `std::mutex`。
-- **TS 工具单测（`test-tools`）**：运行在 `tools` 环境，先以 `fs-napi` preset 构建 `build/fs-napi/seele_fs_napi.node`（`-O2`，不开启 ASan/UBSan 以便未插桩的 `node` 直接 `dlopen`），再执行 `node --test tools/test/*.test.ts`。该插件仅链接 `libs/fs/`，共享文件系统实现已由 `test-host` 在 ASan/UBSan 下覆盖。
+- **TS 工具单测（`test-tools`）**：运行在 `tools` 环境，先以 `fs-napi` preset 构建 `build/fs-napi/seele_fs_napi.node`（`-O2`，不开启 ASan/UBSan 以便未插桩的 `node` 直接 `dlopen`），再执行 `node --test tools/test/*.test.ts`。该插件只链接 `fs` 及其 `io`/`uapi`/`util` 等依赖，不引入内核代码。共享文件系统实现已由 `test-host` 在 ASan/UBSan 下覆盖。
 - **内核态自检（`test-kernel`）**：使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON` + `SEELE_UBSAN=ON`，默认目录 `build/qemu-virt-test/`），编译 [kernel/test/](../kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../kernel/test/ktest.h)），支持 `KTEST_EXPECT_PANIC` 断言捕获（[expect_panic.h](../kernel/test/expect_panic.h)），经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤。运行完毕由 `sifive_test` 返回退出码 `0`/`1`，[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗超时保护（超时退出码 `124`）。
 
 ## Freestanding ABI 与构建流水线
 
-- **编译硬约束**：内核与用户程序共享 `freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)）：C++26、`-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -nostdlib -nostartfiles -static`。
+- **编译硬约束**：内核与用户程序共享 `freestanding_options`（见 [CMakeLists.txt](../CMakeLists.txt)），使用 `-freflection -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit`。C++26 由 [SeeleCommon.cmake](../cmake/SeeleCommon.cmake) 设置，`-nostdlib -nostartfiles -static` 由各可执行目标单独添加。
 - **运行时缺失项**：不提供 `std::terminate`、`atexit`/`__cxa_atexit`、`malloc`/`free`、libgcc 或 libatomic。工具链 freestanding 头文件额外提供仅限编译期（`consteval`）使用的 `<meta>` 反射支持。
 - **静态对象与原子宽度**：局部静态对象须在单线程期首次构造，避免带非平凡析构的静态对象。`std::atomic` 限于目标原生 lock-free 宽度。
 - **运行时归属**：
     - 共享 C 字符串库（`-fno-builtin`）：[libs/libc/](../libs/libc/) 提供单目标静态库 `libc`，内核与用户态 `user_crt` 共用。
-    - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc`、`abort.cc` 与 freestanding UBSan 桩 `ubsan.cc`（仅 `SEELE_UBSAN=ON` 时编译），`abort()`、UBSan 命中与分配失败统一转入 `panic`。
+    - 内核 C++ 运行时与 `operator new/delete`：[kernel/cxx/](../kernel/cxx/) 提供 `new.cc`、`runtime.cc`、`abort.cc` 与 freestanding UBSan 桩 `ubsan.cc`（仅 `SEELE_UBSAN=ON` 时编译）。`abort()`、UBSan 命中与抛异常形式的分配失败统一转入 `panic`。nothrow 形式在内存耗尽时返回 `nullptr`。
     - 用户态 CRT 与磁盘打包流水线：[user/CMakeLists.txt](../user/CMakeLists.txt) 编译独立 ELF（保留 `-g`）并用 `objcopy --strip-all` 生成裁剪镜像（目标 `user_bins`，标记 `ALL`），由 [tools/disk.json](../tools/disk.json) 打包进 `disk.img` 的 `/bin/` 供内核启动与 `spawn` 流式加载。
     - C 字符串接口使用仓库自带 `<string.h>` 而非 `<cstring>`。
 
@@ -119,6 +119,6 @@ pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/qemu-virt/kernel.elf 0x
 
 - **完全无输出**：检查 QEMU 串口参数、`platform::attach_early_console()` 与驱动 `console::attach()` 挂接状态。
 - **仅见 `abort() called`**：多为 Debug 下 `_GLIBCXX_ASSERTIONS` 触发（如空 `optional`/`expected`），从回溯 `#0` 向上定位调用点。
-- **栈回溯提前截断**：仅回溯当前线程栈（或建线程前的本 hart 启动栈），遇到汇编入口、无标准序言函数、尾调用、`switch_thread()` 或 `s0 = 0`（用户态边界）会自然截断。
+- **栈回溯提前截断**：仅回溯当前线程栈（或建线程前的本 hart 启动栈），超出该栈范围、`ra == 0` 或帧指针不再递增即停止。汇编入口与 `s0 = 0` 的用户态边界会自然截断，无标准序言函数与尾调用则可能跳过帧。
 - **输出交织或缺失**：检查是否发生多 hart 并发 panic（`console::enter_panic()` 仅屏蔽常规日志，多核同时走无锁紧急通道可能交织）。
 - **链接或启动异常**：按上文“新增运行时依赖验证流程”检查 `nm -u`、`.init_array` 构造期是否过早访问堆，以及 [architecture.md](architecture.md) 中的汇编偏移与启动顺序约束。

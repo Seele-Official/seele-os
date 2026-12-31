@@ -13,9 +13,10 @@
 
 ## 进程生命周期与退出清理
 
-- **系统进程与用户进程**：`PID 0` 是借用共享内核页表的系统进程。用户进程（`PID >= 1`）拥有私有用户地址空间、独立堆分配的 `FdTable`，以及默认继承自父进程的 VFS `Namespace` 与 `cwd`。
+- **系统进程与用户进程**：`PID 0` 是借用共享内核页表的系统进程。用户进程（`PID >= 1`）拥有私有用户地址空间、独立堆分配的 `FdTable`，以及 VFS `Namespace` 与 `cwd` 引用。
+- **VFS 上下文继承**：`sys_spawn()` 将父进程的 VFS `Namespace` 与 `cwd` 传给子进程。
 - **开中断同步退出清理**：所有用户线程退出路径必须在关中断调用 `sched::exit_current()` 之前，于开中断线程上下文执行 `Process::retire_current_thread()`。当最后一个活跃线程退出（或 0 线程 `terminate()`）时，在锁外同步清空 `FdTable` 并释放 `cwd` 与 `Namespace`。
-- **关中断回收边界**：上述同步清理保证随后在关中断或 `idle` 上下文执行的 `reap_thread()` 与 `on_zero_refs()` 永不触发可睡眠的 `FsMutex::lock()`。
+- **关中断回收边界**：上述同步清理保证已启动进程随后在关中断或 `idle` 上下文执行的 `reap_thread()` 与 `on_zero_refs()` 永不触发可睡眠的 `FsMutex::lock()`。
 - **切出后即时回收**：线程退出时挂入调度器待回收槽。切换到目标线程栈后，由 `sched::finish_switch()` 立即调用 `proc::reap_thread()` 回收内核栈槽、线程对象与最后一个线程对应的用户地址空间。
 - **强表生命周期与 `Exited` 摘表**：`Process::create()` 创建未注册的 `Created` 进程，`Process::start()` 在 `ProcessManager → Process → 调度器` 锁序下原子切入 `Alive`、入队主线程并由 `ProcessManager` 持有强引用。`reap_thread()` 在进程进入 `Exited` 时摘表并在锁外释放该强引用，随后 `on_zero_refs()` 断言已启动进程处于 `Exited`。
 - **未启动进程自动回收**：未调用 `start()` 的 `Created` 进程尚未入表且无线程，在开中断、无自旋锁上下文释放最后一份 `ProcessHandle` 时由 `on_zero_refs()` 直接回收地址空间、fd 与 VFS 引用。

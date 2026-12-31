@@ -135,9 +135,8 @@ public:
         sched::might_sleep();
         const proc::Thread* const self = sched::current();
 
-        // UART IRQ is routed to the boot hart (cpuid 0) and wake() does not
-        // send cross-hart IPIs yet, so keep the reader on cpuid 0 for immediate
-        // interrupt wakeup.
+        // UART IRQ is routed to the boot hart (cpuid 0); keep interactive
+        // readers on that hart so the interrupt handler wakes them directly.
         SEELE_ASSERT(cpuid() == 0, "uart: read() must run on the hart that services the UART");
 
         if(buffer.empty()) {

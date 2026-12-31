@@ -8,6 +8,7 @@
 - **路径游标与打开会话分离**：`Chan` 是不可变的未打开路径游标。`OpenFile` 是带同步偏移游标的已打开会话，直接存入进程 `FdTable`。
 - **无 `cwd` 的挂载命名空间**：`Namespace` 按 `(Filesystem*, qid.path)` 维护挂载表，自身不保存 `cwd`。相对路径基准 `Chan` 由调用方（如 `Process`）显式传入。
 - **根命名空间初始化**：`fs::init()` 在开中断的 `kernel_init` 线程中扫描已注册块设备，解析 GPT 并定位 `gpt::GUID_RISCV64_ROOT` 分区，将切片保存为静态平凡可析构的 `io::PartitionBlockDevice` 后挂载 `FatFs` 为 `/`，再在 `/dev` 与 `/tmp` 分别挂载 `DevFs` 与 `MemFs`。根 `Namespace` 通过 `RefPtr::leak()` 转交为裸指针保存，避免触发全局析构（`__cxa_atexit`）。
+- **根文件系统失败语义**：`fs::init()` 在缺少 `riscv64-root` 分区或任一挂载步骤失败时 panic。
 
 ## 关键设计取舍
 

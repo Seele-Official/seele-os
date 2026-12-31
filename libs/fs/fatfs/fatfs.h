@@ -19,6 +19,8 @@
 //   - Multiple concurrent read-only opens of the same file are allowed; any
 //     conflicting writable open, truncate, rename, or remove against an open
 //     handle returns `uapi::err::BUSY`.
+//   - On a writable volume, `create()` is exclusive: an existing name returns
+//     `uapi::err::EXIST` whether or not it is currently open.
 
 #include <cstddef>
 #include <cstdint>

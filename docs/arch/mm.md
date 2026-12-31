@@ -29,4 +29,4 @@
 - 高位堆与线程栈窗口仅在 `vm::enable()` 后有效。分页启用前（含 `.init_array` 构造期）不得触发 `new` 或解引用堆对象。
 - 保留内存（`reserved` / `no-map`）发现表超限时先原地归并压缩，仍超限或地址回绕直接 panic。DTB 自身已记入保留区，防止物理池误分配。
 - `mmio::map()` 仅借用 `vm::k::init()` 已建好的 direct-map 别名，不新建页表项。
-- DMA 缓冲区经 `vm::k::translate()`（会获取 `g_kernel_pt_lock`）逐页翻译必须发生在获取设备自旋锁（如 `VirtioBlk::m_lock`）之前，禁止嵌套。
+- **DMA 缓冲区逐页翻译先于设备自旋锁**：逐页翻译必须在获取设备自旋锁（如 `VirtioBlk::m_lock`）之前完成，禁止嵌套。`vm::k::translate()` 仅对高位堆与栈地址获取 `g_kernel_pt_lock`。
