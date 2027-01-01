@@ -29,10 +29,10 @@
 - **统一 0 基 `FdTable`**：每进程 `FdTable` 统一容纳 `fs::OpenFile` 与 `ProcessHandle`，`dup` 与 `dup2` 对两类对象通用。`FdTable` 锁为严格叶锁，绝不在锁内嵌套其他锁或释放对象引用。
 - **创建前配置**：`Process::create()` 与 [exec.h](../../kernel/proc/exec.h) 的 `proc::create_user_program()` 在创建时直接接收调用方预构建或默认的 `FdTable` 与 `proc::vfs_context`，返回未启动的 `Created` 进程。
 - **一步式启动**：`proc::spawn_user_program()` 在 `create_user_program()` 之上完成初始用户栈设置并调用 `Process::start()`，`kernel_init` 以此启动 `/sbin/init`。
-- **`spawn` 资源准备**：`sys_spawn()` 校验 `uapi::spawn_opts` 并单页暂存 `argv`，先经 `FdTable::clone()` 构建子进程 `FdTable`，再依次调用 `create_user_program()` 与 `setup_initial_stack()`。
-- **`spawn` 原子发布**：完成父进程 fd 插入与 `pid_out` 写回后，`sys_spawn()` 才调用 `Process::start()` 原子入表并启动主线程。
+- **`spawn` 资源准备**：`sys_spawn()` 校验 `uapi::spawn_opts` 并单页暂存 `argv`，先经 `FdTable::clone()` 构建子进程 `FdTable`，再用 `FdTable::reserve()` 预留空闲父进程 fd，最后调用 `spawn_user_program()` 完成加载、初始栈与启动。
+- **`spawn` 发布**：`sys_spawn()` 写回 `pid_out` 后用 `ReservedFd::insert()` 安装子进程句柄。
 - **`fd_map` 叠加语义**：子进程先继承父进程 fd `0/1/2`，再按 `fd_map` 覆写或关闭指定描述符。
-- **初始用户栈布局**：`setup_initial_stack()` 按 RISC-V SysV 约定在已映射用户栈顶写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。未调用 `setup_initial_stack()` 时，可直接传入 `INITIAL_USER_SP` 使用空参数帧 `argc = 0`。
+- **初始用户栈布局**：`proc::exec` 内部按 RISC-V SysV 约定在已映射用户栈顶写入 `argc`/`argv` 与 NUL 结尾字符串，由 [start.S](../../user/crt/start.S) 读取并转入 `__user_start(argc, argv)`。空 `argv` 直接使用 `INITIAL_USER_SP` 表示 `argc = 0`。
 - **VFS 流式加载**：用户 ELF64 由 [elf_loader.h](../../kernel/proc/elf_loader.h) 直接从 `fs::OpenFile` 按 `PT_LOAD` 段流式校验并读入用户物理页。
 
 ## 锁序

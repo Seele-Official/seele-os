@@ -12,10 +12,10 @@
 // reclaims its address space, fds, and VFS references in
 // `Process::on_zero_refs()`.
 //
-// Callers that need pre-start inspection or two-phase publication (such as
-// `sys_spawn`) compose `create_user_program()`, `setup_initial_stack()`, and
-// `Process::start()`. Callers that want load + stack setup + start in one step
-// can use `spawn_user_program()`.
+// Callers that need pre-start inspection or custom publication compose
+// `create_user_program()` with `spawn_user_program(user_program, argv)`, which
+// writes the initial user stack internally before starting. Callers that want
+// load + stack setup + start in one step can use `spawn_user_program()`.
 
 #include <span>
 #include <string_view>
@@ -51,7 +51,8 @@ struct user_program {
 
 // Build a fresh `FdTable` with `/dev/console` opened in `ns` onto fds 0
 // (`Read`), 1 (`Write`), and 2 (`Write`). Precondition: `ns` is non-null.
-// Opens all three handles before allocating the table.
+// Opens all three handles before allocating the table. Returns `NODEV` if no
+// interactive character device is active.
 [[nodiscard]] Result<UniquePtr<FdTable>>
     make_console_stdio_fds(RefPtr<fs::Namespace> ns = fs::root_namespace()) noexcept;
 
@@ -59,8 +60,8 @@ struct user_program {
 // open ELF64 executable `file`. Loads `PT_LOAD` segments via
 // `elf::load_user_elf()`, maps the zeroed guarded user stack, and delegates to
 // `Process::create()` with `name`, `fds`, and `vfs`. Preconditions: `fds`,
-// `vfs.ns`, and `vfs.cwd` are non-null. Does not populate `argv` or start
-// execution.
+// `vfs.ns`, and `vfs.cwd` are non-null. `name` is truncated to
+// `uapi::PROC_NAME_MAX - 1` bytes. Does not populate `argv` or start execution.
 [[nodiscard]] Result<user_program>
     create_user_program(fs::OpenFile& file,
                         std::string_view name = "",
@@ -69,7 +70,8 @@ struct user_program {
 
 // Resolve and open `path` read-only via `vfs.ns->open(*vfs.cwd, path, Read)`
 // and delegate to `create_user_program(fs::OpenFile&, ...)`. When `name` is
-// empty, defaults the process name to `program_name_from_path(path)`.
+// empty, defaults the process name to `program_name_from_path(path)` and
+// truncates it to `uapi::PROC_NAME_MAX - 1` bytes.
 // Preconditions: `fds`, `vfs.ns`, and `vfs.cwd` are non-null.
 [[nodiscard]] Result<user_program>
     create_user_program(std::string_view path,
@@ -77,25 +79,18 @@ struct user_program {
                         vfs_context vfs = root_vfs(),
                         std::string_view name = "") noexcept;
 
-// Write the RISC-V SysV initial user stack frame
-// `[argc, argv[0..argc-1], nullptr]` followed by NUL-terminated argument
-// strings immediately below `vm::u::STACK_TOP` into an already-mapped
-// `[vm::u::STACK_BASE, vm::u::STACK_TOP)` region of `user_pt`, returning the
-// 16-byte aligned initial `sp`. Returns `TOOBIG` (without modifying user
-// memory) if `argv` exceeds `uapi::MAX_ARGC` / `uapi::MAX_ARG_BYTES` or
-// overflows the initial stack, or `FAULT` if writing to `user_pt` fails.
-[[nodiscard]] Result<Vaddr> setup_initial_stack(Paddr user_pt,
-                                                std::span<const std::string_view> argv) noexcept;
+// Write the RISC-V SysV initial user stack onto `prog` (an unstarted process
+// from `create_user_program()`) and start it via `Process::start()`. When
+// `argv` is empty, uses `INITIAL_USER_SP` (`argc = 0`). Returns `TOOBIG`
+// (without modifying user memory) if `argv` exceeds `uapi::MAX_ARGC` /
+// `uapi::MAX_ARG_BYTES` or overflows the initial stack, or `FAULT` if writing
+// to the user stack fails. Returns the started `ProcessHandle`.
+[[nodiscard]] Result<ProcessHandle>
+    spawn_user_program(user_program prog, std::span<const std::string_view> argv) noexcept;
 
-// Convenience overload populating `proc`'s mapped initial user stack.
-[[nodiscard]] inline Result<Vaddr>
-    setup_initial_stack(Process& proc, std::span<const std::string_view> argv) noexcept {
-    return setup_initial_stack(proc.pagetable(), argv);
-}
-
-// Convenience wrapper over `create_user_program(file, ...)`,
-// `setup_initial_stack()`, and `Process::start()`. When `argv` is empty, uses
-// `INITIAL_USER_SP` (`argc = 0`). Returns the started `ProcessHandle`.
+// Convenience wrapper over `create_user_program(file, ...)` that writes the
+// initial user stack internally and calls `Process::start()`. When `argv` is
+// empty, uses `INITIAL_USER_SP` (`argc = 0`). Returns the started `ProcessHandle`.
 [[nodiscard]] Result<ProcessHandle>
     spawn_user_program(fs::OpenFile& file,
                        std::span<const std::string_view> argv = {},
@@ -103,10 +98,11 @@ struct user_program {
                        UniquePtr<FdTable> fds = make_unique<FdTable>(),
                        vfs_context vfs = root_vfs()) noexcept;
 
-// Convenience wrapper over `create_user_program(path, ...)`,
-// `setup_initial_stack()`, and `Process::start()`. When `argv` is empty, uses
-// `INITIAL_USER_SP` (`argc = 0`). When `name` is empty, defaults the process
-// name to `program_name_from_path(path)`. Returns the started `ProcessHandle`.
+// Convenience wrapper over `create_user_program(path, ...)` that writes the
+// initial user stack internally and calls `Process::start()`. When `argv` is
+// empty, uses `INITIAL_USER_SP` (`argc = 0`). When `name` is empty, defaults the
+// process name to `program_name_from_path(path)`. Returns the started
+// `ProcessHandle`.
 [[nodiscard]] Result<ProcessHandle>
     spawn_user_program(std::string_view path,
                        std::span<const std::string_view> argv = {},

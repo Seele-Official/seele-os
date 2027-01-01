@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <string.h>
 
 #include "arch/hart.h"
@@ -232,8 +233,7 @@ KTEST_CASE(user, fs_user_programs_load) {
     }
 
     // 2. create_user_program maps the zeroed guarded RW/NX user stack with an
-    //    empty FdTable (default INITIAL_USER_SP encodes {argc=0, nullptr}),
-    //    setup_initial_stack writes SysV argc/argv frames onto that stack, and
+    //    empty FdTable (default INITIAL_USER_SP encodes {argc=0, nullptr}), and
     //    dropping an unstarted ProcessHandle cleanly reclaims it in on_zero_refs().
     for(const program_case& prog: PROGRAMS) {
         {
@@ -262,32 +262,6 @@ KTEST_CASE(user, fs_user_programs_load) {
                 vm::copy_from_user(pt, empty_frame, proc::INITIAL_USER_SP, sizeof(empty_frame)));
             KTEST_EXPECT_EQ(empty_frame[0], uint64_t{0});
             KTEST_EXPECT_EQ(empty_frame[1], uint64_t{0});
-
-            const std::string_view custom_argv[] = {prog.path, "--flag"};
-            const Result<Vaddr> custom_sp =
-                proc::setup_initial_stack(*created->process, custom_argv);
-            KTEST_ASSERT(custom_sp.has_value());
-            KTEST_EXPECT_EQ(to_uint64(*custom_sp) % 16, uint64_t{0});
-            KTEST_EXPECT(*custom_sp < proc::INITIAL_USER_SP);
-
-            uint64_t table[4]{};
-            KTEST_ASSERT(vm::copy_from_user(pt, table, *custom_sp, sizeof(table)));
-            KTEST_EXPECT_EQ(table[0], uint64_t{2});
-            KTEST_EXPECT_EQ(table[3], uint64_t{0});
-
-            char arg1_buf[8]{};
-            KTEST_ASSERT(vm::copy_from_user(pt, arg1_buf, vaddr(table[2]), 7));
-            const std::string_view arg1{arg1_buf, 6};
-            KTEST_EXPECT_EQ(arg1, std::string_view{"--flag"});
-            KTEST_EXPECT_EQ(arg1_buf[6], '\0');
-
-            // Resetting argv back to empty returns INITIAL_USER_SP and writes argc == 0.
-            const Result<Vaddr> reset_sp = proc::setup_initial_stack(*created->process, {});
-            KTEST_ASSERT(reset_sp.has_value());
-            KTEST_EXPECT_EQ(*reset_sp, proc::INITIAL_USER_SP);
-            KTEST_ASSERT(vm::copy_from_user(pt, empty_frame, *reset_sp, sizeof(empty_frame)));
-            KTEST_EXPECT_EQ(empty_frame[0], uint64_t{0});
-            KTEST_EXPECT_EQ(empty_frame[1], uint64_t{0});
         }
         KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
     }
@@ -302,6 +276,12 @@ KTEST_CASE(user, fs_user_programs_load) {
         KTEST_ASSERT(created.has_value());
         KTEST_EXPECT_EQ(created->process->name(), std::string_view{"custom_toolbox"});
         KTEST_EXPECT(range_contains(vm::u::BASE, vm::u::LOAD_LIMIT, created->entry));
+
+        constexpr std::string_view long_name{"process_name_longer_than_limit"};
+        Result<proc::user_program> truncated = proc::create_user_program(**file, long_name);
+        KTEST_ASSERT(truncated.has_value());
+        constexpr std::string_view expected_name{long_name.data(), uapi::PROC_NAME_MAX - 1};
+        KTEST_EXPECT_EQ(truncated->process->name(), expected_name);
     }
     {
         auto bin_chan = ns->walk("/bin");
@@ -390,7 +370,7 @@ KTEST_CASE(user, fs_programs_run_and_kill) {
     KTEST_EXPECT_EQ(proc::user_process_count(), baseline_procs);
 
     // 1b. Spawn via OpenFile& overload with custom name, and verify error
-    //     cleanup when setup_initial_stack rejects oversized argv.
+    //     cleanup when the initial stack setup rejects oversized argv.
     {
         RefPtr<fs::Namespace> ns = fs::root_namespace();
         auto file = ns->open("/bin/toolbox", fs::OpenMode::Read);
@@ -780,6 +760,7 @@ KTEST_CASE(user, fd_table_limits_and_cleanup) {
 
         // Table full: next insert and dup must fail without taking ownership.
         KTEST_EXPECT(!table.insert(proc::ProcessHandle{target}).has_value());
+        KTEST_EXPECT(!table.reserve().has_value());
         KTEST_EXPECT_EQ(table.dup(0).error(), uapi::err::MFILE);
 
         // Out-of-range insert_at must fail without consuming the fd object.
@@ -864,6 +845,34 @@ KTEST_CASE(user, fd_table_limits_and_cleanup) {
             KTEST_EXPECT_EQ(table.clone(bad_child).error(), uapi::err::BADF);
         }
 
+        table.clear();
+        KTEST_EXPECT_EQ(table.count(), size_t{0});
+
+        // reserve() occupies the lowest free slot with FdReservation and
+        // returns an RAII handle that releases the slot on destruction unless
+        // insert() installs an object into the slot.
+        {
+            std::optional<proc::ReservedFd> slot = table.reserve();
+            KTEST_ASSERT(slot.has_value());
+            const uapi::Fd fd = slot->fd();
+            KTEST_EXPECT_EQ(fd, uapi::Fd{0});
+            KTEST_EXPECT_EQ(table.count(), size_t{1});
+            const std::optional<proc::FdObject> placeholder = table.get_any(fd);
+            KTEST_ASSERT(placeholder.has_value());
+            KTEST_EXPECT(std::holds_alternative<proc::FdReservation>(*placeholder));
+            KTEST_EXPECT_EQ(table.dup(fd).error(), uapi::err::BADF);
+            KTEST_EXPECT_EQ(slot->insert(proc::ProcessHandle{target}), fd);
+            KTEST_EXPECT_EQ(table.count(), size_t{1});
+            KTEST_EXPECT(table.get<proc::ProcessHandle>(fd) == target);
+        }
+        KTEST_EXPECT_EQ(table.count(), size_t{1});
+        {
+            std::optional<proc::ReservedFd> slot = table.reserve();
+            KTEST_ASSERT(slot.has_value());
+            KTEST_EXPECT_EQ(slot->fd(), uapi::Fd{1});
+            KTEST_EXPECT_EQ(table.count(), size_t{2});
+        }
+        KTEST_EXPECT_EQ(table.count(), size_t{1});
         table.clear();
         KTEST_EXPECT_EQ(table.count(), size_t{0});
     }

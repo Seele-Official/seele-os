@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <expected>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 #include <string.h>
@@ -20,6 +21,7 @@
 #include "sched/schedule.h"
 #include "uapi/syscall.h"
 #include "util/result.h"
+#include "util/unique_ptr.h"
 
 namespace syscall {
 
@@ -66,32 +68,64 @@ template <typename T>
     return copy_user_struct<T>(pt, uapi::UserPtr<const T>{ptr.raw()});
 }
 
+// Copy `count` user-space structs starting at `ptr` into a kernel-owned array.
+// An empty request returns an empty `UniquePtr`; invalid user pointers or
+// mappings fail with `FAULT`, and allocation failure or byte-size overflow
+// fails with `NOMEM`.
+template <typename T>
+[[nodiscard]] inline Result<UniquePtr<T[]>> copy_user_struct(Paddr pt,
+                                                             uapi::UserPtr<const T> ptr,
+                                                             size_t count) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>,
+                  "copy_user_struct requires a trivially copyable wire type");
+    if(count == 0) {
+        return UniquePtr<T[]>{};
+    }
+    if(!ptr) {
+        return std::unexpected(uapi::err::FAULT);
+    }
+    if(count > std::numeric_limits<size_t>::max() / sizeof(T)) {
+        return std::unexpected(uapi::err::NOMEM);
+    }
+    UniquePtr<T[]> out = try_make_unique<T[]>(count);
+    if(!out) {
+        return std::unexpected(uapi::err::NOMEM);
+    }
+    if(!vm::copy_from_user(pt, out.get(), user_vaddr(ptr), count * sizeof(T))) {
+        return std::unexpected(uapi::err::FAULT);
+    }
+    return out;
+}
+
+// Return true if `ptr` is non-null and `[ptr, ptr + size)` is mapped readable
+// and writable in the user address space of `pt`.
+template <typename T>
+[[nodiscard]] inline bool is_user_writable(Paddr pt, uapi::UserPtr<T> ptr, size_t size) noexcept {
+    return !ptr.is_null() &&
+           vm::u::is_mapped(pt, user_vaddr(ptr), size, riscv::PTE_R | riscv::PTE_W);
+}
+
 template <typename T>
 [[nodiscard]] inline Result<void> copy_to_user_struct(Paddr pt,
                                                       uapi::UserPtr<T> ptr,
                                                       const T& value) noexcept {
     static_assert(std::is_trivially_copyable_v<T>,
                   "copy_to_user_struct requires a trivially copyable wire type");
-    if(!ptr) {
+    if(!is_user_writable(pt, ptr, sizeof(T))) {
         return std::unexpected(uapi::err::FAULT);
     }
-    const Vaddr dst_va = user_vaddr(ptr);
-    if(!vm::u::is_mapped(pt, dst_va, sizeof(T), riscv::PTE_R | riscv::PTE_W)) {
-        return std::unexpected(uapi::err::FAULT);
-    }
-    if(!vm::copy_to_user(pt, dst_va, &value, sizeof(T))) {
+    if(!vm::copy_to_user(pt, user_vaddr(ptr), &value, sizeof(T))) {
         return std::unexpected(uapi::err::FAULT);
     }
     return {};
 }
 
-// Copy a user path slice `[path, path + len)` into `out`, rejecting empty
+// Copy and return a user path slice `[path, path + len)`, rejecting empty
 // paths (`INVAL`), paths exceeding `fs::PATH_MAX` (`NAMETOOLONG`), invalid user
 // pointers/mappings (`FAULT`), and embedded NUL bytes (`INVAL`).
-[[nodiscard]] inline Result<void> copy_user_path(Paddr pt,
-                                                 uapi::UserPtr<const char> path,
-                                                 size_t len,
-                                                 fs::PathBuf& out) noexcept {
+[[nodiscard]] inline Result<fs::PathBuf> copy_user_path(Paddr pt,
+                                                        uapi::UserPtr<const char> path,
+                                                        size_t len) noexcept {
     if(len == 0) {
         return std::unexpected(uapi::err::INVAL);
     }
@@ -110,9 +144,9 @@ template <typename T>
         return std::unexpected(uapi::err::INVAL);
     }
 
-    const bool assigned = out.assign(std::string_view{buf, len});
-    SEELE_ASSERT(assigned, "copy_user_path: len <= fs::PATH_MAX failed PathBuf::assign()");
-    return {};
+    return fs::PathBuf{
+        {buf, len}
+    };
 }
 
 }  // namespace syscall

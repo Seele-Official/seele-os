@@ -169,12 +169,13 @@ class Process : public RefCounted<Process> {
 public:
     // Allocate a new unregistered user process in `ProcessState::Created`
     // around private root `pagetable` (from `vm::create_process_pagetable()`),
-    // assigning the next monotonic PID (`>= 1`), recording `name`, taking
-    // ownership of `fds` (defaulting to a fresh empty `FdTable`), and attaching
-    // `vfs` (defaulting to `root_vfs()`). Preconditions: `pagetable`, `fds`,
-    // `vfs.ns`, and `vfs.cwd` are all non-null. Dropping the final handle
-    // before `start()` automatically reclaims all resources (must drop with
-    // interrupts enabled and no spinlock held). Panics on heap OOM.
+    // assigning the next monotonic PID (`>= 1`), recording `name` (truncated to
+    // `uapi::PROC_NAME_MAX - 1` bytes), taking ownership of `fds` (defaulting to
+    // a fresh empty `FdTable`), and attaching `vfs` (defaulting to
+    // `root_vfs()`). Preconditions: `pagetable`, `fds`, `vfs.ns`, and `vfs.cwd`
+    // are all non-null. Dropping the final handle before `start()`
+    // automatically reclaims all resources (must drop with interrupts enabled
+    // and no spinlock held). Panics on heap OOM.
     [[nodiscard]] static ProcessHandle create(vm::UniquePageTable pagetable,
                                               std::string_view name = "",
                                               UniquePtr<FdTable> fds = make_unique<FdTable>(),
@@ -192,7 +193,7 @@ public:
     }
 
     [[nodiscard]] std::string_view name() const noexcept {
-        return std::string_view{m_name, m_name_len};
+        return m_name.view();
     }
 
     [[nodiscard]] bool is_kernel() const noexcept {
@@ -336,8 +337,9 @@ private:
     friend void reap_thread(Thread* dead) noexcept;
 
     Process(Pid pid,
-            AddressSpace address_space,
             std::string_view name,
+            ProcessState state,
+            AddressSpace address_space,
             UniquePtr<FdTable> fds,
             vfs_context vfs) noexcept;
 
@@ -349,8 +351,7 @@ private:
 
     // Immutable after construction.
     const Pid m_pid;
-    char m_name[uapi::PROC_NAME_MAX]{};
-    size_t m_name_len = 0;
+    const FixedString<uapi::PROC_NAME_MAX> m_name;
 
     // Guarded by `m_lock` (`mutable` so `const` observers called from
     // `proc::for_each` / `proc::find_if` can synchronize reads).
@@ -360,7 +361,7 @@ private:
     RefPtr<fs::Namespace> m_ns{};
     RefPtr<fs::Chan> m_cwd{};
     size_t m_active_threads = 0;
-    ProcessState m_state = ProcessState::Alive;
+    ProcessState m_state = ProcessState::Created;
     exit_status m_exit_status{};
 
     // Self-synchronized per-process fd table (`nullptr` for `PID 0`).

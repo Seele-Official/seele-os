@@ -20,6 +20,26 @@ namespace proc {
 
 FdTable::FdTable() noexcept = default;
 
+void ReservedFd::Deleter::operator() (uapi::Fd fd) const noexcept {
+    if(table != nullptr) {
+        (void)table->close(fd);
+    }
+}
+
+ReservedFd::ReservedFd(FdTable& table, uapi::Fd fd) noexcept : m_slot(fd, Deleter{&table}) {}
+
+uapi::Fd ReservedFd::insert(FdObject&& object) noexcept {
+    SEELE_ASSERT(static_cast<bool>(m_slot), "proc: ReservedFd::insert() on empty reservation");
+    FdTable* const table = m_slot.get_deleter().table;
+    SEELE_ASSERT(table != nullptr, "proc: ReservedFd::insert() without owning FdTable");
+
+    const uapi::Fd fd = m_slot.get();
+    const bool inserted = table->insert_at(fd, std::move(object));
+    SEELE_ASSERT(inserted, "proc: ReservedFd::insert() into invalid fd {}", fd);
+    (void)m_slot.release();
+    return fd;
+}
+
 FdTable::~FdTable() noexcept {
     if(m_count > 0) {
         SEELE_ASSERT(
@@ -66,6 +86,18 @@ bool FdTable::insert_at(uapi::Fd fd, FdObject&& object) noexcept {
     return true;
 }
 
+std::optional<ReservedFd> FdTable::reserve() noexcept {
+    LockGuard guard{m_lock};
+    for(size_t i = 0; i < MAX_FDS; ++i) {
+        if(std::holds_alternative<std::monostate>(m_slots[i])) {
+            m_slots[i] = FdReservation{};
+            ++m_count;
+            return ReservedFd{*this, static_cast<uapi::Fd>(i)};
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<FdObject> FdTable::get_any(uapi::Fd fd) const noexcept {
     if(!is_valid_fd(fd)) {
         return std::nullopt;
@@ -86,7 +118,8 @@ Result<uapi::Fd> FdTable::dup(uapi::Fd oldfd) noexcept {
 
     const size_t old_idx = static_cast<size_t>(oldfd);
     LockGuard guard{m_lock};
-    if(std::holds_alternative<std::monostate>(m_slots[old_idx])) {
+    if(std::holds_alternative<std::monostate>(m_slots[old_idx]) ||
+       std::holds_alternative<FdReservation>(m_slots[old_idx])) {
         return std::unexpected(uapi::err::BADF);
     }
 
@@ -111,11 +144,15 @@ Result<uapi::Fd> FdTable::dup2(uapi::Fd oldfd, uapi::Fd newfd) noexcept {
     FdObject displaced{};
     {
         LockGuard guard{m_lock};
-        if(std::holds_alternative<std::monostate>(m_slots[old_idx])) {
+        if(std::holds_alternative<std::monostate>(m_slots[old_idx]) ||
+           std::holds_alternative<FdReservation>(m_slots[old_idx])) {
             return std::unexpected(uapi::err::BADF);
         }
         if(old_idx == new_idx) {
             return newfd;
+        }
+        if(std::holds_alternative<FdReservation>(m_slots[new_idx])) {
+            return std::unexpected(uapi::err::BADF);
         }
         if(std::holds_alternative<std::monostate>(m_slots[new_idx])) {
             ++m_count;
@@ -151,7 +188,8 @@ Result<UniquePtr<FdTable>>
     {
         LockGuard guard{m_lock};
         for(size_t fd = 0; fd < default_fds.size(); ++fd) {
-            if(!std::holds_alternative<std::monostate>(m_slots[fd])) {
+            if(!std::holds_alternative<std::monostate>(m_slots[fd]) &&
+               !std::holds_alternative<FdReservation>(m_slots[fd])) {
                 default_fds[fd] = m_slots[fd];
             }
         }
@@ -161,7 +199,8 @@ Result<UniquePtr<FdTable>>
                 continue;
             }
             const size_t parent_idx = static_cast<size_t>(entry.parent_fd);
-            if(std::holds_alternative<std::monostate>(m_slots[parent_idx])) {
+            if(std::holds_alternative<std::monostate>(m_slots[parent_idx]) ||
+               std::holds_alternative<FdReservation>(m_slots[parent_idx])) {
                 bad_parent = true;
                 break;
             }

@@ -41,8 +41,13 @@ public:
         SEELE_ASSERT(m_kernel_process == nullptr, "proc: init() called more than once");
         SEELE_ASSERT(!is_null(kernel_pagetable), "proc: null kernel pagetable");
 
-        Process* const kproc = new (kernel_storage)
-            Process{KERNEL_PID, AddressSpace::borrow_kernel(kernel_pagetable), "kernel", {}, {}};
+        Process* const kproc =
+            new (kernel_storage) Process{KERNEL_PID,
+                                         "kernel",
+                                         ProcessState::Alive,
+                                         AddressSpace::borrow_kernel(kernel_pagetable),
+                                         {},
+                                         {}};
 
         {
             LockGuard guard{m_lock};

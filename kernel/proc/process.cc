@@ -5,7 +5,6 @@
 #include <optional>
 #include <string_view>
 #include <utility>
-#include <string.h>
 
 #include "arch/riscv.h"
 #include "diag/console.h"
@@ -22,6 +21,17 @@ static_assert(sizeof(proc::Process) <= heap::MAX_SIZE,
               "proc::Process must fit in one kernel heap size class");
 
 namespace proc {
+
+namespace {
+
+// Truncate a process name to `uapi::PROC_NAME_MAX - 1` bytes so it always fits
+// the NUL-terminated `uapi::proc_info::name` wire field.
+[[nodiscard]] constexpr std::string_view truncate_process_name(std::string_view name) noexcept {
+    constexpr size_t max_len = uapi::PROC_NAME_MAX - 1;
+    return name.size() <= max_len ? name : std::string_view{name.data(), max_len};
+}
+
+}  // namespace
 
 AddressSpace AddressSpace::borrow_kernel(Paddr kernel_pt) noexcept {
     SEELE_ASSERT(!is_null(kernel_pt), "proc: null kernel pagetable");
@@ -67,8 +77,12 @@ ProcessHandle Process::create(vm::UniquePageTable pagetable,
     AddressSpace space = AddressSpace::own_user(std::move(pagetable));
     const Pid pid = detail::alloc_pid();
 
-    Process* const created =
-        new Process{pid, std::move(space), name, std::move(fds), std::move(vfs)};
+    Process* const created = new Process{pid,
+                                         name,
+                                         ProcessState::Created,
+                                         std::move(space),
+                                         std::move(fds),
+                                         std::move(vfs)};
 
     LOG_INFO("proc: create user process pid {} name '{}' at {}, pagetable {}",
              pid,
@@ -80,23 +94,13 @@ ProcessHandle Process::create(vm::UniquePageTable pagetable,
 }
 
 Process::Process(Pid pid,
-                 AddressSpace address_space,
                  std::string_view name,
+                 ProcessState state,
+                 AddressSpace address_space,
                  UniquePtr<FdTable> fds,
                  vfs_context vfs) noexcept :
-    m_pid(pid), m_address_space(std::move(address_space)),
-    m_ns(pid != KERNEL_PID ? std::move(vfs.ns) : RefPtr<fs::Namespace>{}),
-    m_cwd(pid != KERNEL_PID ? std::move(vfs.cwd) : RefPtr<fs::Chan>{}),
-    m_state(pid == KERNEL_PID ? ProcessState::Alive : ProcessState::Created),
-    m_fds(pid != KERNEL_PID ? std::move(fds) : UniquePtr<FdTable>{}) {
-    const size_t copy_len =
-        (name.size() < uapi::PROC_NAME_MAX - 1) ? name.size() : (uapi::PROC_NAME_MAX - 1);
-    if(copy_len > 0) {
-        memcpy(m_name, name.data(), copy_len);
-    }
-    m_name[copy_len] = '\0';
-    m_name_len = copy_len;
-}
+    m_pid(pid), m_name(truncate_process_name(name)), m_address_space(std::move(address_space)),
+    m_ns(std::move(vfs.ns)), m_cwd(std::move(vfs.cwd)), m_state(state), m_fds(std::move(fds)) {}
 
 Process::~Process() noexcept {
     SEELE_ASSERT(!m_manager_node.is_linked(), "proc: destroying still-registered process");

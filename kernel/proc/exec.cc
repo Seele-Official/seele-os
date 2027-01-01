@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "arch/riscv.h"
+#include "dev/char_registry.h"
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "fs/namespace.h"
@@ -89,14 +90,6 @@ struct stack_layout {
     return {};
 }
 
-[[nodiscard]] Result<ProcessHandle>
-    spawn_loaded_program(user_program prog, std::span<const std::string_view> argv) noexcept {
-    const Vaddr user_sp =
-        argv.empty() ? INITIAL_USER_SP : SEELE_TRY(setup_initial_stack(*prog.process, argv));
-    (void)prog.process->start(prog.entry, user_sp);
-    return std::move(prog.process);
-}
-
 }  // namespace
 
 std::string_view program_name_from_path(std::string_view path) noexcept {
@@ -107,6 +100,9 @@ std::string_view program_name_from_path(std::string_view path) noexcept {
 Result<UniquePtr<FdTable>> make_console_stdio_fds(RefPtr<fs::Namespace> ns) noexcept {
     SEELE_ASSERT(static_cast<bool>(ns),
                  "proc: make_console_stdio_fds() requires a non-null Namespace");
+    if(dev::active_char() == nullptr) {
+        return std::unexpected(uapi::err::NODEV);
+    }
     static_assert(FdTable::is_valid_fd(uapi::STDIN_FD) && FdTable::is_valid_fd(uapi::STDOUT_FD) &&
                   FdTable::is_valid_fd(uapi::STDERR_FD));
 
@@ -159,7 +155,11 @@ Result<user_program> create_user_program(std::string_view path,
     return create_user_program(*file, proc_name, std::move(fds), std::move(vfs));
 }
 
-Result<Vaddr> setup_initial_stack(Paddr user_pt, std::span<const std::string_view> argv) noexcept {
+namespace {
+
+[[nodiscard]] Result<Vaddr> setup_initial_stack(Process& proc,
+                                                std::span<const std::string_view> argv) noexcept {
+    const Paddr user_pt = proc.pagetable();
     const stack_layout layout = SEELE_TRY(plan_initial_user_stack(argv));
 
     uint64_t table[uapi::MAX_ARGC + 2]{};
@@ -186,13 +186,24 @@ Result<Vaddr> setup_initial_stack(Paddr user_pt, std::span<const std::string_vie
     return vaddr(layout.sp);
 }
 
+}  // namespace
+
+[[nodiscard]] Result<ProcessHandle>
+    spawn_user_program(user_program prog, std::span<const std::string_view> argv) noexcept {
+    const Vaddr user_sp =
+        argv.empty() ? INITIAL_USER_SP : SEELE_TRY(setup_initial_stack(*prog.process, argv));
+    (void)prog.process->start(prog.entry, user_sp);
+    return std::move(prog.process);
+}
+
 Result<ProcessHandle> spawn_user_program(fs::OpenFile& file,
                                          std::span<const std::string_view> argv,
                                          std::string_view name,
                                          UniquePtr<FdTable> fds,
                                          vfs_context vfs) noexcept {
-    user_program prog = SEELE_TRY(create_user_program(file, name, std::move(fds), std::move(vfs)));
-    return spawn_loaded_program(std::move(prog), argv);
+    return spawn_user_program(
+        SEELE_TRY(create_user_program(file, name, std::move(fds), std::move(vfs))),
+        argv);
 }
 
 Result<ProcessHandle> spawn_user_program(std::string_view path,
@@ -200,8 +211,9 @@ Result<ProcessHandle> spawn_user_program(std::string_view path,
                                          UniquePtr<FdTable> fds,
                                          vfs_context vfs,
                                          std::string_view name) noexcept {
-    user_program prog = SEELE_TRY(create_user_program(path, std::move(fds), std::move(vfs), name));
-    return spawn_loaded_program(std::move(prog), argv);
+    return spawn_user_program(
+        SEELE_TRY(create_user_program(path, std::move(fds), std::move(vfs), name)),
+        argv);
 }
 
 }  // namespace proc

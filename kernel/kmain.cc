@@ -13,7 +13,6 @@
 #include "arch/trap.h"
 #include "boot/stack.h"
 #include "cxx/runtime.h"
-#include "dev/char_registry.h"
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "drivers/registry.h"
@@ -152,18 +151,13 @@ static void kernel_init() noexcept {
     // Init then spawns and supervises `/bin/sh`; dropping the returned handle
     // runs it detached until exit.
     UniquePtr<proc::FdTable> stdio_fds;
-    if(dev::active_char() == nullptr) {
-        LOG_WARN("proc: /sbin/init has no console device; starting with empty fds");
-        stdio_fds = make_unique<proc::FdTable>();
+    auto console_fds = proc::make_console_stdio_fds();
+    if(console_fds.has_value()) {
+        stdio_fds = std::move(*console_fds);
     } else {
-        auto console_fds = proc::make_console_stdio_fds();
-        if(console_fds.has_value()) {
-            stdio_fds = std::move(*console_fds);
-        } else {
-            LOG_WARN("proc: /sbin/init console stdio failed (err={}); starting with empty fds",
-                     console_fds.error());
-            stdio_fds = make_unique<proc::FdTable>();
-        }
+        LOG_WARN("proc: /sbin/init console stdio failed (err={}); starting with empty fds",
+                 console_fds.error());
+        stdio_fds = make_unique<proc::FdTable>();
     }
     const std::string_view argv[] = {"/sbin/init"};
     auto init = proc::spawn_user_program("/sbin/init", argv, std::move(stdio_fds));
@@ -177,15 +171,14 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     // sparse or large hartids.
     memset(linker::BSS.start, 0, linker::BSS.size());
     cxx::init();
+
     hart::init(hartid);
     trap::init_hart();
 
     // Bind the firmware DTB, bring up the early console if available,
     // enumerate devices, and discover memory/hart topology.
     const platform::Info& plat = platform::init(dtb, hartid);
-    SEELE_ASSERT(cpuid() == 0, "boot: kmain entered with non-zero cpuid {}", cpuid());
 
-    enable_adue();
     timer::init(plat.has_sstc());
 
     const sbi::SpecVersion sbi_ver = sbi::base::spec_version();
@@ -210,6 +203,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     // and shared kernel-stack window) and activate it on the boot hart before
     // touching the high-half heap or stack slots.
     vm::k::init(plat.memory(), platform::devices());
+    enable_adue();
     vm::enable(vm::k::pagetable());
 
     // Initialize the process table and the single kernel-lifetime system

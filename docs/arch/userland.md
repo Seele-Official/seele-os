@@ -7,7 +7,7 @@
 非测试构建中，[kernel_init](../../kernel/kmain.cc) 经 `proc::spawn_user_program()` 启动 `/sbin/init`，启动时机见 [architecture.md](../architecture.md)。
 
 - **用户 ELF 来源**：内核镜像不内嵌用户 ELF，初始进程与后续 `spawn` 都从 rootfs 流式加载。
-- **init 的 stdio**：存在交互字符设备时，`kernel_init` 调用 `proc::make_console_stdio_fds()`，成功则 init 继承控制台 stdio。
+- **init 的 stdio**：`kernel_init` 调用 `proc::make_console_stdio_fds()`，成功则 init 继承控制台 stdio。
 - **stdio 降级**：交互字符设备缺失或 stdio 创建失败时，init 以空 `FdTable` 启动，内核记录一条警告日志。
 
 [user/init/main.cc](../../user/init/main.cc) 是 PID 1 监督进程：

@@ -1081,30 +1081,7 @@ KTEST_CASE(vfs, dup_and_dup2_syscalls) {
 }
 
 KTEST_CASE(vfs, spawn_argv_and_fd_map) {
-    // 1. Direct setup_initial_stack boundary tests (TOOBIG on argc and byte limits).
-    {
-        std::string_view too_many[uapi::MAX_ARGC + 1]{};
-        for(auto& sv: too_many) {
-            sv = "a";
-        }
-        KTEST_EXPECT_EQ(proc::setup_initial_stack(null_paddr(), too_many).error(),
-                        uapi::err::TOOBIG);
-
-        char big_arg[uapi::MAX_ARG_BYTES]{};
-        memset(big_arg, 'x', sizeof(big_arg));
-        const std::string_view big_slice{big_arg, sizeof(big_arg)};
-        KTEST_EXPECT_EQ(proc::setup_initial_stack(null_paddr(), std::span{&big_slice, 1}).error(),
-                        uapi::err::TOOBIG);
-
-        auto prog = proc::create_user_program("/bin/toolbox");
-        KTEST_ASSERT(prog.has_value());
-        KTEST_EXPECT_EQ(proc::setup_initial_stack(*prog->process, too_many).error(),
-                        uapi::err::TOOBIG);
-        KTEST_EXPECT_EQ(proc::setup_initial_stack(*prog->process, std::span{&big_slice, 1}).error(),
-                        uapi::err::TOOBIG);
-    }
-
-    // 2. U-mode sys_spawn tests: TOOBIG, BADF fd_map, toolbox ps stdout redirect + fd_map
+    // U-mode sys_spawn tests: TOOBIG, BADF fd_map, toolbox ps stdout redirect + fd_map
     //    close, and /tests/spin custom argv + stdout redirect.
     run_umode_prog("vfs_spawn", true, [](ProgBuilder& p, DataPool& d) {
         const int32_t s_toolbox = d.add_str("/bin/toolbox");
