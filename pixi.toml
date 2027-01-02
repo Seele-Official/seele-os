@@ -177,6 +177,17 @@ args = [
     { arg = "buildDir", default = "build/qemu-virt" },
 ]
 
+[feature.tools.tasks.pack-disk-if-changed]
+description = "Pack disk.img and scratch.img into buildDir only if manifest or input files changed."
+cmd = "node tools/cli.ts disk --build-dir '{{ buildDir }}' --if-changed"
+depends-on = [
+    "setup",
+    "build-napi",
+]
+args = [
+    { arg = "buildDir", default = "build/qemu-virt" },
+]
+
 [feature.tools.tasks.disk]
 description = "Build stripped user ELFs and create disk.img + scratch.img in buildDir (does not build kernel.elf)."
 depends-on = [
@@ -203,13 +214,40 @@ args = [
 
 [feature.tools.tasks.test-kernel]
 description = "Build and run in-kernel KTest suites in QEMU (default: 4 harts, all, build/qemu-virt-test)."
-cmd = "node tools/cli.ts test --build-dir '{{ buildDir }}' --harts '{{ harts }}' --filter '{{ filter }}'"
+cmd = "node tools/cli.ts test --build-dir '{{ buildDir }}' --harts '{{ harts }}' --filter '{{ filter }}' {{ extraArgs }}"
 depends-on = [
     { task = "build", environment = "default", args = ["{{ buildDir }}", "qemu-virt-test"] },
-    { task = "pack-disk", args = ["{{ buildDir }}"] },
+    { task = "pack-disk-if-changed", args = ["{{ buildDir }}"] },
 ]
 args = [
     { arg = "harts", default = "4" },
     { arg = "filter", default = "all" },
     { arg = "buildDir", default = "build/qemu-virt-test" },
+    { arg = "extraArgs", default = "" },
+]
+
+[feature.tools.tasks.test-kernel-list]
+description = "Build and list registered in-kernel KTest cases in QEMU (default: all, build/qemu-virt-test)."
+cmd = "node tools/cli.ts test --build-dir '{{ buildDir }}' --harts 1 --filter '{{ filter }}' --list"
+depends-on = [
+    { task = "build", environment = "default", args = ["{{ buildDir }}", "qemu-virt-test"] },
+    { task = "pack-disk-if-changed", args = ["{{ buildDir }}"] },
+]
+args = [
+    { arg = "filter", default = "all" },
+    { arg = "buildDir", default = "build/qemu-virt-test" },
+]
+
+[feature.tools.tasks.test-kernel-release]
+description = "Build and run in-kernel KTest suites in Release mode (default: 4 harts, all, build/qemu-virt-test-release)."
+cmd = "node tools/cli.ts test --build-dir '{{ buildDir }}' --harts '{{ harts }}' --filter '{{ filter }}' {{ extraArgs }}"
+depends-on = [
+    { task = "build", environment = "default", args = ["{{ buildDir }}", "qemu-virt-test-release"] },
+    { task = "pack-disk-if-changed", args = ["{{ buildDir }}"] },
+]
+args = [
+    { arg = "harts", default = "4" },
+    { arg = "filter", default = "all" },
+    { arg = "buildDir", default = "build/qemu-virt-test-release" },
+    { arg = "extraArgs", default = "" },
 ]

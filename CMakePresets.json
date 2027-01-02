@@ -39,6 +39,16 @@
             "cacheVariables": {
                 "SEELE_TESTS": "ON"
             }
+        },
+        {
+            "name": "qemu-virt-test-release",
+            "inherits": "qemu-virt",
+            "displayName": "QEMU virt / GCC 16 / RV64GC (In-Kernel Tests, Release)",
+            "description": "Release (-O2) kernel build with KTest runner and test suites enabled",
+            "binaryDir": "${sourceDir}/build/qemu-virt-test-release",
+            "cacheVariables": {
+                "SEELE_TESTS": "ON"
+            }
         }
     ],
     "buildPresets": [
@@ -53,6 +63,10 @@
         {
             "name": "qemu-virt-test",
             "configurePreset": "qemu-virt-test"
+        },
+        {
+            "name": "qemu-virt-test-release",
+            "configurePreset": "qemu-virt-test-release"
         }
     ]
 }

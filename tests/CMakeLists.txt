@@ -43,6 +43,7 @@ add_executable(seele_host_tests
     fs_test.cc
     gpt_test.cc
     interface_test.cc
+    ktest_core_test.cc
     list_test.cc
     path_test.cc
     pointer_tag_pair_test.cc
@@ -66,6 +67,7 @@ target_link_libraries(seele_host_tests PRIVATE
     fs
     gpt
     io
+    ktest
     uapi
     util
     GTest::gtest_main

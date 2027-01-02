@@ -135,6 +135,7 @@ target_link_libraries(kernel PRIVATE
     build_options
     util
     uapi
+    ktest
     io
     gpt
     fdt

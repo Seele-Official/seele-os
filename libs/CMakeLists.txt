@@ -1,10 +1,10 @@
 # -----------------------------------------------------------------------------
-# Shared libraries (`util`, `uapi`, `libc`, `io`, `gpt`, `fdt`, `fs`)
+# Shared libraries (`util`, `uapi`, `ktest`, `libc`, `io`, `gpt`, `fdt`, `fs`)
 #
 # Headers live directly under `libs/<name>/` (e.g. `libs/util/result.h`), so
 # `${CMAKE_CURRENT_SOURCE_DIR}` is exposed as the include root for `#include
-# "util/..."`, `"uapi/..."`, `"io/..."`, `"gpt/..."`, `"fdt/..."`, and
-# `"fs/..."`. `libc` is freestanding only and exposes
+# "util/..."`, `"uapi/..."`, `"ktest/..."`, `"io/..."`, `"gpt/..."`, `"fdt/..."`,
+# and `"fs/..."`. `libc` is freestanding only and exposes
 # `${CMAKE_CURRENT_SOURCE_DIR}/libc` for `<string.h>`.
 # -----------------------------------------------------------------------------
 
@@ -14,6 +14,10 @@ target_include_directories(util INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_library(uapi INTERFACE)
 target_include_directories(uapi INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(uapi INTERFACE util)
+
+add_library(ktest INTERFACE)
+target_include_directories(ktest INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ktest INTERFACE uapi util)
 
 if(TARGET freestanding_options)
     add_library(libc STATIC libc/string.cc)

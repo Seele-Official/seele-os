@@ -176,6 +176,19 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
 // in `vm::k::init()`.
 [[nodiscard]] const map_stats& direct_map_stats() noexcept;
 
+// Runtime counters for dynamic kernel mappings and live guarded kernel stacks.
+struct runtime_stats {
+    // Physical 4 KiB pages permanently mapped into shared kernel subtrees after
+    // `vm::k::init()` via `vm::k::map()` and fresh `alloc_stack()` slots,
+    // including intermediate kernel page tables allocated for those mappings.
+    size_t permanent_pages = 0;
+    // Number of guarded kernel stacks currently checked out (not in free list).
+    size_t live_kstacks = 0;
+};
+
+// Capture current permanent kernel page growth and live kernel-stack count.
+[[nodiscard]] runtime_stats stats() noexcept;
+
 struct StackDeleter {
     // Returns a mapped slot base to the free list without unmapping its pages
     // (preserving guard pages and avoiding cross-hart TLB shootdowns).

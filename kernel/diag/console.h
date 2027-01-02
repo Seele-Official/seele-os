@@ -80,6 +80,13 @@ constexpr uint8_t MIN_LOG_LEVEL = static_cast<uint8_t>(SEELE_LOG_LEVEL);
     return static_cast<uint8_t>(level) >= min_level;
 }
 
+// Runtime log level threshold (defaults to `MIN_LOG_LEVEL`, clamped to
+// `[MIN_LOG_LEVEL, LOG_LEVEL_OFF]`). Levels below `MIN_LOG_LEVEL` remain
+// compiled out by `LOG_*`; raising the runtime threshold suppresses noisier
+// logs (e.g. during KTest runs) without rebuilding.
+void set_min_level(uint8_t level) noexcept;
+[[nodiscard]] uint8_t min_level() noexcept;
+
 // Strip leading path components ("kernel/kmain.cc" -> "kmain.cc").
 [[nodiscard]] constexpr std::string_view file_basename(PathView file) noexcept {
     return file.filename();

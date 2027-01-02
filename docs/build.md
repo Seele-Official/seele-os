@@ -43,6 +43,11 @@ pixi run build-napi                                # 构建 Node-API 文件系�
 pixi run test-tools                                # Node.js 工具链单测（tools/test/*.test.ts）
 pixi run test-kernel                               # 4 hart QEMU 内核自检 KTest（build/qemu-virt-test/）
 pixi run test-kernel 1 mm                          # 1 hart 仅运行 mm 套件
+pixi run test-kernel 4 'mm.*,buddy.*,-*death*'     # 支持 glob、逗号多选、@tag 与排除过滤
+pixi run test-kernel 4 all build/qemu-virt-test '--verbose --fail-fast' # 第 4 参数透传 CLI 选项
+pixi run test-kernel-list                          # 列出所有已注册 KTest 套件与用例
+pixi run test-kernel-list '@smp'                   # 按过滤表达式列出匹配的 KTest 用例
+pixi run test-kernel-release                       # 4 hart Release（-O2）内核自检 KTest
 pixi run clean [buildDir]                          # 递归删除构建目录（默认 build）
 ```
 
@@ -57,8 +62,9 @@ pixi run clean [buildDir]                          # 递归删除构建目录（
 
 - **`disk.img`**：由 [tools/disk.json](../tools/disk.json) 生成的 64 MiB GPT + FAT32 rootfs 镜像，目录布局见 [userland.md](arch/userland.md)。
 - **`scratch.img`**：1 MiB 原始测试盘，LBA 0 带标记。
-- **挂载关系**：`qemu` 仅挂载 `disk.img`（`blk0`），`test-kernel` 额外挂载 `scratch.img`（`blk1`）。
-- **覆盖副作用**：`disk`、`pack-disk`、`qemu` 与 `test-kernel` 均会覆盖 `<buildDir>/disk.img` 与 `<buildDir>/scratch.img`。
+- **挂载关系**：`qemu` 仅挂载 `disk.img`（`blk0`），`test-kernel` 额外挂载 `scratch.img`（`blk1`）并启用 QEMU `snapshot=on` 写时复制，避免测试原地写脏镜像。
+- **覆盖副作用**：`disk`、`pack-disk` 与 `qemu` 会重写 `<buildDir>/disk.img` 与 `<buildDir>/scratch.img`。
+- **增量打包缓存**：`test-kernel*` 通过 `pack-disk-if-changed` 校验 `<buildDir>/.disk.stamp`，覆盖磁盘清单、输入文件与目录、核心打包脚本及 `build/fs-napi/seele_fs_napi.node`，仅在缓存失效时重建镜像。
 
 ### QEMU 运行与退出
 
@@ -97,11 +103,14 @@ pixi run build build/custom
     - 运行前先以 `fs-napi` preset 构建 `build/fs-napi/seele_fs_napi.node`。
     - 该插件以 `-O2` 构建且不开启 ASan/UBSan，以便未插桩的 `node` 直接 `dlopen`。共享文件系统实现已由 `test-host` 在 ASan/UBSan 下覆盖。
     - 插件只链接 `fs` 及其 `io`/`uapi`/`util` 等依赖，不引入内核代码。
-- **内核态自检（`test-kernel`）**：编译并在 QEMU 中运行 [kernel/test/](../kernel/test/) 下的 `KTEST_*` 用例（[ktest.h](../kernel/test/ktest.h)）。
-    - 使用 `qemu-virt-test` preset，即 Debug + `SEELE_TESTS=ON` + `SEELE_UBSAN=ON`，默认目录为 `build/qemu-virt-test/`。
-    - 支持通过 `KTEST_EXPECT_PANIC` 捕获预期 panic（[expect_panic.h](../kernel/test/expect_panic.h)）。
-    - 经 `/chosen/bootargs` 传入 `test=<suite>[.<name>]` 或 `test=all` 过滤用例。
-    - 运行完毕由 `sifive_test` 返回退出码 `0`/`1`。[tools/cli.ts](../tools/cli.ts) 默认附带 30 s 看门狗，超时退出码为 `124`。
+- **内核态自检（`test-kernel` / `test-kernel-release`）**：编译并在 QEMU 中运行 [kernel/test/](../kernel/test/) 下经 C++26 反射注册的 `KTEST_SUITE` 套件（内核无关核心位于 [libs/ktest/](../libs/ktest/)，由 `test-host` 覆盖单测）。
+    - Debug 自检使用 `qemu-virt-test` preset（Debug + `SEELE_TESTS=ON` + `SEELE_UBSAN=ON`，目录 `build/qemu-virt-test/`），Release 自检使用 `qemu-virt-test-release` preset（`-O2` + `SEELE_TESTS=ON`，目录 `build/qemu-virt-test-release/`）。
+    - 支持通过 `KTEST_EXPECT_PANIC` / `KTEST_ASSERT_PANIC` 捕获预期 panic（[expect_panic.h](../kernel/test/expect_panic.h)），并在每个用例后自动校验锁深度、中断状态以及物理页/堆/内核栈/进程/线程泄漏。
+    - 经 `/chosen/bootargs` 传入 `test=<expr>`（支持 glob、逗号多选、`@tag`/`@smp`/`@single` 与 `-` 排除）、`test_list=1`、`test_verbose=1` 与 `test_fail_fast=1`。
+    - 测试期默认将运行期内核日志阈值提升至 `WARN` 并折叠 OpenSBI 横幅（失败或超时时自动回放完整启动日志，传 `--verbose` 可直出原始串口流）。
+    - 运行完毕由 `sifive_test` 返回退出码 `0`/`1`，超时退出码为 `124`。
+    - [tools/cli.ts](../tools/cli.ts) 维护总超时看门狗（默认 60 s）、单用例墙钟看门狗及静默看门狗（均默认 15 s），并在解析 `[ RUN  ] <suite>.<name> (timeout=<N> ms)` 时按 `ktest::timeout_ms` 同步调整单用例墙钟与静默上限。
+    - `test-kernel` 与 `test-kernel-release` 接受第 4 个可选参数 `extraArgs`，用于向 [tools/cli.ts](../tools/cli.ts) 透传 `--verbose`、`--fail-fast`、`--timeout` 与 `--case-timeout` 等选项。
 
 ## Freestanding ABI 与构建流水线
 

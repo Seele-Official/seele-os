@@ -65,6 +65,9 @@ struct freelist {
     // mapped page.
     uint64_t carved_bytes = 0;
 
+    // Number of objects currently checked out of this size class.
+    std::size_t live_objects = 0;
+
     // Serializes this class only. Allocating another class -- or another hart
     // allocating the same class -- is unaffected.
     Spinlock lock{};
@@ -176,6 +179,7 @@ void* alloc(std::size_t size, std::size_t align) noexcept {
     }
     free_node* node = list.free_list;
     list.free_list = node->next;
+    ++list.live_objects;
     return node;
 }
 
@@ -217,6 +221,18 @@ void free(void* pointer) noexcept {
     free_node* node = reinterpret_cast<free_node*>(pointer);
     node->next = list.free_list;
     list.free_list = node;
+    SEELE_ASSERT(list.live_objects > 0, "heap: free({}) underflowed class {}", address, index);
+    --list.live_objects;
+}
+
+heap_stats stats() noexcept {
+    heap_stats total{};
+    for(freelist& list: g_lists) {
+        LockGuard guard{list.lock};
+        total.live_objects += list.live_objects;
+        total.mapped_pages += static_cast<std::size_t>(list.mapped_bytes / riscv::PGSIZE);
+    }
+    return total;
 }
 
 }  // namespace heap

@@ -36,7 +36,7 @@ Jump directly to the authoritative source headers and cross-module docs instead 
 | Threads, processes & locks   | `kernel/proc/`, `kernel/sched/`, `kernel/concurrency/`, `kernel/syscall/`, `kernel/arch/trap.*`, `kernel/arch/tvec.S`, `libs/uapi/` | [docs/arch/proc-sched.md](docs/arch/proc-sched.md) |
 | VFS, MemFs, DevFs & FatFs    | `libs/fs/`, `kernel/fs/`                                                                                                            | [docs/arch/fs.md](docs/arch/fs.md)                 |
 | Logging, panic, backtrace    | `kernel/diag/`, `libs/util/format.*`                                                                                                | [docs/build.md](docs/build.md)                     |
-| Tests                        | `kernel/test/`, `tests/`, `tools/test/`                                                                                             | [docs/build.md](docs/build.md)                     |
+| Tests                        | `libs/ktest/`, `kernel/test/`, `tests/`, `tools/test/`                                                                              | [docs/build.md](docs/build.md)                     |
 | Userland (init, sh, toolbox) | `user/init/`, `user/sh/`, `user/toolbox/`, `user/tests/`, `tools/disk.json`                                                         | [docs/arch/userland.md](docs/arch/userland.md)     |
 | Runtime, ABI & build tools   | `libs/libc/`, `kernel/cxx/`, `user/crt/`, `CMakeLists.txt`, `cmake/`, `tools/`, `pixi.toml`                                         | [docs/build.md](docs/build.md)                     |
 
@@ -65,7 +65,7 @@ Authoritative rules live in [docs/build.md](docs/build.md).
 ### Dependency Direction
 
 - **FDT below drivers.** Keep `libs/fdt/` and `platform/` strictly below `drivers/`, with no reverse includes.
-- **Kernel-free libraries.** Keep `libs/io/`, `libs/gpt/`, `libs/fdt/`, and `libs/fs/` free of kernel headers.
+- **Kernel-free libraries.** Keep `libs/io/`, `libs/gpt/`, `libs/fdt/`, `libs/fs/`, and `libs/ktest/` free of kernel headers.
 - **Host tests.** `tests/` depends only on `libs/`.
 - **FS mutex backend.** `libs/fs/` gets its mutex backend via `SEELE_FS_MUTEX_TARGET`: `kernel_fs_mutex` in `kernel/fs/backend/` for the kernel, `fs_mutex_host` in `libs/fs/host/` for host builds.
 
@@ -93,24 +93,27 @@ All commands run from the repository root via Pixi. [pixi.toml](pixi.toml) is ca
 - **No hardcoded env paths.** Do not hardcode `.pixi/envs/.../bin` paths or install duplicate dependencies.
 - **Tasks first.** Prefer a Pixi task, otherwise use the direct tool fallback below.
 
-| Goal                         | Command                               | Arguments (defaults)                                          | Notes                             |
-| ---------------------------- | ------------------------------------- | ------------------------------------------------------------- | --------------------------------- |
-| Install default / all envs   | `pixi install` / `pixi install --all` | —                                                             | `--all` adds `host` and `tools`   |
-| Install Node/TS script deps  | `pixi run setup`                      | —                                                             | Runs `pnpm --dir tools install`   |
-| Configure CMake              | `pixi run configure`                  | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Skips if cache exists             |
-| Build OS targets             | `pixi run build`                      | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Runs `configure`                  |
-| Build user ELFs only         | `pixi run build-user`                 | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Builds `user_bins`                |
-| Run all tests                | `pixi run test`                       | —                                                             | Runs the three suites below       |
-| Run host unit tests          | `pixi run test-host`                  | `[filter] [buildDir]` (`* build/host-tests`)                  | GoogleTest + ASan/UBSan           |
-| Type-check TS tooling        | `pixi run tsc`                        | —                                                             | Uses `tools/tsconfig.json`        |
-| Build N-API fs addon         | `pixi run build-napi`                 | —                                                             | Writes `build/fs-napi/`           |
-| Run TS tooling tests         | `pixi run test-tools`                 | —                                                             | Runs `build-napi` first           |
-| Run in-kernel KTest in QEMU  | `pixi run test-kernel`                | `[harts] [filter] [buildDir]` (`4 all build/qemu-virt-test`)  | Auto-builds                       |
-| Run formatting & pre-commit  | `pixi run format`                     | —                                                             | Tracked files only                |
-| Boot QEMU                    | `pixi run qemu`                       | `[harts] [buildDir] [preset]` (`1 build/qemu-virt qemu-virt`) | Auto-builds                       |
-| Build user ELFs & pack disks | `pixi run disk`                       | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)           | Writes disk images                |
-| Pack disks from built ELFs   | `pixi run pack-disk`                  | `[buildDir]` (`build/qemu-virt`)                              | Skips OS build                    |
-| Remove a build directory     | `pixi run clean`                      | `[buildDir]` (`build`)                                        | Never pass repo root or user dirs |
+| Goal                          | Command                               | Arguments (defaults)                                                                | Notes                              |
+| ----------------------------- | ------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------- |
+| Install default / all envs    | `pixi install` / `pixi install --all` | —                                                                                   | `--all` adds `host` and `tools`    |
+| Install Node/TS script deps   | `pixi run setup`                      | —                                                                                   | Runs `pnpm --dir tools install`    |
+| Configure CMake               | `pixi run configure`                  | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)                                 | Skips if cache exists              |
+| Build OS targets              | `pixi run build`                      | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)                                 | Runs `configure`                   |
+| Build user ELFs only          | `pixi run build-user`                 | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)                                 | Builds `user_bins`                 |
+| Run all tests                 | `pixi run test`                       | —                                                                                   | Runs the three suites below        |
+| Run host unit tests           | `pixi run test-host`                  | `[filter] [buildDir]` (`* build/host-tests`)                                        | GoogleTest + ASan/UBSan            |
+| Type-check TS tooling         | `pixi run tsc`                        | —                                                                                   | Uses `tools/tsconfig.json`         |
+| Build N-API fs addon          | `pixi run build-napi`                 | —                                                                                   | Writes `build/fs-napi/`            |
+| Run TS tooling tests          | `pixi run test-tools`                 | —                                                                                   | Runs `build-napi` first            |
+| Run in-kernel KTest (Debug)   | `pixi run test-kernel`                | `[harts] [filter] [buildDir] [extraArgs]` (`4 all build/qemu-virt-test ""`)         | Auto-builds and uses `snapshot=on` |
+| List registered KTest cases   | `pixi run test-kernel-list`           | `[filter] [buildDir]` (`all build/qemu-virt-test`)                                  | Lists matching cases and exits 0   |
+| Run in-kernel KTest (Rel -O2) | `pixi run test-kernel-release`        | `[harts] [filter] [buildDir] [extraArgs]` (`4 all build/qemu-virt-test-release ""`) | Release `-O2` KTest                |
+| Run formatting & pre-commit   | `pixi run format`                     | —                                                                                   | Tracked files only                 |
+| Boot QEMU                     | `pixi run qemu`                       | `[harts] [buildDir] [preset]` (`1 build/qemu-virt qemu-virt`)                       | Auto-builds                        |
+| Build user ELFs & pack disks  | `pixi run disk`                       | `[buildDir] [preset]` (`build/qemu-virt qemu-virt`)                                 | Writes disk images                 |
+| Pack disks from built ELFs    | `pixi run pack-disk`                  | `[buildDir]` (`build/qemu-virt`)                                                    | Skips OS build                     |
+| Pack disks if inputs changed  | `pixi run pack-disk-if-changed`       | `[buildDir]` (`build/qemu-virt`)                                                    | Skips mkfs when stamp matches      |
+| Remove a build directory      | `pixi run clean`                      | `[buildDir]` (`build`)                                                              | Never pass repo root or user dirs  |
 
 - **Debug preset.** Use `qemu-virt-debug` directly for Debug builds:
 
@@ -125,8 +128,8 @@ All commands run from the repository root via Pixi. [pixi.toml](pixi.toml) is ca
     pixi run build build/custom
     ```
 
-- **Task dependencies.** `qemu` and `test-kernel` already run `build` and `pack-disk`, `disk` runs `build-user` and `pack-disk`, and `test-host` configures and builds `build/host-tests`.
-- **Disk image overwrites.** `pack-disk`, `disk`, `qemu`, and `test-kernel` overwrite `<buildDir>/disk.img` and `<buildDir>/scratch.img`.
+- **Task dependencies.** `qemu` runs `build` and `pack-disk`, `test-kernel*` runs `build` and `pack-disk-if-changed`, `disk` runs `build-user` and `pack-disk`, and `test-host` configures and builds `build/host-tests`.
+- **Disk image overwrites.** `pack-disk`, `disk`, and `qemu` overwrite `<buildDir>/disk.img` and `<buildDir>/scratch.img`. `test-kernel*` mounts both images with QEMU `snapshot=on` and only repacks when inputs change.
 - **Configure cache.** `configure` skips when `CMakeCache.txt` exists, so passing a different preset to an already-configured directory is ignored.
 - **Toolchain boundary.** `toolchain/` is a separate repo (`seele-toolchain`). Do not edit it, upgrade dependencies, or rewrite lockfiles for normal kernel work.
 - **Environment issues.** Diagnose them via [docs/build.md](docs/build.md) and report missing prerequisites honestly.

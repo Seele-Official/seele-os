@@ -290,6 +290,12 @@ struct stack_free_node {
 Spinlock g_stack_lock{};
 stack_free_node* g_stack_free_list = nullptr;
 uint64_t g_stack_next_slot = 0;
+size_t g_live_kstacks = 0;
+
+// Physical 4 KiB pages permanently consumed after `vm::k::init()` by runtime
+// `vm::k::map()` and fresh `alloc_stack()` mappings (including intermediate
+// kernel page tables). Guarded by `g_kernel_pt_lock`.
+size_t g_permanent_pages = 0;
 
 // Link a fresh, zeroed level-1 table into root entry `index`, with V only so
 // walk sees a table pointer rather than a leaf. Called during init() before
@@ -390,6 +396,8 @@ void init(const platform::MemoryMap& memory, std::span<const platform::Device> d
     g_direct_map_stats = {};
     g_stack_free_list = nullptr;
     g_stack_next_slot = 0;
+    g_live_kstacks = 0;
+    g_permanent_pages = 0;
 
     // Keep physical page 0 unmapped so kernel null dereferences fault even if
     // firmware places RAM or MMIO at address 0 while PAGE_OFFSET == 0.
@@ -567,6 +575,19 @@ const map_stats& direct_map_stats() noexcept {
     return g_direct_map_stats;
 }
 
+runtime_stats stats() noexcept {
+    runtime_stats out{};
+    {
+        LockGuard stack_guard{g_stack_lock};
+        out.live_kstacks = g_live_kstacks;
+    }
+    {
+        LockGuard pt_guard{g_kernel_pt_lock};
+        out.permanent_pages = g_permanent_pages;
+    }
+    return out;
+}
+
 UniqueStack alloc_stack() noexcept {
     SEELE_ASSERT(g_kernel_pagetable != nullptr, "vm::k::alloc_stack() before init()");
 
@@ -574,6 +595,7 @@ UniqueStack alloc_stack() noexcept {
     if(g_stack_free_list != nullptr) {
         stack_free_node* const node = g_stack_free_list;
         g_stack_free_list = node->next;
+        ++g_live_kstacks;
         return UniqueStack{vaddr(node)};
     }
 
@@ -611,6 +633,7 @@ UniqueStack alloc_stack() noexcept {
     const Vaddr base = stack_slot_base(g_stack_next_slot);
     {
         LockGuard pt_guard{g_kernel_pt_lock};
+        detail::map_stats ms{};
         uint64_t offset = 0;
         for(size_t i = 0; i < block_count; ++i) {
             const uint64_t blk_size = blocks[i].size();
@@ -621,16 +644,20 @@ UniqueStack alloc_stack() noexcept {
                                                   blocks[i].get(),
                                                   blk_size,
                                                   PTE_KERNEL_RW,
-                                                  max_level)) {
+                                                  max_level,
+                                                  &ms)) {
                 SEELE_PANIC("vm::k::alloc_stack: out of memory mapping kernel stack page tables");
             }
             (void)blocks[i].release();
             offset += blk_size;
+            g_permanent_pages += static_cast<size_t>(blk_size / riscv::PGSIZE);
         }
+        g_permanent_pages += ms.tables_allocated;
         flush_local_tlb(base, STACK_SIZE, riscv::PGSIZE);
     }
 
     ++g_stack_next_slot;
+    ++g_live_kstacks;
     return UniqueStack{base};
 }
 
@@ -656,6 +683,8 @@ void StackDeleter::operator() (Vaddr base) const noexcept {
     auto* const node = to_pointer<stack_free_node>(base);
     node->next = g_stack_free_list;
     g_stack_free_list = node;
+    SEELE_ASSERT(g_live_kstacks > 0, "vm::k::free_stack({}): live kstack underflow", base);
+    --g_live_kstacks;
 }
 
 void map(Vaddr va, phymem::UniquePage block) noexcept {
@@ -679,15 +708,18 @@ void map(Vaddr va, phymem::UniquePage block) noexcept {
             : riscv::PGSIZE;
 
     LockGuard guard{g_kernel_pt_lock};
+    detail::map_stats ms{};
     if(!detail::map_range<KernelTableOps>(g_kernel_pagetable,
                                           va,
                                           pa,
                                           size,
                                           PTE_KERNEL_RW,
-                                          max_level)) {
+                                          max_level,
+                                          &ms)) {
         SEELE_PANIC("vm::k::map: out of memory mapping kernel page tables");
     }
     (void)block.release();
+    g_permanent_pages += static_cast<size_t>(size / riscv::PGSIZE) + ms.tables_allocated;
     flush_local_tlb(va, size, leaf_step);
 }
 

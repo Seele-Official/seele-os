@@ -61,9 +61,9 @@ SECTIONS {
     __rodata_start = .;
     *(.rodata .rodata.*) *(.srodata .srodata.*)
     . = ALIGN(16);
-    __ktest_start = .;
-    KEEP(*(.ktest_cases))
-    __ktest_end = .;
+    __ktest_suites_start = .;
+    KEEP(*(.ktest_suites))
+    __ktest_suites_end = .;
     __rodata_end = .;
   } :rodata
 

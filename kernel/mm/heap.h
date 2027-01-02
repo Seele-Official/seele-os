@@ -207,4 +207,14 @@ static_assert(DEFAULT_ALIGN == alignof(std::max_align_t),
 // its class, or in an unmapped page. Double frees are not detected.
 void free(void* pointer) noexcept;
 
+// Aggregate allocation and arena-mapping counts across all size classes.
+struct heap_stats {
+    std::size_t live_objects = 0;
+    std::size_t mapped_pages = 0;
+};
+
+// Capture live object count and mapped arena pages across all size classes.
+// Acquires each class lock in turn (no cross-class lock nesting).
+[[nodiscard]] heap_stats stats() noexcept;
+
 }  // namespace heap

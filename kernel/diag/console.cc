@@ -23,6 +23,10 @@ Spinlock g_lock{};
 // clutter or contend with the panicking hart's emergency output.
 std::atomic<bool> g_panicking{false};
 
+// Runtime minimum log level threshold checked in `console::vlog()`. Clamped to
+// `[console::MIN_LOG_LEVEL, console::LOG_LEVEL_OFF]`.
+std::atomic<uint8_t> g_runtime_min_level{console::MIN_LOG_LEVEL};
+
 // One staging chunk. Output is formatted into this buffer and handed to the
 // sink in one call; the console lock is held across the whole line, so a line
 // longer than the chunk stays contiguous. 64 bytes keeps the staging buffer
@@ -180,11 +184,25 @@ void vprintln_emergency(std::string_view fmt, format_args args) noexcept {
     vprint_common(fmt, args, true, std::nullopt, out);
 }
 
+void set_min_level(uint8_t level) noexcept {
+    if(level < MIN_LOG_LEVEL) {
+        level = MIN_LOG_LEVEL;
+    } else if(level > LOG_LEVEL_OFF) {
+        level = LOG_LEVEL_OFF;
+    }
+    g_runtime_min_level.store(level, std::memory_order_relaxed);
+}
+
+uint8_t min_level() noexcept {
+    return g_runtime_min_level.load(std::memory_order_relaxed);
+}
+
 void vlog(Level level,
           std::source_location source,
           std::string_view fmt,
           format_args args) noexcept {
-    if(!level_enabled(level)) {
+    if(!level_enabled(level) ||
+       static_cast<uint8_t>(level) < g_runtime_min_level.load(std::memory_order_relaxed)) {
         return;
     }
     vprint_impl(fmt, args, true, log_line{level, source});

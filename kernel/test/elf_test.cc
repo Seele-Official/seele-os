@@ -93,165 +93,169 @@ SyntheticElf make_valid_elf() noexcept {
     return img;
 }
 
-KTEST_CASE(elf, valid_image_parses_segments) {
-    const SyntheticElf img = make_valid_elf();
-    elf::image_info info{};
+struct[[= ktest::suite{"elf"}]] ElfSuite {
+    [[= ktest::test]] static void valid_image_parses_segments() {
+        const SyntheticElf img = make_valid_elf();
+        elf::image_info info{};
 
-    KTEST_ASSERT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info), elf::Error::Ok);
-    KTEST_EXPECT_EQ(info.entry, TEST_MIN_VA + 0x10000);
-    KTEST_ASSERT_EQ(info.segment_count, size_t{3});
+        KTEST_ASSERT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info), elf::Error::Ok);
+        KTEST_EXPECT_EQ(info.entry, TEST_MIN_VA + 0x10000);
+        KTEST_ASSERT_EQ(info.segment_count, 3);
 
-    KTEST_EXPECT_EQ(info.segments[0].page_begin, TEST_MIN_VA + 0x10000);
-    KTEST_EXPECT_EQ(info.segments[0].page_end, TEST_MIN_VA + 0x11000);
-    KTEST_EXPECT_EQ(info.segments[0].flags, elf::PF_R | elf::PF_X);
+        KTEST_EXPECT_EQ(info.segments[0].page_begin, TEST_MIN_VA + 0x10000);
+        KTEST_EXPECT_EQ(info.segments[0].page_end, TEST_MIN_VA + 0x11000);
+        KTEST_EXPECT_EQ(info.segments[0].flags, elf::PF_R | elf::PF_X);
 
-    KTEST_EXPECT_EQ(info.segments[1].page_begin, TEST_MIN_VA + 0x11000);
-    KTEST_EXPECT_EQ(info.segments[1].page_end, TEST_MIN_VA + 0x12000);
-    KTEST_EXPECT_EQ(info.segments[1].flags, elf::PF_R);
+        KTEST_EXPECT_EQ(info.segments[1].page_begin, TEST_MIN_VA + 0x11000);
+        KTEST_EXPECT_EQ(info.segments[1].page_end, TEST_MIN_VA + 0x12000);
+        KTEST_EXPECT_EQ(info.segments[1].flags, elf::PF_R);
 
-    // memsz 0x2500 rounds up to 3 pages (0x3000)
-    KTEST_EXPECT_EQ(info.segments[2].page_begin, TEST_MIN_VA + 0x12000);
-    KTEST_EXPECT_EQ(info.segments[2].page_end, TEST_MIN_VA + 0x15000);
-    KTEST_EXPECT_EQ(info.segments[2].filesz, uint64_t{0x80});
-    KTEST_EXPECT_EQ(info.segments[2].memsz, uint64_t{0x2500});
-}
-
-KTEST_CASE(elf, rejects_malformed_headers) {
-    elf::image_info info{};
-
-    // Truncated buffer
-    std::byte tiny[16]{};
-    KTEST_EXPECT_EQ(elf::validate(tiny, TEST_MIN_VA, TEST_MAX_VA, info), elf::Error::Truncated);
-
-    // Bad magic
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_ident[0] = 0;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadMagic);
+        // memsz 0x2500 rounds up to 3 pages (0x3000)
+        KTEST_EXPECT_EQ(info.segments[2].page_begin, TEST_MIN_VA + 0x12000);
+        KTEST_EXPECT_EQ(info.segments[2].page_end, TEST_MIN_VA + 0x15000);
+        KTEST_EXPECT_EQ(info.segments[2].filesz, 0x80);
+        KTEST_EXPECT_EQ(info.segments[2].memsz, 0x2500);
     }
 
-    // Wrong ELF class (32-bit)
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_ident[4] = 1;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadClass);
+    [[= ktest::test]] static void rejects_malformed_headers() {
+        elf::image_info info{};
+
+        // Truncated buffer
+        std::byte tiny[16]{};
+        KTEST_EXPECT_EQ(elf::validate(tiny, TEST_MIN_VA, TEST_MAX_VA, info), elf::Error::Truncated);
+
+        // Bad magic
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_ident[0] = 0;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadMagic);
+        }
+
+        // Wrong ELF class (32-bit)
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_ident[4] = 1;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadClass);
+        }
+
+        // Big-endian
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_ident[5] = 2;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadEndian);
+        }
+
+        // Wrong ELF type (ET_DYN instead of ET_EXEC)
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_type = 3;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadType);
+        }
+
+        // Wrong machine (x86_64)
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_machine = 62;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadMachine);
+        }
+
+        // Program header table out of bounds / overflowing
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_phoff = img.size - 8;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadPhdrTable);
+        }
     }
 
-    // Big-endian
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_ident[5] = 2;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadEndian);
-    }
+    [[= ktest::test]] static void enforces_wx_and_bounds_and_no_overlap() {
+        elf::image_info info{};
 
-    // Wrong ELF type (ET_DYN instead of ET_EXEC)
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_type = 3;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadType);
-    }
+        // W+X violation
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(0).p_flags = elf::PF_R | elf::PF_W | elf::PF_X;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentFlags);
+        }
 
-    // Wrong machine (x86_64)
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_machine = 62;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadMachine);
-    }
+        // W without R violation
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(2).p_flags = elf::PF_W;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentFlags);
+        }
 
-    // Program header table out of bounds / overflowing
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_phoff = img.size - 8;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadPhdrTable);
-    }
-}
+        // Segment mapped below USER_BASE (into kernel direct map)
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(2).p_vaddr = 0x8000'0000ull;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentBounds);
+        }
 
-KTEST_CASE(elf, enforces_wx_and_bounds_and_no_overlap) {
-    elf::image_info info{};
+        // Segment colliding with user stack guard region (>= TEST_MAX_VA)
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(2).p_vaddr = to_uint64(TEST_MAX_VA) - 0x1000;
+            img.phdr(2).p_memsz = 0x2000;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentBounds);
+        }
 
-    // W+X violation
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(0).p_flags = elf::PF_R | elf::PF_W | elf::PF_X;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentFlags);
-    }
+        // filesz > memsz
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(1).p_filesz = 0x200;
+            img.phdr(1).p_memsz = 0x100;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentBounds);
+        }
 
-    // W without R violation
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(2).p_flags = elf::PF_W;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentFlags);
-    }
+        // File range past end of image
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(1).p_offset = img.size - 0x10;
+            img.phdr(1).p_filesz = 0x20;
+            img.phdr(1).p_memsz = 0x20;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadSegmentBounds);
+        }
 
-    // Segment mapped below USER_BASE (into kernel direct map)
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(2).p_vaddr = 0x8000'0000ull;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentBounds);
-    }
+        // Overlapping page ranges between two PT_LOAD segments
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(1).p_vaddr = img.phdr(0).p_vaddr + 0x800;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::SegmentOverlap);
+        }
 
-    // Segment colliding with user stack guard region (>= TEST_MAX_VA)
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(2).p_vaddr = to_uint64(TEST_MAX_VA) - 0x1000;
-        img.phdr(2).p_memsz = 0x2000;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentBounds);
-    }
+        // Entry point inside non-executable segment
+        {
+            SyntheticElf img = make_valid_elf();
+            img.ehdr().e_entry = img.phdr(1).p_vaddr;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::BadEntry);
+        }
 
-    // filesz > memsz
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(1).p_filesz = 0x200;
-        img.phdr(1).p_memsz = 0x100;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentBounds);
+        // No PT_LOAD segments
+        {
+            SyntheticElf img = make_valid_elf();
+            img.phdr(0).p_type = 0;
+            img.phdr(1).p_type = 0;
+            img.phdr(2).p_type = 0;
+            KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
+                            elf::Error::NoLoadSegments);
+        }
     }
+};
 
-    // File range past end of image
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(1).p_offset = img.size - 0x10;
-        img.phdr(1).p_filesz = 0x20;
-        img.phdr(1).p_memsz = 0x20;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadSegmentBounds);
-    }
-
-    // Overlapping page ranges between two PT_LOAD segments
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(1).p_vaddr = img.phdr(0).p_vaddr + 0x800;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::SegmentOverlap);
-    }
-
-    // Entry point inside non-executable segment
-    {
-        SyntheticElf img = make_valid_elf();
-        img.ehdr().e_entry = img.phdr(1).p_vaddr;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::BadEntry);
-    }
-
-    // No PT_LOAD segments
-    {
-        SyntheticElf img = make_valid_elf();
-        img.phdr(0).p_type = 0;
-        img.phdr(1).p_type = 0;
-        img.phdr(2).p_type = 0;
-        KTEST_EXPECT_EQ(elf::validate(img.span(), TEST_MIN_VA, TEST_MAX_VA, info),
-                        elf::Error::NoLoadSegments);
-    }
-}
+KTEST_SUITE(ElfSuite);
 
 }  // namespace
