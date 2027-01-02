@@ -1,5 +1,6 @@
 #include <cstddef>
 #include <cstring>
+#include <span>
 #include <string_view>
 
 #include "util/fixed_string.h"
@@ -25,6 +26,16 @@ constexpr bool constexpr_roundtrip() noexcept {
     s.truncate(2);
     s.pop_back();
     if(s != "h" || s.data()[1] != '\0') {
+        return false;
+    }
+    if(!s.resize_and_overwrite(4, [](std::span<char> dst) constexpr noexcept -> std::size_t {
+           dst[0] = 'o';
+           dst[1] = 'k';
+           return 2;
+       })) {
+        return false;
+    }
+    if(s != "ok" || s.c_str()[2] != '\0') {
         return false;
     }
     s.clear();
@@ -106,6 +117,36 @@ TEST(FixedStringTest, PopTruncateAndClearMaintainNul) {
     EXPECT_TRUE(s.empty());
     EXPECT_EQ(s.size(), std::size_t{0});
     EXPECT_EQ(s.c_str()[0], '\0');
+}
+
+TEST(FixedStringTest, ResizeAndOverwrite) {
+    FixedString<6> s{"init"};
+
+    EXPECT_TRUE(s.resize_and_overwrite(5, [](std::span<char> dst) noexcept -> std::size_t {
+        EXPECT_EQ(dst.size(), std::size_t{5});
+        std::memcpy(dst.data(), "hello", 5);
+        return 5;
+    }));
+    EXPECT_EQ(s, "hello");
+    EXPECT_EQ(s.c_str()[5], '\0');
+
+    // Shorter returned length shrinks and NUL-terminates.
+    EXPECT_TRUE(s.resize_and_overwrite(6, [](std::span<char> dst) noexcept -> std::size_t {
+        dst[0] = 'a';
+        dst[1] = 'b';
+        return 2;
+    }));
+    EXPECT_EQ(s, "ab");
+    EXPECT_EQ(s.c_str()[2], '\0');
+
+    // Requesting more than capacity fails without invoking the callback or mutating `s`.
+    bool invoked = false;
+    EXPECT_FALSE(s.resize_and_overwrite(7, [&](std::span<char>) noexcept -> std::size_t {
+        invoked = true;
+        return 0;
+    }));
+    EXPECT_FALSE(invoked);
+    EXPECT_EQ(s, "ab");
 }
 
 }  // namespace

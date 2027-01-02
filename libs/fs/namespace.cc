@@ -1,5 +1,6 @@
 #include "fs/namespace.h"
 
+#include <string_view>
 #include <utility>
 
 #include "uapi/syscall.h"
@@ -10,8 +11,8 @@ namespace fs {
 
 namespace {
 
-inline void assert_abs_path(std::string_view path) noexcept {
-    SEELE_ASSERT(PathView{path}.is_absolute(), "Namespace: expected absolute path");
+inline void assert_abs_path(PathView path) noexcept {
+    SEELE_ASSERT(path.is_absolute(), "Namespace: expected absolute path");
 }
 
 }  // namespace
@@ -21,10 +22,10 @@ inline void assert_abs_path(std::string_view path) noexcept {
 // final component. When non-null, `last_hop` tracks strictly the final hop.
 Result<void> Namespace::walk_segments(OwnedFid& cur_fid,
                                       qid& cur_qid,
-                                      std::string_view raw_path,
-                                      std::string_view match_mount_path,
+                                      PathView raw_path,
+                                      PathView match_mount_path,
                                       mount_hop* last_hop) const noexcept {
-    for(std::string_view seg: PathView{raw_path}.segments()) {
+    for(std::string_view seg: raw_path.segments()) {
         if(seg == ".") {
             continue;
         }
@@ -61,7 +62,7 @@ Result<RefPtr<Namespace>> Namespace::make(RefPtr<Filesystem> root_fs) noexcept {
     const attach_result att = SEELE_TRY(root_fs->attach());
     OwnedFid root_fid{std::move(root_fs), att.token};
     SEELE_ASSERT(is_dir(att.root_qid), "Namespace::make() root_fs root must be a dir");
-    const PathBuf root_path{"/"};
+    const Path root_path{"/"};
     RefPtr<Chan> root_chan = Chan::make(std::move(root_fid), att.root_qid, root_path);
     return RefPtr<Namespace>::adopt(new Namespace(std::move(root_chan)));
 }
@@ -123,7 +124,7 @@ const Namespace::mount_head* Namespace::find_head_locked(const Filesystem* fs,
 
 RefPtr<Chan> Namespace::resolve_mount_locked(Filesystem* fs,
                                              uint64_t qid_path,
-                                             std::string_view match_mount_path,
+                                             PathView match_mount_path,
                                              mount_hop* out_last_hop) const noexcept {
     RefPtr<Chan> resolved{};
     mount_hop candidate_hop{};
@@ -140,7 +141,7 @@ RefPtr<Chan> Namespace::resolve_mount_locked(Filesystem* fs,
         }
         const mount_entry* top = head->entries.front();
         if(out_last_hop != nullptr &&
-           (match_mount_path.empty() || top->mount_path.view() == match_mount_path)) {
+           (match_mount_path.empty() || top->mount_path == match_mount_path)) {
             candidate_hop.mp_fs = head->mp_fs;
             candidate_hop.mp_qid_path = head->mp_qid_path;
             matched_hop = true;
@@ -154,28 +155,27 @@ RefPtr<Chan> Namespace::resolve_mount_locked(Filesystem* fs,
 
 RefPtr<Chan> Namespace::resolve_mount(Filesystem* fs,
                                       uint64_t qid_path,
-                                      std::string_view match_mount_path,
+                                      PathView match_mount_path,
                                       mount_hop* out_last_hop) const noexcept {
     LockGuard guard{m_lock};
     return resolve_mount_locked(fs, qid_path, match_mount_path, out_last_hop);
 }
 
 Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
-                                                       std::string_view path,
+                                                       PathView path,
                                                        bool force_from_root,
                                                        bool record_last_hop) const noexcept {
-    const PathView input_view{path};
-    if(input_view.empty()) {
+    if(path.empty()) {
         return std::unexpected(uapi::err::INVAL);
     }
 
     const bool from_root =
-        force_from_root || base == nullptr || input_view.is_absolute() || input_view.has_dotdot();
+        force_from_root || base == nullptr || path.is_absolute() || path.has_dotdot();
 
-    const PathView base_abs = (base != nullptr) ? PathView{base->path()} : PathView{"/"};
-    const BasicPath<PATH_MAX> norm = SEELE_TRY(resolve_path(base_abs, input_view));
+    const PathView base_abs = (base != nullptr) ? base->path() : PathView{"/"};
+    const Path norm = SEELE_TRY(resolve_path(base_abs, path));
 
-    const std::string_view match_path = record_last_hop ? norm.view() : std::string_view{};
+    const PathView match_path = record_last_hop ? norm.as_view() : PathView{};
 
     mount_hop last_hop{};
     mount_hop* const hop_ptr = record_last_hop ? &last_hop : nullptr;
@@ -199,7 +199,7 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
         cur_fid = SEELE_TRY(start->m_fid.clone());
         cur_qid = start->qid_info();
 
-        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, norm.view(), match_path, hop_ptr));
+        SEELE_TRY_VOID(walk_segments(cur_fid, cur_qid, norm, match_path, hop_ptr));
     } else {
         cur_fid = SEELE_TRY(base->m_fid.clone());
         cur_qid = base->qid_info();
@@ -210,17 +210,17 @@ Result<Namespace::walk_state> Namespace::walk_internal(const Chan* base,
     return walk_state{
         .fid = std::move(cur_fid),
         .id = cur_qid,
-        .path = norm.storage(),
+        .path = norm,
         .last_hop = std::move(last_hop),
     };
 }
 
-Result<RefPtr<Chan>> Namespace::walk(const Chan& base, std::string_view path) const noexcept {
+Result<RefPtr<Chan>> Namespace::walk(const Chan& base, PathView path) const noexcept {
     walk_state st = SEELE_TRY(walk_internal(&base, path, false, false));
     return Chan::make(std::move(st.fid), st.id, st.path);
 }
 
-Result<RefPtr<Chan>> Namespace::walk(std::string_view abs_path) const noexcept {
+Result<RefPtr<Chan>> Namespace::walk(PathView abs_path) const noexcept {
     assert_abs_path(abs_path);
     walk_state st = SEELE_TRY(walk_internal(nullptr, abs_path, false, false));
     return Chan::make(std::move(st.fid), st.id, st.path);
@@ -228,7 +228,7 @@ Result<RefPtr<Chan>> Namespace::walk(std::string_view abs_path) const noexcept {
 
 Result<void> Namespace::install_mount(RefPtr<Filesystem> mp_fs,
                                       uint64_t mp_qid_path,
-                                      const PathBuf& mount_path,
+                                      const Path& mount_path,
                                       RefPtr<Chan> target_root,
                                       MountFlags flags) noexcept {
     mount_entry* old_entry = nullptr;
@@ -296,7 +296,7 @@ Result<void> Namespace::install_mount(RefPtr<Filesystem> mp_fs,
 }
 
 Result<void> Namespace::mount_impl(const Chan* base,
-                                   std::string_view target_path,
+                                   PathView target_path,
                                    RefPtr<Filesystem> fs,
                                    MountFlags flags) noexcept {
     SEELE_ASSERT(fs, "Namespace::mount() with null fs");
@@ -318,13 +318,13 @@ Result<void> Namespace::mount_impl(const Chan* base,
 }
 
 Result<void> Namespace::mount(const Chan& base,
-                              std::string_view target_path,
+                              PathView target_path,
                               RefPtr<Filesystem> fs,
                               MountFlags flags) noexcept {
     return mount_impl(&base, target_path, std::move(fs), flags);
 }
 
-Result<void> Namespace::mount(std::string_view target_path,
+Result<void> Namespace::mount(PathView target_path,
                               RefPtr<Filesystem> fs,
                               MountFlags flags) noexcept {
     assert_abs_path(target_path);
@@ -332,8 +332,8 @@ Result<void> Namespace::mount(std::string_view target_path,
 }
 
 Result<void> Namespace::bind_impl(const Chan* base,
-                                  std::string_view src_path,
-                                  std::string_view dst_path,
+                                  PathView src_path,
+                                  PathView dst_path,
                                   MountFlags flags) noexcept {
     if(flags != MountFlags::Replace) {
         return std::unexpected(uapi::err::NOTSUP);
@@ -351,21 +351,19 @@ Result<void> Namespace::bind_impl(const Chan* base,
 }
 
 Result<void> Namespace::bind(const Chan& base,
-                             std::string_view src_path,
-                             std::string_view dst_path,
+                             PathView src_path,
+                             PathView dst_path,
                              MountFlags flags) noexcept {
     return bind_impl(&base, src_path, dst_path, flags);
 }
 
-Result<void> Namespace::bind(std::string_view src_path,
-                             std::string_view dst_path,
-                             MountFlags flags) noexcept {
+Result<void> Namespace::bind(PathView src_path, PathView dst_path, MountFlags flags) noexcept {
     assert_abs_path(src_path);
     assert_abs_path(dst_path);
     return bind_impl(nullptr, src_path, dst_path, flags);
 }
 
-Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_path) noexcept {
+Result<void> Namespace::unmount_impl(const Chan* base, PathView target_path) noexcept {
     const walk_state resolved = SEELE_TRY(walk_internal(base, target_path, true, true));
     if(!resolved.last_hop.mp_fs) {
         return std::unexpected(uapi::err::INVAL);
@@ -383,7 +381,7 @@ Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_p
             err = uapi::err::INVAL;
         } else {
             mount_entry* top = head->entries.front();
-            const std::string_view mp_path = top->mount_path.view();
+            const PathView mp_path = top->mount_path.as_view();
             const Filesystem* const top_target_fs = top->target_root->m_fid.fs();
 
             for(const mount_head& other_head: m_heads) {
@@ -394,7 +392,7 @@ Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_p
                     if(&other_entry == top) {
                         continue;
                     }
-                    if(PathView{other_entry.mount_path}.is_strict_subpath_of(mp_path)) {
+                    if(other_entry.mount_path.is_strict_subpath_of(mp_path)) {
                         err = uapi::err::BUSY;
                         break;
                     }
@@ -423,17 +421,17 @@ Result<void> Namespace::unmount_impl(const Chan* base, std::string_view target_p
     return {};
 }
 
-Result<void> Namespace::unmount(const Chan& base, std::string_view target_path) noexcept {
+Result<void> Namespace::unmount(const Chan& base, PathView target_path) noexcept {
     return unmount_impl(&base, target_path);
 }
 
-Result<void> Namespace::unmount(std::string_view target_path) noexcept {
+Result<void> Namespace::unmount(PathView target_path) noexcept {
     assert_abs_path(target_path);
     return unmount_impl(nullptr, target_path);
 }
 
 Result<RefPtr<OpenFile>> Namespace::open_impl(const Chan* base,
-                                              std::string_view path,
+                                              PathView path,
                                               OpenMode mode) const noexcept {
     if(!is_valid_open_mode(mode)) {
         return std::unexpected(uapi::err::INVAL);
@@ -444,33 +442,32 @@ Result<RefPtr<OpenFile>> Namespace::open_impl(const Chan* base,
 }
 
 Result<RefPtr<OpenFile>> Namespace::open(const Chan& base,
-                                         std::string_view path,
+                                         PathView path,
                                          OpenMode mode) const noexcept {
     return open_impl(&base, path, mode);
 }
 
-Result<RefPtr<OpenFile>> Namespace::open(std::string_view abs_path, OpenMode mode) const noexcept {
+Result<RefPtr<OpenFile>> Namespace::open(PathView abs_path, OpenMode mode) const noexcept {
     assert_abs_path(abs_path);
     return open_impl(nullptr, abs_path, mode);
 }
 
 Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
-                                                std::string_view path,
+                                                PathView path,
                                                 OpenMode mode,
                                                 Mode perm) const noexcept {
     if(!is_valid_open_mode(mode)) {
         return std::unexpected(uapi::err::INVAL);
     }
-    const PathView input_view{path};
-    if(input_view.empty()) {
+    if(path.empty()) {
         return std::unexpected(uapi::err::INVAL);
     }
 
     // For relative dotdot-free paths with a base `Chan`, split directly so
     // forward creation continues to work inside detached subtrees.
-    if(base != nullptr && input_view.is_relative() && !input_view.has_dotdot()) {
-        SEELE_TRY_VOID(resolve_path(base->path(), input_view));
-        const PathView trimmed = input_view.without_trailing_slashes();
+    if(base != nullptr && path.is_relative() && !path.has_dotdot()) {
+        SEELE_TRY_VOID(resolve_path(base->path(), path));
+        const PathView trimmed = path.without_trailing_slashes();
         const PathView parent_rel = trimmed.parent_path();
         const std::string_view name = trimmed.filename();
         if(!is_valid_name(name)) {
@@ -479,7 +476,7 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
         if(parent_rel.empty()) {
             return base->create(name, mode, perm);
         }
-        walk_state parent = SEELE_TRY(walk_internal(base, parent_rel.view(), false, false));
+        walk_state parent = SEELE_TRY(walk_internal(base, parent_rel, false, false));
         if(!is_dir(parent.id)) {
             return std::unexpected(uapi::err::NOTDIR);
         }
@@ -488,14 +485,14 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
         return OpenFile::make(std::move(parent.fid), created_qid, mode);
     }
 
-    const PathView base_abs = (base != nullptr) ? PathView{base->path()} : PathView{"/"};
-    const BasicPath<PATH_MAX> norm = SEELE_TRY(resolve_path(base_abs, input_view));
+    const PathView base_abs = (base != nullptr) ? base->path() : PathView{"/"};
+    const Path norm = SEELE_TRY(resolve_path(base_abs, path));
     const std::string_view name = norm.filename();
     if(name.empty()) {
         return std::unexpected(uapi::err::INVAL);
     }
     SEELE_ASSERT(is_valid_name(name), "Namespace::create: invalid canonical component");
-    walk_state parent = SEELE_TRY(walk_internal(nullptr, norm.parent_path().view(), false, false));
+    walk_state parent = SEELE_TRY(walk_internal(nullptr, norm.parent_path(), false, false));
     if(!is_dir(parent.id)) {
         return std::unexpected(uapi::err::NOTDIR);
     }
@@ -504,73 +501,71 @@ Result<RefPtr<OpenFile>> Namespace::create_impl(const Chan* base,
     return OpenFile::make(std::move(parent.fid), created_qid, mode);
 }
 
-Result<RefPtr<OpenFile>> Namespace::create(const Chan& base,
-                                           std::string_view path,
-                                           OpenMode mode,
-                                           Mode perm) const noexcept {
+Result<RefPtr<OpenFile>>
+    Namespace::create(const Chan& base, PathView path, OpenMode mode, Mode perm) const noexcept {
     return create_impl(&base, path, mode, perm);
 }
 
-Result<RefPtr<OpenFile>> Namespace::create(std::string_view abs_path,
+Result<RefPtr<OpenFile>> Namespace::create(PathView abs_path,
                                            OpenMode mode,
                                            Mode perm) const noexcept {
     assert_abs_path(abs_path);
     return create_impl(nullptr, abs_path, mode, perm);
 }
 
-Result<void> Namespace::mkdir(const Chan& base, std::string_view path, Mode perm) const noexcept {
+Result<void> Namespace::mkdir(const Chan& base, PathView path, Mode perm) const noexcept {
     SEELE_TRY_VOID(create_impl(&base, path, OpenMode::Read, perm | Mode::Dir));
     return {};
 }
 
-Result<void> Namespace::mkdir(std::string_view abs_path, Mode perm) const noexcept {
+Result<void> Namespace::mkdir(PathView abs_path, Mode perm) const noexcept {
     assert_abs_path(abs_path);
     SEELE_TRY_VOID(create_impl(nullptr, abs_path, OpenMode::Read, perm | Mode::Dir));
     return {};
 }
 
-Result<stat_info> Namespace::stat_impl(const Chan* base, std::string_view path) const noexcept {
+Result<stat_info> Namespace::stat_impl(const Chan* base, PathView path) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
     return st.fid.fs()->stat(st.fid.token());
 }
 
-Result<stat_info> Namespace::stat(const Chan& base, std::string_view path) const noexcept {
+Result<stat_info> Namespace::stat(const Chan& base, PathView path) const noexcept {
     return stat_impl(&base, path);
 }
 
-Result<stat_info> Namespace::stat(std::string_view abs_path) const noexcept {
+Result<stat_info> Namespace::stat(PathView abs_path) const noexcept {
     assert_abs_path(abs_path);
     return stat_impl(nullptr, abs_path);
 }
 
 Result<void> Namespace::wstat_impl(const Chan* base,
-                                   std::string_view path,
+                                   PathView path,
                                    const stat_update& update) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
     return st.fid.fs()->wstat(st.fid.token(), update);
 }
 
 Result<void> Namespace::wstat(const Chan& base,
-                              std::string_view path,
+                              PathView path,
                               const stat_update& update) const noexcept {
     return wstat_impl(&base, path, update);
 }
 
-Result<void> Namespace::wstat(std::string_view abs_path, const stat_update& update) const noexcept {
+Result<void> Namespace::wstat(PathView abs_path, const stat_update& update) const noexcept {
     assert_abs_path(abs_path);
     return wstat_impl(nullptr, abs_path, update);
 }
 
-Result<void> Namespace::remove_impl(const Chan* base, std::string_view path) const noexcept {
+Result<void> Namespace::remove_impl(const Chan* base, PathView path) const noexcept {
     const walk_state st = SEELE_TRY(walk_internal(base, path, false, false));
     return st.fid.fs()->remove(st.fid.token());
 }
 
-Result<void> Namespace::remove(const Chan& base, std::string_view path) const noexcept {
+Result<void> Namespace::remove(const Chan& base, PathView path) const noexcept {
     return remove_impl(&base, path);
 }
 
-Result<void> Namespace::remove(std::string_view abs_path) const noexcept {
+Result<void> Namespace::remove(PathView abs_path) const noexcept {
     assert_abs_path(abs_path);
     return remove_impl(nullptr, abs_path);
 }

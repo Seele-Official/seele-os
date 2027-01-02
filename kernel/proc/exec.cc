@@ -92,9 +92,9 @@ struct stack_layout {
 
 }  // namespace
 
-std::string_view program_name_from_path(std::string_view path) noexcept {
-    const std::string_view name = PathView{path}.filename();
-    return name.empty() ? path : name;
+std::string_view program_name_from_path(PathView path) noexcept {
+    const std::string_view name = path.filename();
+    return name.empty() ? path.view() : name;
 }
 
 Result<UniquePtr<FdTable>> make_console_stdio_fds(RefPtr<fs::Namespace> ns) noexcept {
@@ -139,7 +139,7 @@ Result<user_program> create_user_program(fs::OpenFile& file,
     };
 }
 
-Result<user_program> create_user_program(std::string_view path,
+Result<user_program> create_user_program(PathView path,
                                          UniquePtr<FdTable> fds,
                                          vfs_context vfs,
                                          std::string_view name) noexcept {
@@ -206,7 +206,7 @@ Result<ProcessHandle> spawn_user_program(fs::OpenFile& file,
         argv);
 }
 
-Result<ProcessHandle> spawn_user_program(std::string_view path,
+Result<ProcessHandle> spawn_user_program(PathView path,
                                          std::span<const std::string_view> argv,
                                          UniquePtr<FdTable> fds,
                                          vfs_context vfs,

@@ -1,7 +1,9 @@
 #include <array>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -25,6 +27,7 @@ static_assert(std::is_convertible_v<FixedString<64>, PathView>);
 static_assert(!std::is_convertible_v<std::filesystem::path, PathView>);
 static_assert(!std::is_constructible_v<PathView, std::filesystem::path>);
 static_assert(!std::is_constructible_v<PathView, std::nullptr_t>);
+static_assert(Path::CAPACITY == DEFAULT_PATH_CAPACITY);
 static_assert(Path::CAPACITY == 256);
 
 static_assert(PathView{"/a/b.txt"}.is_absolute());
@@ -32,6 +35,18 @@ static_assert(!PathView{"/a/b.txt"}.is_relative());
 static_assert(PathView{"a/b.txt"}.is_relative());
 static_assert(!PathView{""}.is_absolute());
 static_assert(PathView{""}.is_relative());
+static_assert(PathView{"/a"}.has_slash());
+static_assert(PathView{"a/b"}.has_slash());
+static_assert(PathView{"a/"}.has_slash());
+static_assert(!PathView{"toolbox"}.has_slash());
+static_assert(!PathView{""}.has_slash());
+static_assert(PathView::is_valid_segment("hello"));
+static_assert(!PathView::is_valid_segment(""));
+static_assert(!PathView::is_valid_segment("."));
+static_assert(!PathView::is_valid_segment(".."));
+static_assert(!PathView::is_valid_segment("a/b"));
+static_assert(!PathView::is_valid_segment("abcd", 3));
+static_assert(PathView::is_valid_segment("abc", 3));
 
 static_assert(PathView{"/a/b.txt"}.root_directory() == "/");
 static_assert(PathView{"///a/b.txt"}.relative_path() == "a/b.txt");
@@ -386,6 +401,12 @@ TEST(BasicPathTest, FromAndCapacity) {
     EXPECT_EQ(ok->capacity(), std::size_t{4});
     EXPECT_STREQ(ok->c_str(), "/a/b");
 
+    const PathView pv{"/a/b"};
+    const BasicPath<4> direct{pv};
+    EXPECT_EQ(direct, "/a/b");
+    EXPECT_TRUE(direct.has_slash());
+    EXPECT_EQ(BasicPath<4>::from(pv).value(), "/a/b");
+
     auto too_long = BasicPath<4>::from("/a/bc");
     ASSERT_FALSE(too_long.has_value());
     EXPECT_EQ(too_long.error(), PathError::PathTooLong);
@@ -396,6 +417,45 @@ TEST(BasicPathTest, FromAndCapacity) {
     auto nul = BasicPath<16>::from(with_nul);
     ASSERT_FALSE(nul.has_value());
     EXPECT_EQ(nul.error(), PathError::EmbeddedNul);
+}
+
+TEST(BasicPathTest, BuildInPlaceAndSegmentValidation) {
+    auto built = BasicPath<8>::build(4, [](std::span<char> dst) noexcept -> std::size_t {
+        EXPECT_EQ(dst.size(), std::size_t{4});
+        std::memcpy(dst.data(), "/tmp", 4);
+        return 4;
+    });
+    ASSERT_TRUE(built.has_value());
+    EXPECT_EQ(*built, "/tmp");
+    EXPECT_STREQ(built->c_str(), "/tmp");
+
+    bool called = false;
+    auto too_long = BasicPath<4>::build(5, [&](std::span<char>) noexcept -> std::size_t {
+        called = true;
+        return 0;
+    });
+    ASSERT_FALSE(too_long.has_value());
+    EXPECT_EQ(too_long.error(), PathError::PathTooLong);
+    EXPECT_FALSE(called);
+
+    auto with_nul = BasicPath<8>::build(3, [](std::span<char> dst) noexcept -> std::size_t {
+        dst[0] = '/';
+        dst[1] = '\0';
+        dst[2] = 'a';
+        return 3;
+    });
+    ASSERT_FALSE(with_nul.has_value());
+    EXPECT_EQ(with_nul.error(), PathError::EmbeddedNul);
+
+    EXPECT_TRUE(PathView::validate_segment("file.txt", 8).has_value());
+    EXPECT_EQ(PathView::validate_segment("", 8).error(), PathError::Empty);
+    EXPECT_EQ(PathView::validate_segment(".", 8).error(), PathError::InvalidName);
+    EXPECT_EQ(PathView::validate_segment("..", 8).error(), PathError::InvalidName);
+    EXPECT_EQ(PathView::validate_segment("a/b", 8).error(), PathError::InvalidName);
+    EXPECT_EQ(PathView::validate_segment("toolong", 4).error(), PathError::SegmentTooLong);
+    std::string seg_nul = "a";
+    seg_nul.push_back('\0');
+    EXPECT_EQ(PathView::validate_segment(seg_nul, 8).error(), PathError::EmbeddedNul);
 }
 
 TEST(BasicPathTest, JoinAppendRemoveAndReplaceFilename) {

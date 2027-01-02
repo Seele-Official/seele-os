@@ -68,7 +68,7 @@ extern "C" int64_t sys_open(uapi::UserPtr<const char> path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
@@ -81,13 +81,12 @@ extern "C" int64_t sys_open(uapi::UserPtr<const char> path,
 
     RefPtr<fs::OpenFile> file{};
     if((flags & uapi::O_CREAT) == 0U) {
-        file = SEELE_TRY_ERRNO(ctx.ns->open(*ctx.cwd, path_buf.view(), open_mode));
+        file = SEELE_TRY_ERRNO(ctx.ns->open(*ctx.cwd, path_buf, open_mode));
     } else if((flags & uapi::O_EXCL) != 0U) {
-        file = SEELE_TRY_ERRNO(ctx.ns->create(*ctx.cwd, path_buf.view(), open_mode, perm));
+        file = SEELE_TRY_ERRNO(ctx.ns->create(*ctx.cwd, path_buf, open_mode, perm));
     } else {
         for(int attempt = 0; attempt < 32; ++attempt) {
-            Result<RefPtr<fs::OpenFile>> opened =
-                ctx.ns->open(*ctx.cwd, path_buf.view(), open_mode);
+            Result<RefPtr<fs::OpenFile>> opened = ctx.ns->open(*ctx.cwd, path_buf, open_mode);
             if(opened.has_value()) {
                 file = std::move(*opened);
                 break;
@@ -96,7 +95,7 @@ extern "C" int64_t sys_open(uapi::UserPtr<const char> path,
                 return opened.error();
             }
             Result<RefPtr<fs::OpenFile>> created =
-                ctx.ns->create(*ctx.cwd, path_buf.view(), open_mode, perm);
+                ctx.ns->create(*ctx.cwd, path_buf, open_mode, perm);
             if(created.has_value()) {
                 file = std::move(*created);
                 break;
@@ -123,7 +122,7 @@ extern "C" int64_t sys_mkdir(uapi::UserPtr<const char> path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
@@ -131,7 +130,7 @@ extern "C" int64_t sys_mkdir(uapi::UserPtr<const char> path,
     }
 
     const fs::Mode perm = static_cast<fs::Mode>(mode & uapi::MODE_PERM_MASK);
-    return to_errno(ctx.ns->mkdir(*ctx.cwd, path_buf.view(), perm));
+    return to_errno(ctx.ns->mkdir(*ctx.cwd, path_buf, perm));
 }
 
 extern "C" int64_t sys_stat(uapi::UserPtr<const char> path,
@@ -140,7 +139,7 @@ extern "C" int64_t sys_stat(uapi::UserPtr<const char> path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     if(!out || !vm::u::is_mapped(pt,
                                  syscall::user_vaddr(out),
@@ -157,7 +156,7 @@ extern "C" int64_t sys_stat(uapi::UserPtr<const char> path,
     SEELE_TRY_VOID_ERRNO(syscall::copy_to_user_struct(
         pt,
         out,
-        to_uapi_stat(SEELE_TRY_ERRNO(ctx.ns->stat(*ctx.cwd, path_buf.view())))));
+        to_uapi_stat(SEELE_TRY_ERRNO(ctx.ns->stat(*ctx.cwd, path_buf)))));
     return 0;
 }
 
@@ -244,14 +243,14 @@ extern "C" int64_t sys_remove(uapi::UserPtr<const char> path, size_t path_len) n
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
 
-    return to_errno(ctx.ns->remove(*ctx.cwd, path_buf.view()));
+    return to_errno(ctx.ns->remove(*ctx.cwd, path_buf));
 }
 
 extern "C" int64_t sys_rename(uapi::UserPtr<const char> old_path,
@@ -261,18 +260,16 @@ extern "C" int64_t sys_rename(uapi::UserPtr<const char> old_path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf old_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, old_path, old_len));
-    fs::PathBuf new_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, new_path, new_len));
+    const Path old_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, old_path, old_len));
+    const Path new_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, new_path, new_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
 
-    const BasicPath<fs::PATH_MAX> old_norm =
-        SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), old_buf.view()));
-    const BasicPath<fs::PATH_MAX> new_norm =
-        SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), new_buf.view()));
+    const Path old_norm = SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), old_buf));
+    const Path new_norm = SEELE_TRY_ERRNO(fs::resolve_path(ctx.cwd->path(), new_buf));
 
     const std::string_view old_name = old_norm.filename();
     const std::string_view new_name = new_norm.filename();
@@ -285,7 +282,7 @@ extern "C" int64_t sys_rename(uapi::UserPtr<const char> old_path,
     }
 
     const fs::stat_update update{.name = fs::NameBuf{new_name}};
-    return to_errno(ctx.ns->wstat(old_norm.view(), update));
+    return to_errno(ctx.ns->wstat(old_norm, update));
 }
 
 extern "C" int64_t sys_truncate(uapi::UserPtr<const char> path,
@@ -298,7 +295,7 @@ extern "C" int64_t sys_truncate(uapi::UserPtr<const char> path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
@@ -306,7 +303,7 @@ extern "C" int64_t sys_truncate(uapi::UserPtr<const char> path,
     }
 
     const fs::stat_update update{.length = static_cast<uint64_t>(length)};
-    return to_errno(ctx.ns->wstat(*ctx.cwd, path_buf.view(), update));
+    return to_errno(ctx.ns->wstat(*ctx.cwd, path_buf, update));
 }
 
 extern "C" int64_t sys_ftruncate(uapi::Fd fd, int64_t length) noexcept {
@@ -326,14 +323,14 @@ extern "C" int64_t sys_chdir(uapi::UserPtr<const char> path, size_t path_len) no
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     const proc::vfs_context ctx = current_proc.vfs();
     if(!ctx.ns || !ctx.cwd) {
         return uapi::err::NOENT;
     }
 
-    RefPtr<fs::Chan> next = SEELE_TRY_ERRNO(ctx.ns->walk(*ctx.cwd, path_buf.view()));
+    RefPtr<fs::Chan> next = SEELE_TRY_ERRNO(ctx.ns->walk(*ctx.cwd, path_buf));
     if(!next->is_dir()) {
         return uapi::err::NOTDIR;
     }
@@ -356,7 +353,7 @@ extern "C" int64_t sys_getcwd(uapi::UserPtr<char> buf, size_t size) noexcept {
         return uapi::err::NOENT;
     }
 
-    const std::string_view cwd_path = cwd->path();
+    const PathView cwd_path = cwd->path();
     const size_t needed = cwd_path.size() + 1;
     if(size < needed) {
         return uapi::err::RANGE;
@@ -368,14 +365,8 @@ extern "C" int64_t sys_getcwd(uapi::UserPtr<char> buf, size_t size) noexcept {
         return uapi::err::FAULT;
     }
 
-    char stage[fs::PATH_MAX + 1]{};
-    SEELE_ASSERT(cwd_path.size() <= fs::PATH_MAX, "sys_getcwd: cwd path exceeds PATH_MAX");
-    if(!cwd_path.empty()) {
-        memcpy(stage, cwd_path.data(), cwd_path.size());
-    }
-    stage[cwd_path.size()] = '\0';
-
-    if(!vm::copy_to_user(pt, dst_va, stage, needed)) {
+    const Path stage{cwd_path};
+    if(!vm::copy_to_user(pt, dst_va, stage.c_str(), needed)) {
         return uapi::err::FAULT;
     }
     return static_cast<int64_t>(needed);

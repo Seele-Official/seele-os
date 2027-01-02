@@ -72,8 +72,8 @@ void check_block_span(std::span<const std::byte> bytes) {
     throw std::invalid_argument(std::format("fsType: unsupported filesystem '{}'", fs_type));
 }
 
-void check_abs_path(std::string_view path) {
-    if(!PathView{path}.is_absolute()) {
+void check_abs_path(PathView path) {
+    if(!path.is_absolute()) {
         throw std::invalid_argument("path: must be an absolute path");
     }
 }

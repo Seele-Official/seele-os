@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <optional>
-#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -21,6 +20,7 @@
 #include "mm/heap.h"
 #include "uapi/syscall.h"
 #include "util/assert.h"
+#include "util/path.h"
 
 namespace fs {
 
@@ -90,7 +90,7 @@ std::optional<io::PartitionBlockDevice> g_root_part{std::nullopt};
                 devices.size());
 }
 
-void ensure_dir_and_mount(Namespace& ns, std::string_view path, RefPtr<Filesystem> fs) noexcept {
+void ensure_dir_and_mount(Namespace& ns, PathView path, RefPtr<Filesystem> fs) noexcept {
     if(auto res = ns.mkdir(path); !res.has_value() && res.error() != uapi::err::EXIST) {
         SEELE_PANIC("fs: failed to create {} (err={})", path, res.error());
     }

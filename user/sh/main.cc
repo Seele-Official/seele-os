@@ -21,13 +21,14 @@
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
 #include "util/ascii.h"
+#include "util/path.h"
 
 namespace {
 
 constexpr std::size_t LINE_CAPACITY = 256;
 constexpr std::size_t MAX_TOKENS = uapi::MAX_ARGC + 4;
 
-constexpr std::string_view TOOLBOX_PATH = "/bin/toolbox";
+constexpr PathView TOOLBOX_PATH = "/bin/toolbox";
 
 struct input_line {
     char text[LINE_CAPACITY]{};
@@ -37,7 +38,7 @@ struct input_line {
 struct parsed_command {
     std::string_view args[uapi::MAX_ARGC]{};
     std::size_t argc = 0;
-    std::optional<std::string_view> redirect_out{};
+    std::optional<PathView> redirect_out{};
     bool background = false;
 };
 
@@ -186,7 +187,7 @@ void run_cd(const parsed_command& cmd) noexcept {
         user::eprintln("usage: cd [path]");
         return;
     }
-    const std::string_view target = cmd.argc == 2 ? cmd.args[1] : std::string_view{"/"};
+    const PathView target = cmd.argc == 2 ? PathView{cmd.args[1]} : PathView{"/"};
     const int64_t err = user::sys::chdir(target);
     if(err < 0) {
         user::eprintln("cd: {}: {} (err={})", target, user::err_text(err), err);
@@ -267,8 +268,8 @@ void run_builtin(const parsed_command& cmd) noexcept {
 }
 
 void run_program(const parsed_command& cmd) noexcept {
-    const std::string_view name = cmd.args[0];
-    const bool bare = name.find('/') == std::string_view::npos;
+    const PathView name{cmd.args[0]};
+    const bool bare = !name.has_slash();
     const bool direct_toolbox = bare && name == "toolbox";
     const bool mapped_applet = bare && !direct_toolbox;
 
@@ -282,7 +283,7 @@ void run_program(const parsed_command& cmd) noexcept {
 
     uapi::str_slice argv_slices[uapi::MAX_ARGC]{};
     std::size_t argv_count = 0;
-    std::string_view spawn_path = name;
+    PathView spawn_path = name;
     if(bare) {
         spawn_path = TOOLBOX_PATH;
         argv_slices[argv_count++] = make_slice(TOOLBOX_PATH);

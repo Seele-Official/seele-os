@@ -530,23 +530,13 @@ Node Tree::node_at(uint32_t offset) const noexcept {
     return Node{this, offset};
 }
 
-Node Tree::find(std::string_view path) const noexcept {
-    if(!m_valid || path.empty() || path.front() != '/') {
+Node Tree::find(PathView path) const noexcept {
+    if(!m_valid || !path.is_absolute()) {
         return {};
     }
 
     Node node = root();
-    size_t i = 0;
-    while(i < path.size() && path[i] == '/') {
-        ++i;
-    }
-    while(i < path.size()) {
-        const size_t start = i;
-        while(i < path.size() && path[i] != '/') {
-            ++i;
-        }
-        const std::string_view component{path.data() + start, i - start};
-
+    for(const std::string_view component: path.segments()) {
         Node match;
         for(const Node child: node.children()) {
             const std::string_view child_name = child.name();
@@ -559,10 +549,6 @@ Node Tree::find(std::string_view path) const noexcept {
             return {};
         }
         node = match;
-
-        while(i < path.size() && path[i] == '/') {
-            ++i;
-        }
     }
     return node;
 }

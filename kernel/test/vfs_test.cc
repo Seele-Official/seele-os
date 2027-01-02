@@ -26,6 +26,7 @@
 #include "sched/schedule.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 #include "util/unique_ptr.h"
 
 namespace {
@@ -1304,7 +1305,7 @@ KTEST_CASE(vfs, spawn_argv_and_fd_map) {
 
     // Verify contents of /ps_out.txt and /spin_out.txt from the root namespace, then remove them.
     RefPtr<fs::Namespace> ns = fs::root_namespace();
-    auto read_file_str = [&](std::string_view path) -> std::string_view {
+    auto read_file_str = [&](PathView path) -> std::string_view {
         static char text_buf[512]{};
         auto f = ns->open(path, fs::OpenMode::Read);
         if(!f.has_value()) {
@@ -2235,13 +2236,13 @@ KTEST_CASE(vfs, rootfs_fatfs_mounts_and_exec_paths) {
 
     // 1. Verify root FatFs layout: /sbin, /bin, /dev, /tmp, /tests and the userland
     //    executables placed under them.
-    for(const std::string_view dir: {"/sbin", "/bin", "/dev", "/tmp", "/tests"}) {
+    for(const PathView dir: {"/sbin", "/bin", "/dev", "/tmp", "/tests"}) {
         const auto st = ns->stat(dir);
         KTEST_ASSERT(st.has_value());
         KTEST_EXPECT(fs::is_dir(st->id));
     }
 
-    for(const std::string_view path:
+    for(const PathView path:
         {"/sbin/init", "/bin/sh", "/bin/toolbox", "/tests/mtdemo", "/tests/spin"}) {
         const auto st = ns->stat(path);
         KTEST_ASSERT(st.has_value());

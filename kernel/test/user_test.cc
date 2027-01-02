@@ -30,6 +30,7 @@
 #include "test/ktest.h"
 #include "uapi/syscall.h"
 #include "util/format.h"
+#include "util/path.h"
 #include "util/unique_ptr.h"
 
 namespace {
@@ -203,7 +204,7 @@ void kthread_self_exit_fn() noexcept {
 
 KTEST_CASE(user, fs_user_programs_load) {
     struct program_case {
-        std::string_view path;
+        PathView path;
         std::string_view name;
     };
 
@@ -442,12 +443,12 @@ KTEST_CASE(user, toolbox_applets) {
     const size_t baseline_procs = proc::user_process_count();
     RefPtr<fs::Namespace> ns = fs::root_namespace();
 
-    constexpr std::string_view OUT_PATH = "/tmp/tb_out";
-    constexpr std::string_view ERR_PATH = "/tmp/tb_err";
-    constexpr std::string_view ECHO_PATH = "/tmp/tb_echo";
-    constexpr std::string_view TB_DIR = "/tmp/tb_dir";
-    constexpr std::string_view TB_FILE = "/tmp/tb_dir/file";
-    constexpr std::string_view TB_RENAMED = "/tmp/tb_dir/renamed";
+    constexpr PathView OUT_PATH = "/tmp/tb_out";
+    constexpr PathView ERR_PATH = "/tmp/tb_err";
+    constexpr PathView ECHO_PATH = "/tmp/tb_echo";
+    constexpr PathView TB_DIR = "/tmp/tb_dir";
+    constexpr PathView TB_FILE = "/tmp/tb_dir/file";
+    constexpr PathView TB_RENAMED = "/tmp/tb_dir/renamed";
 
     static constexpr std::string_view APPLETS[] = {
         "help",
@@ -474,7 +475,7 @@ KTEST_CASE(user, toolbox_applets) {
         }
     };
 
-    auto read_text = [&](std::string_view path, text_buf& out) -> bool {
+    auto read_text = [&](PathView path, text_buf& out) -> bool {
         out.size = 0;
         auto file = ns->open(path, fs::OpenMode::Read);
         if(!file.has_value()) {
@@ -492,8 +493,8 @@ KTEST_CASE(user, toolbox_applets) {
 
     // Capture stdout/stderr to `/tmp` files while stdin reads `/dev/null`, so
     // every invocation is isolated from the console and from earlier runs.
-    auto make_capture_fds = [&](std::string_view out_path,
-                                std::string_view err_path) -> Result<UniquePtr<proc::FdTable>> {
+    auto make_capture_fds = [&](PathView out_path,
+                                PathView err_path) -> Result<UniquePtr<proc::FdTable>> {
         (void)ns->remove(out_path);
         (void)ns->remove(err_path);
         auto null_file = ns->open("/dev/null", fs::OpenMode::Read);
@@ -518,9 +519,9 @@ KTEST_CASE(user, toolbox_applets) {
     };
 
     auto run_toolbox = [&](std::span<const std::string_view> argv,
-                           std::string_view cwd_path,
-                           std::string_view out_path,
-                           std::string_view err_path,
+                           PathView cwd_path,
+                           PathView out_path,
+                           PathView err_path,
                            text_buf& out_text,
                            text_buf& err_text) -> std::optional<proc::exit_status> {
         auto fds = make_capture_fds(out_path, err_path);
@@ -547,8 +548,8 @@ KTEST_CASE(user, toolbox_applets) {
     };
 
     auto run_toolbox_ok = [&](std::span<const std::string_view> argv,
-                              std::string_view cwd_path,
-                              std::string_view out_path,
+                              PathView cwd_path,
+                              PathView out_path,
                               text_buf& out_text,
                               text_buf& err_text) -> bool {
         auto st = run_toolbox(argv, cwd_path, out_path, ERR_PATH, out_text, err_text);

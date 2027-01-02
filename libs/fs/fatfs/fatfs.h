@@ -121,7 +121,7 @@ private:
     struct FatFid {
         IntrusiveLink<FatFid> link{};
         FatFs* owner = nullptr;
-        BasicPath<PATH_MAX> path{};
+        Path path{};
         qid id{};
         bool is_dir = false;
         bool is_open = false;
@@ -148,8 +148,7 @@ private:
     [[nodiscard]] static FixedString<PATH_MAX + 2> fpath(uint8_t pdrv,
                                                          std::string_view suffix = {}) noexcept;
 
-    [[nodiscard]] static Result<BasicPath<PATH_MAX>> join_name(PathView base,
-                                                               std::string_view name) noexcept;
+    [[nodiscard]] static Result<Path> join_name(PathView base, std::string_view name) noexcept;
 
     [[nodiscard]] FatFid& resolve_fid_locked(FidToken token) noexcept;
 
@@ -158,7 +157,7 @@ private:
                                              bool include_subtree,
                                              bool writable_only = false) const noexcept;
 
-    void rename_fids_locked(PathView old_path, const BasicPath<PATH_MAX>& new_path) noexcept;
+    void rename_fids_locked(PathView old_path, const Path& new_path) noexcept;
 
     mutable FsMutex m_lock{};
     io::BlockDevice* m_dev = nullptr;

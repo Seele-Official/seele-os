@@ -9,14 +9,22 @@
 // (`append`, `join`, `remove_filename`, `replace_filename`, `lexically_normal`,
 // `lexically_relative`) follow `std::filesystem::path` POSIX semantics while
 // reporting errors via `std::expected<..., PathError>` / `std::optional<...>`.
+//
+// Capability boundary: `PathView` intentionally permits bidirectional implicit
+// conversions with `std::string_view` (and implicit construction from `const
+// char*`, `FixedString<N>`, `BasicPath<N>`, and host `std::string`) for call-site
+// ergonomics. It documents path intent and provides lexical operations rather
+// than acting as a hard compile-time type barrier against arbitrary strings.
 
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #if defined(SEELE_HOST)
 #include <filesystem>
@@ -68,6 +76,8 @@ namespace path_detail {
 }
 
 }  // namespace path_detail
+
+inline constexpr std::size_t DEFAULT_PATH_CAPACITY = 256;
 
 template <std::size_t Capacity>
 class BasicPath;
@@ -353,6 +363,42 @@ public:
 
     // Lexical inspection, comparison, and containment.
 
+    // Validate a single path segment: non-empty (`Empty`), no embedded NUL
+    // (`EmbeddedNul`), no `'/'` and not `"."`/`".."` (`InvalidName`), and
+    // `name.size() <= max_len` (`SegmentTooLong`).
+    [[nodiscard]] static constexpr std::expected<void, PathError>
+        validate_segment(std::string_view name,
+                         std::size_t max_len = DEFAULT_PATH_CAPACITY) noexcept {
+        if(name.empty()) {
+            return std::unexpected(PathError::Empty);
+        }
+        if(path_detail::has_nul(name)) {
+            return std::unexpected(PathError::EmbeddedNul);
+        }
+        for(char ch: name) {
+            if(ch == '/') {
+                return std::unexpected(PathError::InvalidName);
+            }
+        }
+        if(name == "." || name == "..") {
+            return std::unexpected(PathError::InvalidName);
+        }
+        if(name.size() > max_len) {
+            return std::unexpected(PathError::SegmentTooLong);
+        }
+        return {};
+    }
+
+    [[nodiscard]] static constexpr bool
+        is_valid_segment(std::string_view name,
+                         std::size_t max_len = DEFAULT_PATH_CAPACITY) noexcept {
+        return validate_segment(name, max_len).has_value();
+    }
+
+    [[nodiscard]] constexpr bool has_slash() const noexcept {
+        return m_view.find('/') != std::string_view::npos;
+    }
+
     [[nodiscard]] constexpr bool has_dotdot() const noexcept {
         for(std::string_view seg: segments()) {
             if(seg == "..") {
@@ -381,7 +427,7 @@ public:
         return match_prefix_segments(base, true, ignore_case);
     }
 
-    template <std::size_t Cap = 256>
+    template <std::size_t Cap = DEFAULT_PATH_CAPACITY>
     [[nodiscard]] constexpr std::optional<BasicPath<Cap>>
         lexically_relative(PathView base, bool ignore_case = false) const noexcept;
 
@@ -437,17 +483,37 @@ public:
 
     constexpr BasicPath() noexcept = default;
 
-    // Construct from `sv`. Precondition: `sv.size() <= Capacity`.
-    constexpr explicit BasicPath(std::string_view sv) noexcept : m_buf(sv) {}
+    // Construct from `path`. Precondition: `path.size() <= Capacity`.
+    constexpr explicit BasicPath(PathView path) noexcept : m_buf(path.view()) {}
 
     [[nodiscard]] static constexpr std::expected<BasicPath, PathError>
-        from(std::string_view sv) noexcept {
-        if(path_detail::has_nul(sv)) {
+        from(PathView path) noexcept {
+        if(path_detail::has_nul(path.view())) {
             return std::unexpected(PathError::EmbeddedNul);
         }
         BasicPath out{};
-        if(!out.m_buf.assign(sv)) {
+        if(!out.m_buf.assign(path.view())) {
             return std::unexpected(PathError::PathTooLong);
+        }
+        return out;
+    }
+
+    // Populate a new path directly in inline storage without an intermediate
+    // buffer. Invokes `op(std::span<char>) -> std::size_t` with `max_len`
+    // writable slots and validates the resulting bytes for embedded NULs.
+    // Returns `PathTooLong` (without calling `op`) if `max_len > Capacity`,
+    // or `EmbeddedNul` if any written byte is '\0'.
+    template <typename Fn>
+    [[nodiscard]] static constexpr std::expected<BasicPath, PathError> build(std::size_t max_len,
+                                                                             Fn&& op) noexcept {
+        if(max_len > Capacity) {
+            return std::unexpected(PathError::PathTooLong);
+        }
+        BasicPath out{};
+        const bool ok = out.m_buf.resize_and_overwrite(max_len, std::forward<Fn>(op));
+        SEELE_ASSERT(ok, "BasicPath::build: unexpected capacity mismatch");
+        if(path_detail::has_nul(out.m_buf.view())) {
+            return std::unexpected(PathError::EmbeddedNul);
         }
         return out;
     }
@@ -486,10 +552,6 @@ public:
 
     [[nodiscard]] constexpr PathView as_view() const noexcept {
         return PathView{m_buf.view()};
-    }
-
-    [[nodiscard]] constexpr const FixedString<Capacity>& storage() const noexcept {
-        return m_buf;
     }
 
     // Forwarded `PathView` observers.
@@ -566,6 +628,10 @@ public:
         return as_view().segments();
     }
 
+    [[nodiscard]] constexpr bool has_slash() const noexcept {
+        return as_view().has_slash();
+    }
+
     [[nodiscard]] constexpr bool has_dotdot() const noexcept {
         return as_view().has_dotdot();
     }
@@ -599,7 +665,7 @@ public:
             return std::unexpected(PathError::EmbeddedNul);
         }
         if(rhs.is_absolute() || lhs.empty()) {
-            return from(rhs.view());
+            return from(rhs);
         }
         BasicPath out{};
         if(!out.m_buf.assign(lhs.view())) {
@@ -639,19 +705,11 @@ public:
         if(name.empty()) {
             return std::unexpected(PathError::Empty);
         }
-        if(path_detail::has_nul(m_buf.view()) || path_detail::has_nul(name)) {
+        if(path_detail::has_nul(m_buf.view())) {
             return std::unexpected(PathError::EmbeddedNul);
         }
-        for(char ch: name) {
-            if(ch == '/') {
-                return std::unexpected(PathError::InvalidName);
-            }
-        }
-        if(name == "." || name == "..") {
-            return std::unexpected(PathError::InvalidName);
-        }
-        if(name.size() > max_segment_len) {
-            return std::unexpected(PathError::SegmentTooLong);
+        if(auto valid = PathView::validate_segment(name, max_segment_len); !valid.has_value()) {
+            return std::unexpected(valid.error());
         }
 
         BasicPath out{};
@@ -837,7 +895,7 @@ private:
     FixedString<Capacity> m_buf{};
 };
 
-using Path = BasicPath<256>;
+using Path = BasicPath<DEFAULT_PATH_CAPACITY>;
 
 template <std::size_t N>
 constexpr PathView::PathView(const BasicPath<N>& p) noexcept : m_view(p.view()) {}

@@ -1,8 +1,8 @@
 #pragma once
 
 // Thin C++ convenience wrappers over the exported `extern "C"` syscall ABI in
-// `src/uapi/syscall_decl.h`. Raw callers may include `uapi/syscall_decl.h`
-// directly; this header adds C++ defaults, `std::string_view`, `UniqueFd`,
+// `libs/uapi/syscall_decl.h`. Raw callers may include `uapi/syscall_decl.h`
+// directly; this header adds C++ defaults, `PathView`/`Path`, `UniqueFd`,
 // and user-thread stack bootstrap.
 
 #include <cstddef>
@@ -12,6 +12,7 @@
 
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
+#include "util/path.h"
 #include "util/result.h"
 #include "util/unique_resource.h"
 
@@ -76,7 +77,7 @@ static_assert(sizeof(UniqueFd) == sizeof(uapi::Fd));
     return uapi::abi::sys_dup2(oldfd, newfd);
 }
 
-[[nodiscard]] inline Result<UniqueFd> open(std::string_view path,
+[[nodiscard]] inline Result<UniqueFd> open(PathView path,
                                            uint32_t flags,
                                            uint32_t mode = uapi::MODE_DEFAULT_FILE) noexcept {
     const int64_t res = uapi::abi::sys_open(path.data(), path.size(), flags, mode);
@@ -86,12 +87,11 @@ static_assert(sizeof(UniqueFd) == sizeof(uapi::Fd));
     return UniqueFd{static_cast<uapi::Fd>(res)};
 }
 
-[[nodiscard]] inline int64_t mkdir(std::string_view path,
-                                   uint32_t mode = uapi::MODE_DEFAULT_DIR) noexcept {
+[[nodiscard]] inline int64_t mkdir(PathView path, uint32_t mode = uapi::MODE_DEFAULT_DIR) noexcept {
     return uapi::abi::sys_mkdir(path.data(), path.size(), mode);
 }
 
-[[nodiscard]] inline int64_t stat(std::string_view path, uapi::stat_info* out) noexcept {
+[[nodiscard]] inline int64_t stat(PathView path, uapi::stat_info* out) noexcept {
     return uapi::abi::sys_stat(path.data(), path.size(), out);
 }
 
@@ -103,18 +103,18 @@ static_assert(sizeof(UniqueFd) == sizeof(uapi::Fd));
     return uapi::abi::sys_readdir(fd, buf, capacity);
 }
 
-[[nodiscard]] inline int64_t remove(std::string_view path) noexcept {
+[[nodiscard]] inline int64_t remove(PathView path) noexcept {
     return uapi::abi::sys_remove(path.data(), path.size());
 }
 
-[[nodiscard]] inline int64_t rename(std::string_view old_path, std::string_view new_path) noexcept {
+[[nodiscard]] inline int64_t rename(PathView old_path, PathView new_path) noexcept {
     return uapi::abi::sys_rename(old_path.data(),
                                  old_path.size(),
                                  new_path.data(),
                                  new_path.size());
 }
 
-[[nodiscard]] inline int64_t truncate(std::string_view path, int64_t length) noexcept {
+[[nodiscard]] inline int64_t truncate(PathView path, int64_t length) noexcept {
     return uapi::abi::sys_truncate(path.data(), path.size(), length);
 }
 
@@ -122,12 +122,29 @@ static_assert(sizeof(UniqueFd) == sizeof(uapi::Fd));
     return uapi::abi::sys_ftruncate(fd, length);
 }
 
-[[nodiscard]] inline int64_t chdir(std::string_view path) noexcept {
+[[nodiscard]] inline int64_t chdir(PathView path) noexcept {
     return uapi::abi::sys_chdir(path.data(), path.size());
 }
 
 [[nodiscard]] inline int64_t getcwd(char* buf, size_t size) noexcept {
     return uapi::abi::sys_getcwd(buf, size);
+}
+
+[[nodiscard]] inline Result<Path> getcwd() noexcept {
+    static_assert(Path::CAPACITY == uapi::PATH_MAX);
+    char buf[uapi::PATH_MAX + 1]{};
+    const int64_t len = uapi::abi::sys_getcwd(buf, sizeof(buf));
+    if(len < 0) {
+        return std::unexpected(len);
+    }
+    if(len == 0 || static_cast<size_t>(len) > sizeof(buf) || buf[len - 1] != '\0') {
+        return std::unexpected(uapi::err::INVAL);
+    }
+    auto built = Path::from(std::string_view{buf, static_cast<size_t>(len - 1)});
+    if(!built.has_value()) {
+        return std::unexpected(uapi::err::INVAL);
+    }
+    return *built;
 }
 
 [[noreturn]] inline void thread_exit() noexcept {
@@ -154,7 +171,7 @@ inline void yield() noexcept {
     return uapi::abi::sys_shutdown(code);
 }
 
-[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path) noexcept {
+[[nodiscard]] inline Result<UniqueFd> spawn(PathView path) noexcept {
     const int64_t res = uapi::abi::sys_spawn(path.data(), path.size(), nullptr);
     if(res < 0) {
         return std::unexpected(res);
@@ -162,8 +179,7 @@ inline void yield() noexcept {
     return UniqueFd{static_cast<uapi::Fd>(res)};
 }
 
-[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path,
-                                            const uapi::spawn_opts* opts) noexcept {
+[[nodiscard]] inline Result<UniqueFd> spawn(PathView path, const uapi::spawn_opts* opts) noexcept {
     const int64_t res = uapi::abi::sys_spawn(path.data(), path.size(), opts);
     if(res < 0) {
         return std::unexpected(res);
@@ -171,12 +187,11 @@ inline void yield() noexcept {
     return UniqueFd{static_cast<uapi::Fd>(res)};
 }
 
-[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path,
-                                            const uapi::spawn_opts& opts) noexcept {
+[[nodiscard]] inline Result<UniqueFd> spawn(PathView path, const uapi::spawn_opts& opts) noexcept {
     return spawn(path, &opts);
 }
 
-[[nodiscard]] inline Result<UniqueFd> spawn(std::string_view path, uint64_t* pid_out) noexcept {
+[[nodiscard]] inline Result<UniqueFd> spawn(PathView path, uint64_t* pid_out) noexcept {
     if(pid_out == nullptr) {
         return spawn(path);
     }

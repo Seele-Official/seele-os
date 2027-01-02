@@ -29,6 +29,7 @@
 #include "diag/console_sink.h"
 #include "util/enum.h"
 #include "util/format.h"
+#include "util/path.h"
 
 // The unchecked layer: the caller guarantees that fmt is well formed and that
 // every placeholder has a matching argument. vprint() formats through
@@ -79,14 +80,9 @@ constexpr uint8_t MIN_LOG_LEVEL = static_cast<uint8_t>(SEELE_LOG_LEVEL);
     return static_cast<uint8_t>(level) >= min_level;
 }
 
-// Strip leading path components ("kernel/kmain.cc" -> "kmain.cc") without
-// using string_view::substr(), whose range check would pull in abort/terminate.
-[[nodiscard]] constexpr std::string_view file_basename(std::string_view file) noexcept {
-    const size_t slash = file.find_last_of('/');
-    if(slash == std::string_view::npos) {
-        return file;
-    }
-    return std::string_view{file.data() + slash + 1, file.size() - slash - 1};
+// Strip leading path components ("kernel/kmain.cc" -> "kmain.cc").
+[[nodiscard]] constexpr std::string_view file_basename(PathView file) noexcept {
+    return file.filename();
 }
 
 // Install `sink` as the active synchronous console output backend. Called by

@@ -22,8 +22,8 @@
 
 namespace fs {
 
-inline constexpr std::size_t NAME_MAX = 64;
-inline constexpr std::size_t PATH_MAX = 256;
+inline constexpr std::size_t NAME_MAX = uapi::NAME_MAX;
+inline constexpr std::size_t PATH_MAX = uapi::PATH_MAX;
 
 namespace detail {
 
@@ -72,7 +72,7 @@ static_assert(std::is_trivially_copyable_v<FidToken>);
 static_assert(std::is_standard_layout_v<FidToken>);
 
 using NameBuf = FixedString<NAME_MAX>;
-using PathBuf = FixedString<PATH_MAX>;
+static_assert(Path::CAPACITY == PATH_MAX);
 
 // Map a generic `PathError` from `util/path.h` to the VFS errno boundary.
 [[nodiscard]] constexpr int64_t to_vfs_error(PathError err) noexcept {
@@ -88,23 +88,14 @@ using PathBuf = FixedString<PATH_MAX>;
 
 // Resolve `input` lexically against absolute `base_abs` with VFS `NAME_MAX` /
 // `PATH_MAX` limits and errno mapping.
-[[nodiscard]] inline Result<BasicPath<PATH_MAX>> resolve_path(PathView base_abs,
-                                                              PathView input) noexcept {
-    return BasicPath<PATH_MAX>::resolve(base_abs, input, NAME_MAX).transform_error(to_vfs_error);
+[[nodiscard]] inline Result<Path> resolve_path(PathView base_abs, PathView input) noexcept {
+    return Path::resolve(base_abs, input, NAME_MAX).transform_error(to_vfs_error);
 }
 
 // Validate a single path component name (non-empty, bounded by NAME_MAX, not
 // "." or "..", and containing neither '/' nor '\0').
 [[nodiscard]] constexpr bool is_valid_name(std::string_view name) noexcept {
-    if(name.empty() || name.size() > NAME_MAX || name == "." || name == "..") {
-        return false;
-    }
-    for(char ch: name) {
-        if(ch == '/' || ch == '\0') {
-            return false;
-        }
-    }
-    return true;
+    return PathView::is_valid_segment(name, NAME_MAX);
 }
 
 // Plan 9 qid type flags.
@@ -228,9 +219,6 @@ struct stat_update {
 };
 
 // Parity checks against UAPI wire constants and layouts.
-static_assert(NAME_MAX == uapi::NAME_MAX);
-static_assert(PATH_MAX == uapi::PATH_MAX);
-
 static_assert(static_cast<uint8_t>(QidType::File) == uapi::QID_FILE);
 static_assert(static_cast<uint8_t>(QidType::Stream) == uapi::QID_STREAM);
 static_assert(static_cast<uint8_t>(QidType::Excl) == uapi::QID_EXCL);

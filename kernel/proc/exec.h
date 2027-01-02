@@ -27,6 +27,7 @@
 #include "mm/vm.h"
 #include "proc/fd_table.h"
 #include "proc/process.h"
+#include "util/path.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 #include "util/unique_ptr.h"
@@ -45,9 +46,9 @@ struct user_program {
     Vaddr entry{};
 };
 
-// Extract a display/process name from `path` (`PathView{path}.filename()`,
-// falling back to `path` when empty).
-[[nodiscard]] std::string_view program_name_from_path(std::string_view path) noexcept;
+// Extract a display/process name from `path` (`path.filename()`, falling back
+// to `path.view()` when empty).
+[[nodiscard]] std::string_view program_name_from_path(PathView path) noexcept;
 
 // Build a fresh `FdTable` with `/dev/console` opened in `ns` onto fds 0
 // (`Read`), 1 (`Write`), and 2 (`Write`). Precondition: `ns` is non-null.
@@ -74,7 +75,7 @@ struct user_program {
 // truncates it to `uapi::PROC_NAME_MAX - 1` bytes.
 // Preconditions: `fds`, `vfs.ns`, and `vfs.cwd` are non-null.
 [[nodiscard]] Result<user_program>
-    create_user_program(std::string_view path,
+    create_user_program(PathView path,
                         UniquePtr<FdTable> fds = make_unique<FdTable>(),
                         vfs_context vfs = root_vfs(),
                         std::string_view name = "") noexcept;
@@ -104,7 +105,7 @@ struct user_program {
 // process name to `program_name_from_path(path)`. Returns the started
 // `ProcessHandle`.
 [[nodiscard]] Result<ProcessHandle>
-    spawn_user_program(std::string_view path,
+    spawn_user_program(PathView path,
                        std::span<const std::string_view> argv = {},
                        UniquePtr<FdTable> fds = make_unique<FdTable>(),
                        vfs_context vfs = root_vfs(),

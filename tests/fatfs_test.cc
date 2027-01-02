@@ -17,6 +17,7 @@
 #include "io/block_device.h"
 #include "io/char_device.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 #include <gtest/gtest.h>
 
 namespace {
@@ -121,9 +122,9 @@ std::string pread_str(OpenFile& file, uint64_t offset, std::size_t len) {
     return out;
 }
 
-std::vector<std::string> list_names(const Namespace& ns, std::string_view path) {
+std::vector<std::string> list_names(const Namespace& ns, PathView path) {
     auto dir = ns.open(path, OpenMode::Read);
-    EXPECT_TRUE(dir.has_value()) << path;
+    EXPECT_TRUE(dir.has_value()) << path.view();
     if(!dir) {
         return {};
     }
@@ -233,7 +234,7 @@ TEST(FatFsTest, LongFilenamesNestedDirsLargeClusterIoAndSparsePwrite) {
     ASSERT_TRUE((*ns)->mkdir("/alpha").has_value());
     ASSERT_TRUE((*ns)->mkdir("/alpha/nested_long_directory_name").has_value());
 
-    constexpr std::string_view LFN_PATH =
+    constexpr PathView LFN_PATH =
         "/alpha/nested_long_directory_name/very_long_filename_exceeding_8_3_format.bin";
 
     // Write 24 KiB (> multiple clusters) with a deterministic pattern.

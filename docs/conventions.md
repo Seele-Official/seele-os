@@ -32,6 +32,7 @@
 - **锁序与睡眠前提**：全局锁序与“禁止持自旋锁睡眠或调度”等前提见 [architecture.md](architecture.md) 与 [schedule.h](../kernel/sched/schedule.h)。
 - **原子操作**：`std::atomic` 显式指定内存序并说明同步意图。
 - **强类型地址**：物理/虚拟地址统一使用 `Paddr`/`Vaddr`，经由 [addr.h](../kernel/mm/addr.h) 与 [vm.h](../kernel/mm/vm.h) 的边界函数转换，不以裸整数替代。
+- **路径类型**：具备 POSIX 路径语义的接口统一使用 [path.h](../libs/util/path.h) 的 `PathView`/`Path`。为兼顾字面量与切片互操作，`PathView` 保留了与 `std::string_view` 的隐式互转，因此不提供类似 `Paddr`/`Vaddr` 的强类型隔离。
 
 ## TypeScript 规范
 

@@ -13,6 +13,7 @@
 #include "applet.h"
 #include "crt/io.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 
 namespace {
 
@@ -31,18 +32,6 @@ constexpr toolbox::applet APPLETS[] = {
     {"poweroff", "",            "shut down the system",                 toolbox::applet_poweroff},
     {"ps",       "",            "list live processes",                  toolbox::applet_ps      },
 };
-
-// Return the component of `path` after its last '/', or `path` itself when it
-// contains no '/'. Built by hand rather than with `string_view::substr()` to
-// avoid pulling `std::terminate()` into freestanding builds.
-[[nodiscard]] std::string_view basename_of(std::string_view path) noexcept {
-    for(std::size_t i = path.size(); i > 0; --i) {
-        if(path[i - 1] == '/') {
-            return std::string_view{path.data() + i, path.size() - i};
-        }
-    }
-    return path;
-}
 
 [[nodiscard]] const toolbox::applet* find_applet(std::string_view name) noexcept {
     for(const toolbox::applet& entry: toolbox::applet_table()) {
@@ -92,7 +81,8 @@ int main(int argc, char** argv) {
     const toolbox::applet_args all_args{args, arg_count};
 
     if(arg_count >= 1) {
-        if(const toolbox::applet* entry = find_applet(basename_of(all_args[0])); entry != nullptr) {
+        if(const toolbox::applet* entry = find_applet(PathView{all_args[0]}.filename());
+           entry != nullptr) {
             return entry->run(all_args);
         }
     }

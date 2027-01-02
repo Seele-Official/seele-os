@@ -17,7 +17,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
 
 #include "fs/chan.h"
 #include "fs/filesystem.h"
@@ -25,6 +24,7 @@
 #include "fs/open_file.h"
 #include "fs/types.h"
 #include "util/list.h"
+#include "util/path.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 
@@ -52,61 +52,59 @@ public:
     [[nodiscard]] RefPtr<Chan> root() const noexcept;
 
     // Core path resolution and mount table primitives.
-    [[nodiscard]] Result<RefPtr<Chan>> walk(const Chan& base, std::string_view path) const noexcept;
-    [[nodiscard]] Result<RefPtr<Chan>> walk(std::string_view abs_path) const noexcept;
+    [[nodiscard]] Result<RefPtr<Chan>> walk(const Chan& base, PathView path) const noexcept;
+    [[nodiscard]] Result<RefPtr<Chan>> walk(PathView abs_path) const noexcept;
 
     [[nodiscard]] Result<void> mount(const Chan& base,
-                                     std::string_view target_path,
+                                     PathView target_path,
                                      RefPtr<Filesystem> fs,
                                      MountFlags flags = MountFlags::Replace) noexcept;
-    [[nodiscard]] Result<void> mount(std::string_view target_path,
+    [[nodiscard]] Result<void> mount(PathView target_path,
                                      RefPtr<Filesystem> fs,
                                      MountFlags flags = MountFlags::Replace) noexcept;
 
     [[nodiscard]] Result<void> bind(const Chan& base,
-                                    std::string_view src_path,
-                                    std::string_view dst_path,
+                                    PathView src_path,
+                                    PathView dst_path,
                                     MountFlags flags = MountFlags::Replace) noexcept;
-    [[nodiscard]] Result<void> bind(std::string_view src_path,
-                                    std::string_view dst_path,
+    [[nodiscard]] Result<void> bind(PathView src_path,
+                                    PathView dst_path,
                                     MountFlags flags = MountFlags::Replace) noexcept;
 
     // Detach the top-most mount at `target_path`. Open `Chan`/`OpenFile`
     // handles remain valid via reference counting. Returns `uapi::err::BUSY`
     // if any nested child mount exists beneath `target_path`.
-    [[nodiscard]] Result<void> unmount(const Chan& base, std::string_view target_path) noexcept;
-    [[nodiscard]] Result<void> unmount(std::string_view target_path) noexcept;
+    [[nodiscard]] Result<void> unmount(const Chan& base, PathView target_path) noexcept;
+    [[nodiscard]] Result<void> unmount(PathView target_path) noexcept;
 
     // Path-based convenience operations built on `walk_internal()`.
     [[nodiscard]] Result<RefPtr<OpenFile>> open(const Chan& base,
-                                                std::string_view path,
+                                                PathView path,
                                                 OpenMode mode) const noexcept;
-    [[nodiscard]] Result<RefPtr<OpenFile>> open(std::string_view abs_path,
-                                                OpenMode mode) const noexcept;
+    [[nodiscard]] Result<RefPtr<OpenFile>> open(PathView abs_path, OpenMode mode) const noexcept;
 
     [[nodiscard]] Result<RefPtr<OpenFile>>
-        create(const Chan& base, std::string_view path, OpenMode mode, Mode perm) const noexcept;
-    [[nodiscard]] Result<RefPtr<OpenFile>> create(std::string_view abs_path,
+        create(const Chan& base, PathView path, OpenMode mode, Mode perm) const noexcept;
+    [[nodiscard]] Result<RefPtr<OpenFile>> create(PathView abs_path,
                                                   OpenMode mode,
                                                   Mode perm) const noexcept;
 
     [[nodiscard]] Result<void> mkdir(const Chan& base,
-                                     std::string_view path,
+                                     PathView path,
                                      Mode perm = Mode::DefaultDir) const noexcept;
-    [[nodiscard]] Result<void> mkdir(std::string_view abs_path,
+    [[nodiscard]] Result<void> mkdir(PathView abs_path,
                                      Mode perm = Mode::DefaultDir) const noexcept;
 
-    [[nodiscard]] Result<stat_info> stat(const Chan& base, std::string_view path) const noexcept;
-    [[nodiscard]] Result<stat_info> stat(std::string_view abs_path) const noexcept;
+    [[nodiscard]] Result<stat_info> stat(const Chan& base, PathView path) const noexcept;
+    [[nodiscard]] Result<stat_info> stat(PathView abs_path) const noexcept;
 
     [[nodiscard]] Result<void> wstat(const Chan& base,
-                                     std::string_view path,
+                                     PathView path,
                                      const stat_update& update) const noexcept;
-    [[nodiscard]] Result<void> wstat(std::string_view abs_path,
-                                     const stat_update& update) const noexcept;
+    [[nodiscard]] Result<void> wstat(PathView abs_path, const stat_update& update) const noexcept;
 
-    [[nodiscard]] Result<void> remove(const Chan& base, std::string_view path) const noexcept;
-    [[nodiscard]] Result<void> remove(std::string_view abs_path) const noexcept;
+    [[nodiscard]] Result<void> remove(const Chan& base, PathView path) const noexcept;
+    [[nodiscard]] Result<void> remove(PathView abs_path) const noexcept;
 
 private:
     static constexpr std::size_t MAX_MOUNT_HOPS = 16;
@@ -114,7 +112,7 @@ private:
     struct mount_entry {
         IntrusiveLink<mount_entry> link{};
         RefPtr<Chan> target_root{};
-        PathBuf mount_path{};
+        Path mount_path{};
         MountFlags flags = MountFlags::Replace;
     };
 
@@ -133,7 +131,7 @@ private:
     struct walk_state {
         OwnedFid fid{};
         qid id{};
-        PathBuf path{};
+        Path path{};
         mount_hop last_hop{};
     };
 
@@ -144,50 +142,46 @@ private:
                                                      uint64_t qid_path) const noexcept;
     [[nodiscard]] RefPtr<Chan> resolve_mount_locked(Filesystem* fs,
                                                     uint64_t qid_path,
-                                                    std::string_view match_mount_path,
+                                                    PathView match_mount_path,
                                                     mount_hop* out_last_hop) const noexcept;
     [[nodiscard]] RefPtr<Chan> resolve_mount(Filesystem* fs,
                                              uint64_t qid_path,
-                                             std::string_view match_mount_path,
+                                             PathView match_mount_path,
                                              mount_hop* out_last_hop) const noexcept;
     [[nodiscard]] Result<void> install_mount(RefPtr<Filesystem> mp_fs,
                                              uint64_t mp_qid_path,
-                                             const PathBuf& mount_path,
+                                             const Path& mount_path,
                                              RefPtr<Chan> target_root,
                                              MountFlags flags) noexcept;
     [[nodiscard]] Result<void> walk_segments(OwnedFid& cur_fid,
                                              qid& cur_qid,
-                                             std::string_view raw_path,
-                                             std::string_view match_mount_path,
+                                             PathView raw_path,
+                                             PathView match_mount_path,
                                              mount_hop* last_hop) const noexcept;
     [[nodiscard]] Result<walk_state> walk_internal(const Chan* base,
-                                                   std::string_view path,
+                                                   PathView path,
                                                    bool force_from_root,
                                                    bool record_last_hop) const noexcept;
 
     [[nodiscard]] Result<void> mount_impl(const Chan* base,
-                                          std::string_view target_path,
+                                          PathView target_path,
                                           RefPtr<Filesystem> fs,
                                           MountFlags flags) noexcept;
     [[nodiscard]] Result<void> bind_impl(const Chan* base,
-                                         std::string_view src_path,
-                                         std::string_view dst_path,
+                                         PathView src_path,
+                                         PathView dst_path,
                                          MountFlags flags) noexcept;
-    [[nodiscard]] Result<void> unmount_impl(const Chan* base,
-                                            std::string_view target_path) noexcept;
+    [[nodiscard]] Result<void> unmount_impl(const Chan* base, PathView target_path) noexcept;
     [[nodiscard]] Result<RefPtr<OpenFile>> open_impl(const Chan* base,
-                                                     std::string_view path,
+                                                     PathView path,
                                                      OpenMode mode) const noexcept;
-    [[nodiscard]] Result<RefPtr<OpenFile>> create_impl(const Chan* base,
-                                                       std::string_view path,
-                                                       OpenMode mode,
-                                                       Mode perm) const noexcept;
-    [[nodiscard]] Result<stat_info> stat_impl(const Chan* base,
-                                              std::string_view path) const noexcept;
+    [[nodiscard]] Result<RefPtr<OpenFile>>
+        create_impl(const Chan* base, PathView path, OpenMode mode, Mode perm) const noexcept;
+    [[nodiscard]] Result<stat_info> stat_impl(const Chan* base, PathView path) const noexcept;
     [[nodiscard]] Result<void> wstat_impl(const Chan* base,
-                                          std::string_view path,
+                                          PathView path,
                                           const stat_update& update) const noexcept;
-    [[nodiscard]] Result<void> remove_impl(const Chan* base, std::string_view path) const noexcept;
+    [[nodiscard]] Result<void> remove_impl(const Chan* base, PathView path) const noexcept;
 
     mutable FsMutex m_lock{};
     RefPtr<Chan> m_root{};

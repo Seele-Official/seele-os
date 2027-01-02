@@ -14,6 +14,7 @@
 #include "fs/filesystem.h"
 #include "fs/open_file.h"
 #include "fs/types.h"
+#include "util/path.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 
@@ -32,8 +33,8 @@ public:
         return m_qid;
     }
 
-    [[nodiscard]] std::string_view path() const noexcept {
-        return m_path.view();
+    [[nodiscard]] PathView path() const noexcept {
+        return m_path.as_view();
     }
 
     [[nodiscard]] bool is_dir() const noexcept {
@@ -57,13 +58,13 @@ private:
     // starts with '/'.
     [[nodiscard]] static RefPtr<Chan> make(OwnedFid&& fid,
                                            qid id,
-                                           const PathBuf& canonical_path) noexcept;
+                                           const Path& canonical_path) noexcept;
 
-    Chan(OwnedFid&& fid, qid id, const PathBuf& canonical_path) noexcept;
+    Chan(OwnedFid&& fid, qid id, const Path& canonical_path) noexcept;
 
     OwnedFid m_fid;
     qid m_qid{};
-    PathBuf m_path{};
+    Path m_path{};
 };
 
 }  // namespace fs

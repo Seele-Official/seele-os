@@ -6,16 +6,16 @@
 // because no other process can restore the interactive session.
 
 #include <cstdint>
-#include <string_view>
 
 #include "crt/err.h"
 #include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 
 namespace {
 
-constexpr std::string_view SHELL_PATH = "/bin/sh";
+constexpr PathView SHELL_PATH = "/bin/sh";
 
 }  // namespace
 

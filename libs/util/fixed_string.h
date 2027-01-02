@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <span>
 #include <string_view>
 
 #include "util/assert.h"
@@ -63,6 +64,22 @@ public:
         }
         m_buf[m_len++] = ch;
         m_buf[m_len] = '\0';
+        return true;
+    }
+
+    // Expose `count` writable bytes (`count <= Capacity`) to `op(std::span<char>)`
+    // and commit its returned final length (`<= count`), NUL-terminating the
+    // string. Returns false without invoking `op` if `count > Capacity`.
+    template <typename Fn>
+    [[nodiscard]] constexpr bool resize_and_overwrite(std::size_t count, Fn&& op) noexcept {
+        if(count > Capacity) {
+            return false;
+        }
+        const std::size_t new_len =
+            static_cast<std::size_t>(op(std::span<char>{m_buf.data(), count}));
+        SEELE_ASSERT(new_len <= count, "FixedString::resize_and_overwrite: length exceeds count");
+        m_buf[new_len] = '\0';
+        m_len = new_len;
         return true;
     }
 

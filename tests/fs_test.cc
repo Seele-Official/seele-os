@@ -64,9 +64,9 @@ std::string pread_str(OpenFile& file, uint64_t offset, std::size_t len) {
     return out;
 }
 
-std::vector<std::string> list_names(const Namespace& ns, std::string_view path) {
+std::vector<std::string> list_names(const Namespace& ns, PathView path) {
     auto dir = ns.open(path, OpenMode::Read);
-    EXPECT_TRUE(dir.has_value()) << path;
+    EXPECT_TRUE(dir.has_value()) << path.view();
     if(!dir) {
         return {};
     }
@@ -976,8 +976,8 @@ TEST(FsTest, MemFsSortedReadDirAndRenameReindex) {
     ASSERT_TRUE((*ns)->mkdir("/sort").has_value());
 
     // Create entries out of lexicographical order.
-    for(std::string_view name: {"/sort/z", "/sort/a", "/sort/m", "/sort/b"}) {
-        ASSERT_TRUE((*ns)->create(name, OpenMode::ReadWrite, Mode::DefaultFile).has_value());
+    for(const PathView path: {"/sort/z", "/sort/a", "/sort/m", "/sort/b"}) {
+        ASSERT_TRUE((*ns)->create(path, OpenMode::ReadWrite, Mode::DefaultFile).has_value());
     }
 
     auto read_raw_order = [&]() -> std::vector<std::string> {

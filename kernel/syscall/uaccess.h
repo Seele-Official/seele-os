@@ -6,9 +6,8 @@
 #include <cstddef>
 #include <expected>
 #include <limits>
-#include <string_view>
+#include <span>
 #include <type_traits>
-#include <string.h>
 
 #include "arch/riscv.h"
 #include "diag/panic.h"
@@ -20,6 +19,7 @@
 #include "proc/thread.h"
 #include "sched/schedule.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 #include "util/result.h"
 #include "util/unique_ptr.h"
 
@@ -123,9 +123,9 @@ template <typename T>
 // Copy and return a user path slice `[path, path + len)`, rejecting empty
 // paths (`INVAL`), paths exceeding `fs::PATH_MAX` (`NAMETOOLONG`), invalid user
 // pointers/mappings (`FAULT`), and embedded NUL bytes (`INVAL`).
-[[nodiscard]] inline Result<fs::PathBuf> copy_user_path(Paddr pt,
-                                                        uapi::UserPtr<const char> path,
-                                                        size_t len) noexcept {
+[[nodiscard]] inline Result<Path> copy_user_path(Paddr pt,
+                                                 uapi::UserPtr<const char> path,
+                                                 size_t len) noexcept {
     if(len == 0) {
         return std::unexpected(uapi::err::INVAL);
     }
@@ -136,17 +136,15 @@ template <typename T>
         return std::unexpected(uapi::err::FAULT);
     }
 
-    char buf[fs::PATH_MAX]{};
-    if(!vm::copy_from_user(pt, buf, user_vaddr(path), len)) {
+    bool copied = false;
+    auto built = Path::build(len, [&](std::span<char> dst) noexcept -> size_t {
+        copied = vm::copy_from_user(pt, dst.data(), user_vaddr(path), dst.size());
+        return copied ? dst.size() : 0;
+    });
+    if(!copied) {
         return std::unexpected(uapi::err::FAULT);
     }
-    if(memchr(buf, '\0', len) != nullptr) {
-        return std::unexpected(uapi::err::INVAL);
-    }
-
-    return fs::PathBuf{
-        {buf, len}
-    };
+    return built.transform_error(fs::to_vfs_error);
 }
 
 }  // namespace syscall

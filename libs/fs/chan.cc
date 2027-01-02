@@ -7,13 +7,12 @@
 
 namespace fs {
 
-Chan::Chan(OwnedFid&& fid, qid id, const PathBuf& canonical_path) noexcept :
+Chan::Chan(OwnedFid&& fid, qid id, const Path& canonical_path) noexcept :
     m_fid(std::move(fid)), m_qid(id), m_path(canonical_path) {}
 
-RefPtr<Chan> Chan::make(OwnedFid&& fid, qid id, const PathBuf& canonical_path) noexcept {
+RefPtr<Chan> Chan::make(OwnedFid&& fid, qid id, const Path& canonical_path) noexcept {
     SEELE_ASSERT(fid, "Chan::make() with empty fid");
-    SEELE_ASSERT(!canonical_path.empty() && canonical_path.view()[0] == '/',
-                 "Chan::make() requires absolute canonical_path");
+    SEELE_ASSERT(canonical_path.is_absolute(), "Chan::make() requires absolute canonical_path");
     return RefPtr<Chan>::adopt(new Chan(std::move(fid), id, canonical_path));
 }
 

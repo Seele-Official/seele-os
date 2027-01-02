@@ -161,15 +161,13 @@ FixedString<PATH_MAX + 2> FatFs::fpath(uint8_t pdrv, std::string_view suffix) no
     FixedString<PATH_MAX + 2> out{};
     (void)out.push_back(ascii::to_digit(pdrv));
     (void)out.push_back(':');
-    SEELE_ASSERT(out.append(suffix), "FatFs: path exceeds FatPathBuf");
+    SEELE_ASSERT(out.append(suffix), "FatFs: path exceeds fpath buffer");
     return out;
 }
 
-Result<BasicPath<PATH_MAX>> FatFs::join_name(PathView base, std::string_view name) noexcept {
+Result<Path> FatFs::join_name(PathView base, std::string_view name) noexcept {
     SEELE_TRY_VOID(require(name.find('\\') == std::string_view::npos, INVAL));
-    return BasicPath<PATH_MAX>{base.view()}
-        .join_child(name, NAME_MAX)
-        .transform_error(to_vfs_error);
+    return Path{base}.join_child(name, NAME_MAX).transform_error(to_vfs_error);
 }
 
 FatFs::FatFid& FatFs::resolve_fid_locked(FidToken token) noexcept {
@@ -199,13 +197,13 @@ bool FatFs::has_other_open_locked(const FatFid* exclude,
     return false;
 }
 
-void FatFs::rename_fids_locked(PathView old_path, const BasicPath<PATH_MAX>& new_path) noexcept {
+void FatFs::rename_fids_locked(PathView old_path, const Path& new_path) noexcept {
     for(FatFid& other: m_fids) {
         if(!other.path.is_subpath_of(old_path, true)) {
             continue;
         }
         const auto rel = *other.path.lexically_relative(old_path, true);
-        BasicPath<PATH_MAX> updated = new_path;
+        Path updated = new_path;
         if(rel == "." || updated.append(rel)) {
             other.path = updated;
             other.id = make_qid(other.path, other.is_dir);
@@ -273,7 +271,7 @@ Result<attach_result> FatFs::attach() noexcept {
     const qid root_id = make_qid("/", true);
     auto* fid = new FatFid{
         .owner = this,
-        .path = BasicPath<PATH_MAX>{"/"},
+        .path = Path{"/"},
         .id = root_id,
         .is_dir = true,
     };
@@ -504,7 +502,7 @@ Result<void> FatFs::wstat(FidToken token, const stat_update& update) noexcept {
     FatFid& fid = resolve_fid_locked(token);
     SEELE_TRY_VOID(require(!m_dev->is_read_only(), ROFS));
 
-    BasicPath<PATH_MAX> next_path{};
+    Path next_path{};
     if(update.name) {
         SEELE_TRY_VOID(require(fid.path != "/" && is_valid_name(update.name->view()), INVAL));
         const auto target_path = SEELE_TRY(join_name(fid.path.parent_path(), update.name->view()));
@@ -538,7 +536,7 @@ Result<void> FatFs::wstat(FidToken token, const stat_update& update) noexcept {
     }
 
     if(!next_path.empty()) {
-        const BasicPath<PATH_MAX> old_path = fid.path;
+        const Path old_path = fid.path;
         const auto old_fp = fpath(m_pdrv, old_path);
         const auto new_fp = fpath(m_pdrv, next_path);
         SEELE_TRY_VOID(check_fr(f_rename(old_fp.c_str(), new_fp.c_str())));

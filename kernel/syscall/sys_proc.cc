@@ -22,6 +22,7 @@
 #include "syscall/uaccess.h"
 #include "uapi/syscall.h"
 #include "uapi/syscall_decl.h"
+#include "util/path.h"
 #include "util/ref_ptr.h"
 #include "util/result.h"
 #include "util/unique_ptr.h"
@@ -178,8 +179,7 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
     proc::Process& current_proc = syscall::current_process();
     const Paddr pt = current_proc.pagetable();
 
-    const fs::PathBuf path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
-    const std::string_view path_sv = path_buf.view();
+    const Path path_buf = SEELE_TRY_ERRNO(syscall::copy_user_path(pt, path, path_len));
 
     proc::vfs_context parent_vfs = current_proc.vfs();
     if(!parent_vfs.ns || !parent_vfs.cwd) {
@@ -201,12 +201,12 @@ extern "C" int64_t sys_spawn(uapi::UserPtr<const char> path,
     }
 
     // Default `argv` to `{path}` when the request has no explicit arguments.
-    const std::string_view default_argv[1]{path_sv};
+    const std::string_view default_argv[1]{path_buf.view()};
     const std::span<const std::string_view> argv =
         request.argc == 0 ? std::span<const std::string_view>{default_argv} : request.argv_span();
 
     proc::ProcessHandle child = SEELE_TRY_ERRNO(
-        proc::spawn_user_program(path_sv, argv, std::move(child_fds), std::move(parent_vfs)));
+        proc::spawn_user_program(path_buf, argv, std::move(child_fds), std::move(parent_vfs)));
     const uint64_t child_pid = child->pid();
 
     if(request.pid_out) {

@@ -19,6 +19,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "util/path.h"
 #include "util/range_set.h"
 
 namespace fdt {
@@ -415,7 +416,7 @@ public:
 
     [[nodiscard]] Node root() const noexcept;
     [[nodiscard]] Node node_at(uint32_t offset) const noexcept;
-    [[nodiscard]] Node find(std::string_view path) const noexcept;
+    [[nodiscard]] Node find(PathView path) const noexcept;
     [[nodiscard]] Node by_phandle(uint32_t phandle) const noexcept;
     [[nodiscard]] ReservedRange reserved_regions() const noexcept;
 

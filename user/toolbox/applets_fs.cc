@@ -14,6 +14,7 @@
 #include "crt/io.h"
 #include "crt/syscall.h"
 #include "uapi/syscall.h"
+#include "util/path.h"
 
 namespace {
 
@@ -57,13 +58,12 @@ int applet_pwd(applet_args args) noexcept {
         user::eprintln("usage: pwd");
         return 1;
     }
-    char buf[uapi::PATH_MAX + 1]{};
-    const int64_t len = user::sys::getcwd(buf, sizeof(buf));
-    if(len <= 0) {
-        user::eprintln("pwd: {} (err={})", user::err_text(len), len);
+    const auto cwd = user::sys::getcwd();
+    if(!cwd.has_value()) {
+        user::eprintln("pwd: {} (err={})", user::err_text(cwd.error()), cwd.error());
         return 1;
     }
-    user::println("{}", std::string_view{buf, static_cast<std::size_t>(len - 1)});
+    user::println("{}", *cwd);
     return 0;
 }
 
@@ -72,7 +72,7 @@ int applet_ls(applet_args args) noexcept {
         user::eprintln("usage: ls [path]");
         return 1;
     }
-    const std::string_view target = args.size() == 2 ? args[1] : std::string_view{"."};
+    const PathView target = args.size() == 2 ? PathView{args[1]} : PathView{"."};
 
     uapi::stat_info st{};
     if(const int64_t err = user::sys::stat(target, &st); err < 0) {
@@ -118,7 +118,7 @@ int applet_cat(applet_args args) noexcept {
     char buf[256]{};
     bool failed = false;
     for(std::size_t i = 1; i < args.size(); ++i) {
-        const std::string_view path = args[i];
+        const PathView path{args[i]};
         auto fd = user::sys::open(path, uapi::O_RDONLY);
         if(!fd.has_value()) {
             user::eprintln("cat: {}: {} (err={})", path, user::err_text(fd.error()), fd.error());
@@ -193,7 +193,7 @@ int applet_stat(applet_args args) noexcept {
     }
     bool failed = false;
     for(std::size_t i = 1; i < args.size(); ++i) {
-        const std::string_view path = args[i];
+        const PathView path{args[i]};
         uapi::stat_info st{};
         const int64_t err = user::sys::stat(path, &st);
         if(err < 0) {
