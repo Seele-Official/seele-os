@@ -20,6 +20,7 @@
 #include "mm/kalloc.h"
 #include "mm/vm.h"
 #include "platform/device.h"
+#include "platform/early.h"
 #include "platform/platform.h"
 #include "proc/exec.h"
 #include "proc/process.h"
@@ -118,15 +119,11 @@ static void free_boot_stack() noexcept {
     // makes the switch_context() stack switch visible in a boot log.
     LOG_DEBUG("proc: hart {} idle entered, frame {}", cpuid(), vaddr(__builtin_frame_address(0)));
 
-    // sscratch == 0 marks supervisor mode for tvec.S. Clear it defensively
-    // before installing stvec and enabling interrupts.
-    csrw(sscratch, 0);
+    // `trap::init_hart()` already cleared `sscratch`, masked `sie`, and
+    // installed `stvec`. Arm the first timer deadline before enabling
+    // interrupts so the scheduler can run; a ready kernel thread replaces idle,
+    // and idle resumes only when no other thread is runnable.
     timer::arm_next();
-    csrw(stvec, reinterpret_cast<uint64_t>(trap::tvec));
-
-    // Trap entry and the first timer deadline must be ready before interrupts
-    // can run the scheduler. A ready kernel thread replaces idle; idle resumes
-    // only when no other thread is runnable.
     csrs(sie, csr::sie::SSIE | csr::sie::SEIE | csr::sie::STIE);
     intr_on();
     while(true) {
@@ -172,25 +169,31 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     memset(linker::BSS.start, 0, linker::BSS.size());
     cxx::init();
 
+    // Attach OpenSBI early console and power control before touching the DTB so
+    // an invalid-DTB panic can still report diagnostics and shut down cleanly.
+    (void)platform::early::init();
+
     hart::init(hartid);
     trap::init_hart();
 
-    // Bind the firmware DTB, bring up the early console if available,
-    // enumerate devices, and discover memory/hart topology.
-    const platform::Info& plat = platform::init(dtb, hartid);
-
-    timer::init(plat.has_sstc());
-
-    const sbi::SpecVersion sbi_ver = sbi::base::spec_version();
-    LOG_INFO("boot: hart {} cpuid {} dtb {} sbi {}.{} sstc={}",
+    const sbi::version sbi_ver = sbi::base::spec_version();
+    LOG_INFO("boot: hart {} cpuid {} dtb {} sbi {}.{}",
              hartid,
              cpuid(),
              dtb,
              sbi_ver.major,
-             sbi_ver.minor,
-             timer::using_sstc());
+             sbi_ver.minor);
     LOG_DEBUG("boot: sstatus={:#018x}", riscv::csrr(sstatus));
-    LOG_DEBUG("boot: timebase={:#x}", plat.timebase_frequency());
+
+    // Bind the firmware DTB, enumerate devices, and discover memory/hart
+    // topology.
+    platform::Info& plat = platform::init(dtb, hartid);
+
+    timer::init(plat.has_sstc(), plat.timebase_frequency());
+    LOG_INFO("boot: harts={} sstc={} timebase={:#x}",
+             plat.harts().size(),
+             timer::using_sstc(),
+             timer::frequency());
 
     // Build the physical page allocator's free list from platform::MemoryMap.
     // The DTB is recorded in reserved(), so every borrowed string_view stays
@@ -202,7 +205,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
     // Build the single shared kernel root page table (direct map, heap arenas,
     // and shared kernel-stack window) and activate it on the boot hart before
     // touching the high-half heap or stack slots.
-    vm::k::init(plat.memory(), platform::devices());
+    vm::k::init(plat.memory(), plat.devices());
     enable_adue();
     vm::enable(vm::k::pagetable());
 
@@ -215,7 +218,7 @@ extern "C" [[noreturn]] void kmain(uint64_t hartid, Paddr dtb) {
 
     // Probe controllers before devices so device IRQ registration can use the
     // installed external-interrupt controller.
-    drivers::probe_all(platform::devices());
+    drivers::probe_all(plat.devices());
 
     // Defer VFS setup and initial workload launch to a runnable kernel thread
     // so sleepable primitives (`Mutex` / `FsMutex`) always see a real,

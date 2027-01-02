@@ -1,4 +1,4 @@
-# Supervisor trap entry, installed by idle() with `csrw stvec, trap::tvec`
+# Supervisor trap entry, installed by trap::init_hart() with `csrw stvec, trap::tvec`
 # (direct mode, so the entry must be 4-byte aligned; the linker script
 # page-aligns this section). Every trap -- exception or interrupt -- arrives
 # here, and preemptive thread switches happen on this path when trap.cc calls

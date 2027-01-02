@@ -2,12 +2,14 @@
 
 // The device model: firmware-described devices and their typed resources.
 //
-// `platform/device.cc` translates FDT nodes into `platform::Device` with typed
-// MMIO windows (`phys_range`) and interrupt lines (`irq_line`), so drivers
-// never include `fdt/fdt.h` or decode raw device-tree cells.
+// `DeviceTable` (populated by `platform/device.cc`) translates FDT nodes into
+// `platform::Device` entries with typed MMIO windows (`phys_range`) and
+// interrupt lines (`irq_line`), so drivers never include `fdt/fdt.h` or decode
+// raw device-tree cells.
 //
-// Storage is entirely static: an array of devices plus flat typed pools for
-// MMIO ranges and IRQ lines. A device id is its index in `devices()`.
+// Storage is self-contained inside `DeviceTable`: an array of devices plus flat
+// typed pools for MMIO ranges and IRQ lines. A device id is its index in
+// `devices()`.
 
 #include <cstddef>
 #include <cstdint>
@@ -41,11 +43,13 @@ struct irq_line {
 constexpr size_t MAX_DEVICES = SEELE_MAX_DEVICES;
 constexpr size_t MAX_RESOURCES = SEELE_MAX_RESOURCES;
 
+class DeviceTable;
+
 // One device discovered from firmware.
 //
-// Stores only its structure-block byte offset (`m_fdt_offset`) into the
-// kernel-lifetime `fdt::Tree` owned by `platform/platform.cc`, keeping
-// `fdt/fdt.h` completely out of driver headers.
+// Stores its structure-block byte offset (`m_fdt_offset`) and a back-pointer to
+// its owning `DeviceTable`, keeping `fdt/fdt.h` completely out of driver
+// headers while eliminating file-scope global pools.
 class Device {
 public:
     // Probe state, owned by the driver core. Every matched device is probed at
@@ -57,7 +61,7 @@ public:
         Failed,
     };
 
-    Device() noexcept = default;
+    constexpr Device() noexcept = default;
 
     // Node name as written in firmware, e.g. "serial@10000000".
     [[nodiscard]] std::string_view name() const noexcept;
@@ -102,8 +106,9 @@ public:
     }
 
 private:
-    friend void enumerate_devices(const fdt::Tree& tree) noexcept;
+    friend class DeviceTable;
 
+    const DeviceTable* m_table = nullptr;
     uint32_t m_fdt_offset = 0;
     uint16_t m_mmio_begin = 0;
     uint16_t m_mmio_count = 0;
@@ -113,14 +118,49 @@ private:
     Queryable* m_object = nullptr;
 };
 
-// Every enumerated device, in depth-first tree order.
-[[nodiscard]] std::span<Device> devices() noexcept;
+// Self-contained storage for all firmware-enumerated devices and their flat
+// MMIO/IRQ resource pools. Non-copyable and non-movable because each `Device`
+// stores a back-pointer to its owning table.
+class DeviceTable {
+public:
+    constexpr DeviceTable() noexcept = default;
+    DeviceTable(const DeviceTable&) = delete;
+    DeviceTable& operator= (const DeviceTable&) = delete;
+    DeviceTable(DeviceTable&&) = delete;
+    DeviceTable& operator= (DeviceTable&&) = delete;
 
-// Device with the given id, or nullptr when out of range.
-[[nodiscard]] Device* device_by_id(uint32_t id) noexcept;
+    // Walk `tree` and populate this table's device and resource pools. `tree`
+    // must outlive every query on this table or its `Device` entries.
+    void populate(const fdt::Tree& tree) noexcept;
 
-// Walk `tree` and populate the static device and resource pools. `tree` must
-// remain alive for the entire kernel lifetime.
-void enumerate_devices(const fdt::Tree& tree) noexcept;
+    // Every enumerated device, in depth-first tree order.
+    [[nodiscard]] std::span<Device> devices() noexcept {
+        return std::span{m_devices, m_device_count};
+    }
+
+    [[nodiscard]] std::span<const Device> devices() const noexcept {
+        return std::span{m_devices, m_device_count};
+    }
+
+    // Device with the given id, or nullptr when out of range.
+    [[nodiscard]] Device* device_by_id(uint32_t id) noexcept {
+        return id < m_device_count ? &m_devices[id] : nullptr;
+    }
+
+    [[nodiscard]] const Device* device_by_id(uint32_t id) const noexcept {
+        return id < m_device_count ? &m_devices[id] : nullptr;
+    }
+
+private:
+    friend class Device;
+
+    const fdt::Tree* m_tree = nullptr;
+    Device m_devices[MAX_DEVICES]{};
+    phys_range m_mmios[MAX_RESOURCES]{};
+    irq_line m_irqs[MAX_RESOURCES]{};
+    size_t m_device_count = 0;
+    size_t m_mmio_count = 0;
+    size_t m_irq_count = 0;
+};
 
 }  // namespace platform

@@ -42,6 +42,7 @@ registration g_handlers[MAX_EXTERNAL_HANDLERS]{};
 uint32_t g_handler_count = 0;
 
 constinit PerHart<trap_scratch> g_trap_scratch{};
+constinit PerHart<bool> g_scratch_initialized{};
 
 // Route EXT_INT to the installed controller. A platform with no controller
 // driver (or before its Core probe has run) simply drops the interrupt: the CSR
@@ -207,11 +208,26 @@ extern "C" void kerneltrap(trap_frame* frame) {
 
 void init_hart() noexcept {
     SEELE_ASSERT(!is_intr_on(), "trap::init_hart() with interrupts enabled");
+    SEELE_DASSERT(!g_scratch_initialized.local(),
+                  "trap::init_hart() called more than once on cpuid {}",
+                  cpuid());
     g_trap_scratch.local().kernel_tp = cpuid();
+    g_scratch_initialized.local() = true;
+
+    // Mask all S-mode interrupt sources until idle() arms the timer and enables
+    // interrupts. Clear sscratch before installing stvec so any synchronous
+    // early-boot fault takes the kernel_trap path and panics with diagnostics
+    // instead of jumping into firmware's stale stvec.
+    csrw(sie, 0);
+    csrw(sscratch, 0);
+    csrw(stvec, reinterpret_cast<uint64_t>(tvec));
 }
 
 trap_scratch* local_scratch() noexcept {
     SEELE_ASSERT(!is_intr_on(), "trap::local_scratch() with interrupts enabled");
+    SEELE_DASSERT(g_scratch_initialized.local(),
+                  "trap::local_scratch() called before init_hart() on cpuid {}",
+                  cpuid());
     return &g_trap_scratch.local();
 }
 

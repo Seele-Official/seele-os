@@ -32,7 +32,7 @@ add_executable(kernel
     concurrency/mutex.cc
     concurrency/semaphore.cc
     fs/vfs.cc
-    platform/early_console.cc
+    platform/early.cc
     platform/platform.cc
     platform/device.cc
     drivers/registry.cc

@@ -5,12 +5,12 @@
 
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/timer.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/latch.h"
 #include "concurrency/mutex.h"
 #include "concurrency/semaphore.h"
 #include "concurrency/spinlock.h"
-#include "platform/platform.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
 #include "proc/thread.h"
@@ -344,9 +344,7 @@ KTEST_SMP_CASE(sync, smp_latch_broadcast_and_arrive) {
 }
 
 [[nodiscard]] uint64_t two_second_deadline() noexcept {
-    const uint64_t hz = platform::info().timebase_frequency() != 0
-                            ? platform::info().timebase_frequency()
-                            : 10'000'000ull;
+    const uint64_t hz = timer::frequency() != 0 ? timer::frequency() : 10'000'000ull;
     return riscv::csrr(riscv::registers::time) + hz * 2;
 }
 

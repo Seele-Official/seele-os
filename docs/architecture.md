@@ -78,9 +78,9 @@ user/crt                              用户态启动与系统调用运行时
 ### boot hart（任意硬件 `boot_hartid`，`cpuid = 0`）
 
 1. **S-mode 入口**：[start.S](../kernel/boot/start.S) 选定 boot 栈并置 `tp = 0`，[start.cc](../kernel/boot/start.cc) 初始化 S-mode CSR。完成后具备可用栈且物理内存可直访，全局 C++ 对象尚未构造。
-2. **早期发现**：清 `.bss` 并执行 `cxx::init()`，再由 `platform::init()` 挂接 SBI DBCN 早期控制台与 SBI SRST 兜底关机，并枚举内存、hart 与设备拓扑。完成后早期控制台、兜底关机、DTB、内存表与设备表就绪。
-3. **硬件 A/D 更新**：通过 SBI FWFT 开启 `menvcfg.ADUE`。
-4. **内存与分页**：依次执行 `phymem::init()`、`vm::k::init()` 与 `vm::enable(vm::k::pagetable())`。完成后物理页可分配，共享根项冻结，高位堆与栈窗口可用。
+2. **早期初始化**：清 `.bss` 并执行 `cxx::init()`，经 `platform::early::init()` 挂接 SBI DBCN 早期控制台与 SBI SRST 兜底关机，并完成本 hart 的 `hart::init()` 与 `trap::init_hart()`（屏蔽 `sie`、清 `sscratch` 并安装 `stvec`）。完成后早期控制台、兜底关机与同步异常接管就绪。
+3. **平台发现与定时器**：由 `platform::init()` 解析 DTB 并填充拓扑与设备表，再由 `timer::init()` 选定计时后端并记录时钟频率。完成后 DTB、内存表、设备表与定时器配置就绪。
+4. **内存与分页**：依次执行 `phymem::init()`、`vm::k::init()`，通过 SBI FWFT 开启 `menvcfg.ADUE`，再执行 `vm::enable(vm::k::pagetable())`。完成后物理页可分配，共享根项冻结，高位堆与栈窗口可用。
 5. **内核对象与驱动**：`proc::init()` 建立 `PID 0`，`drivers::probe_all()` 按 `Core → Device → Late` 探测外设。完成后外部中断、正式串口与关机设备就绪。
 6. **初始线程与发布**：入队 `kernel_init`，经 SBI HSM `hart_start` 拉起其余 hart。各 hart 经 `sched::start_hart()` 创建并绑定自身 `idle` 后切入。
 
@@ -97,7 +97,7 @@ secondary 不重复平台发现、驱动 probe 或启动 `/sbin/init`。
 
 ### 进入 idle
 
-各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，清除 `sscratch`、配置定时器并安装 `stvec`，随后开启中断并循环 `wfi()`。
+各 hart 进入 `idle()` 后在自身内核栈上逐页归还启动栈，配置首个定时器并开启中断，随后循环 `wfi()`。
 
 ## 全局锁序与跨模块不变量
 

@@ -9,6 +9,7 @@
 #include "arch/riscv.h"
 #include "arch/sbi/table.h"
 #include "arch/sbi/types.h"
+#include "arch/timer.h"
 #include "concurrency/intr_guard.h"
 #include "diag/console.h"
 #include "fs/namespace.h"
@@ -18,7 +19,6 @@
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
-#include "platform/platform.h"
 #include "proc/elf_format.h"
 #include "proc/process.h"
 #include "proc/process_manager.h"
@@ -62,9 +62,7 @@ constexpr Vaddr EXIT_CODE_VA = vm::u::BASE + 0x11000;
 }
 
 [[nodiscard]] uint64_t two_second_deadline() noexcept {
-    const uint64_t hz = platform::info().timebase_frequency() != 0
-                            ? platform::info().timebase_frequency()
-                            : 10'000'000ull;
+    const uint64_t hz = timer::frequency() != 0 ? timer::frequency() : 10'000'000ull;
     return riscv::csrr(riscv::registers::time) + hz * 2;
 }
 

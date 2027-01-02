@@ -103,6 +103,7 @@ constinit PhysRangeSet<MAX_ZONES> g_bitmap_ranges{};
 
 Paddr g_kernel_start = null_paddr();
 Paddr g_kernel_end = null_paddr();
+bool g_initialized = false;
 
 [[nodiscard]] constexpr uint64_t align_up_page_size(uint64_t size) noexcept {
     SEELE_ASSERT(size <= UINT64_MAX - riscv::PGOFFSET_MASK,
@@ -123,6 +124,7 @@ struct bank_range {
 }  // namespace
 
 UniquePage alloc(std::size_t size) noexcept {
+    SEELE_DASSERT(g_initialized, "phymem: alloc() called before init()");
     SEELE_ASSERT(size <= MAX_SIZE, "phymem: alloc {} bytes exceeds MAX_SIZE ({})", size, MAX_SIZE);
     const size_t order = size_to_order(size);
     const Paddr addr = g_allocator.alloc(order);
@@ -135,6 +137,7 @@ UniquePage alloc(std::size_t size) noexcept {
 }
 
 void free(PageBlock block) noexcept {
+    SEELE_DASSERT(g_initialized, "phymem: free() called before init()");
     // Reject bad blocks before acquiring the allocator lock. Every violated
     // precondition stops the kernel in every build so bugs cannot corrupt the
     // free lists or overwrite kernel/reserved/bitmap memory.
@@ -172,10 +175,12 @@ void free(PageBlock block) noexcept {
 }
 
 std::size_t free_pages() noexcept {
+    SEELE_DASSERT(g_initialized, "phymem: free_pages() called before init()");
     return g_allocator.free_pages();
 }
 
 void init(const platform::MemoryMap& memory, std::size_t reserved_boot_stacks) noexcept {
+    SEELE_DASSERT(!g_initialized, "phymem: init() called more than once");
     SEELE_ASSERT(reserved_boot_stacks >= 1 && reserved_boot_stacks <= boot::STACK_COUNT,
                  "phymem: reserved_boot_stacks {} out of range [1, {}]",
                  reserved_boot_stacks,
@@ -347,6 +352,8 @@ void init(const platform::MemoryMap& memory, std::size_t reserved_boot_stacks) n
 
         page_count += zone.free_pages();
     }
+
+    g_initialized = true;
 
     LOG_DEBUG(
         "phymem: {} pages free across {} zone(s), {} bitmap pages, {} reserved pages, {}/{} boot stacks reserved",

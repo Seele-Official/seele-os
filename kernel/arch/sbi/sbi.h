@@ -49,13 +49,13 @@ namespace detail {
 
 namespace base {
 
-[[nodiscard]] inline SpecVersion spec_version() noexcept {
+[[nodiscard]] inline version spec_version() noexcept {
     const Ret ret = abi::sbi_get_spec_version();
     if(ret.error != Error::Success) {
-        return SpecVersion{0, 0};
+        return version{0, 0};
     }
     const uint64_t raw = static_cast<uint64_t>(ret.value);
-    return SpecVersion{
+    return version{
         .major = static_cast<uint32_t>((raw >> 24) & 0x7full),
         .minor = static_cast<uint32_t>(raw & 0xffffffull),
     };

@@ -66,7 +66,7 @@ inline constexpr uint64_t FWFT = 0x46574654;
 
 }  // namespace eid
 
-struct SpecVersion {
+struct version {
     uint32_t major;
     uint32_t minor;
 };

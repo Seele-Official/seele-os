@@ -92,7 +92,7 @@ constexpr uint8_t MIN_LOG_LEVEL = static_cast<uint8_t>(SEELE_LOG_LEVEL);
 void attach(Sink& sink) noexcept;
 
 // Lockless boot-time output attachment for the early platform console
-// (platform/early_console.h). Installs a polled `console::Sink` before locks,
+// (platform/early.h). Installs a polled `console::Sink` before locks,
 // interrupts, or other harts exist.
 void attach_boot(Sink& sink) noexcept;
 

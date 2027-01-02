@@ -7,37 +7,21 @@
 #include <span>
 #include <string_view>
 
-#include "arch/sbi/sbi.h"
-#include "dev/power.h"
 #include "diag/console.h"
 #include "diag/panic.h"
 #include "fdt/fdt.h"
 #include "fdt/riscv.h"
 #include "mm/addr.h"
 #include "mm/vm.h"
-#include "platform/device.h"
-#include "platform/early_console.h"
 
 namespace platform {
 namespace {
 
-class SbiPower final : public dev::PowerDevice {
-public:
-    constexpr SbiPower() noexcept = default;
-
-    void poweroff(uint16_t code) noexcept override {
-        const sbi::ResetReason reason =
-            code == 0 ? sbi::ResetReason::NoReason : sbi::ResetReason::SystemFailure;
-        (void)sbi::srst::system_reset(sbi::ResetType::Shutdown, reason);
-    }
-};
-
-constinit SbiPower g_sbi_power;
-
 // Kernel-lifetime storage owned here so `platform::Device` offsets and borrowed
-// string_views remain valid forever without leaking `fdt::Tree` into `kmain.cc`.
+// string_views remain valid forever without leaking `fdt::Tree` into headers.
 fdt::Tree g_tree;
-Info g_info;
+constinit Info g_info{};
+bool g_initialized = false;
 
 void add_usable(PhysRangeSet<MAX_REGIONS>& dst, phys_range range, bool& overflowed) noexcept {
     if(range.size == 0) {
@@ -144,23 +128,17 @@ void collect_memory(const fdt::Tree& tree,
 
 }  // namespace
 
-const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
-    g_info = Info{};
-    g_info.m_boot_hartid = boot_hartid;
+Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
+    SEELE_DASSERT(!g_initialized, "platform: init() called more than once");
 
-    // Attach OpenSBI early console and power control before touching the DTB so
-    // an invalid-DTB panic can still report diagnostics and shut down cleanly.
-    (void)attach_early_console();
-    if(sbi::base::probe_extension(sbi::eid::SRST)) {
-        dev::attach(g_sbi_power);
-    }
+    g_info.m_boot_hartid = boot_hartid;
 
     // Bind the DTB through its direct-map alias before validation or discovery.
     g_tree = fdt::Tree{to_pointer<const std::byte>(vm::k::p2v(dtb))};
 
     SEELE_ASSERT(g_tree.valid(), "fdt: invalid device tree, no devices discovered");
 
-    enumerate_devices(g_tree);
+    g_info.m_devices.populate(g_tree);
 
     bool usable_overflow = false;
     collect_memory(g_tree,
@@ -245,10 +223,12 @@ const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept {
         LOG_WARN("platform: more than {} harts, the tail was dropped", MAX_HARTS);
     }
 
+    g_initialized = true;
     return g_info;
 }
 
 const Info& info() noexcept {
+    SEELE_DASSERT(g_initialized, "platform: info() called before init()");
     return g_info;
 }
 

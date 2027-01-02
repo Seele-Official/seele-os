@@ -53,6 +53,7 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     KTEST_EXPECT(info.harts().size() <= boot::STACK_COUNT);
     KTEST_EXPECT(boot::pool_size(info.harts().size()) <= linker::BOOT_STACK.size());
     KTEST_EXPECT(info.timebase_frequency() > 0);
+    KTEST_EXPECT_EQ(timer::frequency(), info.timebase_frequency());
     KTEST_EXPECT_EQ(timer::using_sstc(), info.has_sstc());
     KTEST_EXPECT(console::attached());
     KTEST_EXPECT(dev::active_char() != nullptr);
@@ -63,7 +64,7 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
     bool found_char_device = false;
     bool found_power_device = false;
 
-    for(const platform::Device& item: platform::devices()) {
+    for(const platform::Device& item: info.devices()) {
         if(item.status() != platform::Device::Status::Bound || item.object() == nullptr) {
             continue;
         }
@@ -91,7 +92,7 @@ KTEST_CASE(platform, boot_topology_and_drivers) {
 }
 
 KTEST_CASE(platform, sbi_interface) {
-    const sbi::SpecVersion ver = sbi::base::spec_version();
+    const sbi::version ver = sbi::base::spec_version();
     KTEST_EXPECT(ver.major > 0 || ver.minor >= 2);
     KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::BASE));
     KTEST_EXPECT(sbi::base::probe_extension(sbi::eid::HSM));

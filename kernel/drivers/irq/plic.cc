@@ -17,12 +17,12 @@
 #include <new>
 #include <optional>
 
+#include "arch/hart.h"
 #include "arch/trap.h"
 #include "diag/console.h"
 #include "drivers/registry.h"
 #include "platform/device.h"
 #include "platform/mmio.h"
-#include "platform/platform.h"
 #include "util/interface.h"
 
 namespace drivers::irq {
@@ -155,7 +155,7 @@ drivers::probe_result probe(platform::Device& device, void* priv) noexcept {
         return drivers::probe_result::failed();
     }
 
-    const std::optional<uint32_t> context = device.plic_s_context(platform::info().boot_hartid());
+    const std::optional<uint32_t> context = device.plic_s_context(hart::hartid());
     if(!context.has_value()) {
         return drivers::probe_result::failed();
     }

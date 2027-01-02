@@ -10,6 +10,7 @@
 
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/timer.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/semaphore.h"
 #include "fs/namespace.h"
@@ -19,7 +20,6 @@
 #include "mm/addr.h"
 #include "mm/kalloc.h"
 #include "mm/vm.h"
-#include "platform/platform.h"
 #include "proc/elf_format.h"
 #include "proc/elf_loader.h"
 #include "proc/exec.h"
@@ -147,9 +147,7 @@ constexpr Vaddr TEST_DATA_VA = vm::u::BASE + 0x20000;
 constexpr Vaddr TEST_STACK_PAGE_VA = vm::u::STACK_TOP - riscv::PGSIZE;
 
 [[nodiscard]] uint64_t two_second_deadline() noexcept {
-    const uint64_t hz = platform::info().timebase_frequency() != 0
-                            ? platform::info().timebase_frequency()
-                            : 10'000'000ull;
+    const uint64_t hz = timer::frequency() != 0 ? timer::frequency() : 10'000'000ull;
     return riscv::csrr(riscv::registers::time) + hz * 2;
 }
 

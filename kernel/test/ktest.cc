@@ -9,6 +9,7 @@
 
 #include "arch/hart.h"
 #include "arch/riscv.h"
+#include "arch/timer.h"
 #include "concurrency/intr_guard.h"
 #include "concurrency/spinlock.h"
 #include "dev/power.h"
@@ -128,9 +129,7 @@ void verify_hart_postconditions(const test_case& tc) noexcept {
 }
 
 [[nodiscard]] uint64_t timeout_deadline() noexcept {
-    const uint64_t hz = platform::info().timebase_frequency() != 0
-                            ? platform::info().timebase_frequency()
-                            : DEFAULT_TIMEBASE_HZ;
+    const uint64_t hz = timer::frequency() != 0 ? timer::frequency() : DEFAULT_TIMEBASE_HZ;
     return riscv::csrr(riscv::registers::time) + hz * WORKER_WAIT_SECONDS;
 }
 

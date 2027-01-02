@@ -88,8 +88,11 @@ extern "C" void tvec();
 // local interrupts disabled (sstatus.SIE == 0).
 extern "C" [[noreturn]] void enter_user(trap_frame* frame, trap_scratch* scratch);
 
-// Initialize this hart's per-hart `trap_scratch` (`kernel_tp = cpuid()`).
-// Must be called once per hart during boot with interrupts disabled.
+// Initialize this hart's per-hart `trap_scratch` (`kernel_tp = cpuid()`), mask
+// all S-mode interrupt sources (`sie = 0`), clear `sscratch` (marking S-mode
+// for `tvec.S`), and install `stvec = tvec` so early synchronous faults panic
+// with diagnostics. Must be called once per hart during boot with interrupts
+// disabled (`sstatus.SIE == 0`).
 void init_hart() noexcept;
 
 // Return this hart's `trap_scratch` area. Requires local interrupts disabled

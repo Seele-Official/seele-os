@@ -23,9 +23,9 @@ namespace drivers {
 // controller; Device for ordinary peripherals; Late for drivers that need
 // interrupts or a work queue.
 //
-// There is deliberately no Early level. Pre-paging output is platform-shaped
-// and lives in platform/early_console.h: it cannot depend on device
-// enumeration, the private-state arena, or the console lock.
+// There is deliberately no Early level. Pre-paging output and power fallbacks
+// are platform-shaped and live in platform/early.h: they cannot depend on
+// device enumeration, the private-state arena, or the console lock.
 enum class InitLevel : uint8_t {
     Core,
     Device,

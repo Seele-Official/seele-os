@@ -154,7 +154,7 @@ pixi run riscv64-unknown-elf-addr2line -f -C -i -e build/qemu-virt/kernel.elf 0x
 
 ### 排查要点
 
-- **完全无输出**：检查 QEMU 串口参数、`platform::attach_early_console()` 与驱动 `console::attach()` 挂接状态。
+- **完全无输出**：检查 QEMU 串口参数、`platform::early::init()` 与驱动 `console::attach()` 挂接状态。
 - **仅见 `abort() called`**：多为 Debug 下 `_GLIBCXX_ASSERTIONS` 触发（如空 `optional`/`expected`），从回溯 `#0` 向上定位调用点。
 - **栈回溯提前截断**：回溯仅覆盖当前线程栈或建线程前的本 hart 启动栈，超出该栈范围、`ra == 0` 或帧指针不再递增即停止。汇编入口与 `s0 = 0` 的用户态边界会自然截断，无标准序言的函数与尾调用则可能跳过帧。
 - **输出交织或缺失**：检查是否有多 hart 并发 panic。`console::enter_panic()` 仅屏蔽常规日志，多核同时走无锁紧急通道时输出可能交织。

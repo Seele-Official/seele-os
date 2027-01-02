@@ -1,12 +1,12 @@
 #pragma once
 
-// Platform boot discovery: physical memory map, CPU topology, timebase, early
-// console bring-up, and device enumeration.
+// Platform boot discovery: physical memory map, CPU topology, timebase, and
+// device enumeration from the firmware DTB.
 //
-// `platform::init()` is the single boot-time entry point that wires up early
-// OpenSBI console/power backends, consumes the firmware DTB into the
-// kernel-lifetime `fdt::Tree`, enumerates devices (platform/device.h), and
-// populates the read-only `platform::Info`.
+// `platform::init()` is the single boot-time entry point that binds the
+// firmware DTB into the kernel-lifetime `fdt::Tree` and populates the
+// kernel-lifetime `platform::Info` (including its `DeviceTable`). Early SBI
+// console and power fallbacks live separately in `platform/early.h`.
 //
 // Borrowed `std::string_view` values inside `Info` point into the DTB blob.
 // They remain valid for the kernel's lifetime because `init()` records the DTB
@@ -20,6 +20,7 @@
 
 #include "arch/hart.h"
 #include "mm/addr.h"
+#include "platform/device.h"
 
 namespace platform {
 
@@ -67,20 +68,42 @@ public:
 
 private:
     friend class Info;
-    friend const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
+    friend Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
 
     PhysRangeSet<MAX_REGIONS> m_usable{};
     PhysRangeSet<MAX_REGIONS> m_reserved{};
     PhysRangeSet<MAX_REGIONS> m_no_map{};
 };
 
-// Read-only kernel-lifetime platform state populated by `platform::init()`.
+// Kernel-lifetime platform topology and enumerated device table populated once
+// by `platform::init()`. Non-copyable and non-movable because `DeviceTable`
+// entries store back-pointers to the table.
 class Info {
 public:
     constexpr Info() noexcept = default;
+    Info(const Info&) = delete;
+    Info& operator= (const Info&) = delete;
+    Info(Info&&) = delete;
+    Info& operator= (Info&&) = delete;
 
     [[nodiscard]] const MemoryMap& memory() const noexcept {
         return m_memory;
+    }
+
+    [[nodiscard]] std::span<Device> devices() noexcept {
+        return m_devices.devices();
+    }
+
+    [[nodiscard]] std::span<const Device> devices() const noexcept {
+        return m_devices.devices();
+    }
+
+    [[nodiscard]] Device* device_by_id(uint32_t id) noexcept {
+        return m_devices.device_by_id(id);
+    }
+
+    [[nodiscard]] const Device* device_by_id(uint32_t id) const noexcept {
+        return m_devices.device_by_id(id);
     }
 
     [[nodiscard]] std::span<const hart_desc> harts() const noexcept {
@@ -104,9 +127,10 @@ public:
     }
 
 private:
-    friend const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
+    friend Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
 
     MemoryMap m_memory{};
+    DeviceTable m_devices{};
     hart_desc m_harts[MAX_HARTS]{};
     size_t m_hart_count = 0;
 
@@ -116,11 +140,13 @@ private:
     std::string_view m_cmdline;
 };
 
-// Initialize the platform layer on the boot hart, before phymem/vm/drivers:
-//   1. Best-effort attach SBI DBCN early console and SBI SRST power device.
-//   2. Bind the DTB blob into static kernel-lifetime storage and validate it.
-//   3. Enumerate platform devices and populate `platform::Info`.
-[[nodiscard]] const Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
+// Initialize the platform layer once on the boot hart, before phymem/vm/drivers:
+//   1. Bind the DTB blob into static kernel-lifetime storage and validate it.
+//   2. Populate `Info::devices()`, `Info::memory()`, CPU topology, and cmdline.
+//
+// Returns a mutable reference so `kmain` can hand `devices()` to
+// `drivers::probe_all()`; runtime consumers read through `platform::info()`.
+[[nodiscard]] Info& init(Paddr dtb, uint64_t boot_hartid) noexcept;
 
 // Read-only view of the discovered platform topology (valid after `init()`).
 [[nodiscard]] const Info& info() noexcept;

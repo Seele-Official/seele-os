@@ -9,6 +9,7 @@
 #include "io/block_device.h"
 #include "mm/heap.h"
 #include "platform/device.h"
+#include "platform/platform.h"
 #include "test/ktest.h"
 #include "uapi/syscall.h"
 
@@ -49,7 +50,7 @@ KTEST_CASE(block, probe_and_disk_marker) {
 
     bool found_virtio_bound = false;
     bool found_virtio_absent = false;
-    for(const platform::Device& item: platform::devices()) {
+    for(const platform::Device& item: platform::info().devices()) {
         KTEST_EXPECT_NE(item.status(), platform::Device::Status::Failed);
         if(item.is_compatible("virtio,mmio")) {
             if(item.status() == platform::Device::Status::Bound) {

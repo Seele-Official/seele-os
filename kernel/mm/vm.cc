@@ -379,6 +379,7 @@ void map_direct_section(std::byte* begin,
 }  // namespace
 
 void init(const platform::MemoryMap& memory, std::span<const platform::Device> devices) {
+    SEELE_DASSERT(g_kernel_pagetable == nullptr, "vm::k::init() called more than once");
     phymem::UniquePage root = phymem::alloc();
     if(!root) {
         SEELE_PANIC("vm: out of memory allocating the kernel page table");
